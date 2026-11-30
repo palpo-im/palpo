@@ -1,7 +1,8 @@
 use salvo::prelude::*;
 use serde::{Deserialize, de};
 
-use super::room::{encrypted, member::MembershipState};
+use super::room::encrypted;
+use super::room::member::MembershipState;
 use crate::UnixMillis;
 use crate::identifiers::*;
 use crate::macros::{EventEnumFromEvent, event_enum};

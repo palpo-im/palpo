@@ -1,7 +1,6 @@
 use thiserror::Error;
 
 use super::MAX_PDU_BYTES;
-
 use crate::serde::Base64DecodeError;
 use crate::serde::canonical_json::{CanonicalJsonError, JsonType, RedactionError};
 use crate::{EventId, IdParseError, OwnedEventId, RoomVersionId};

@@ -190,8 +190,9 @@ pub struct UpdatedDeviceReqBody {
 
 #[cfg(test)]
 mod tests {
-    use super::Device;
     use serde_json::{from_value, json, to_value};
+
+    use super::Device;
 
     #[test]
     fn device_omits_unknown_fields_and_preserves_known_values() {
