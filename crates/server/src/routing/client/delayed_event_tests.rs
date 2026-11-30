@@ -83,6 +83,7 @@ async fn delayed_sticky_body() {
     .await;
     let room: OwnedRoomId = created["room_id"].as_str().unwrap().try_into().unwrap();
     let base = "http://localhost/_matrix/client/unstable/org.matrix.msc4140";
+    let management = "http://localhost/_matrix/client/v1/delayed_events";
     let mut delivered = Vec::new();
     for (txn, state, body_sticky, query_sticky) in [
         ("body-message", false, true, false),
@@ -113,6 +114,13 @@ async fn delayed_sticky_body() {
         let url = format!("{base}/rooms/{room}/delayed_event/{ty}/{txn}{query}");
         let scheduled = ok(&service, TestClient::put(&url).json(&body)).await;
         let delay_id = scheduled["delay_id"].as_str().unwrap();
+        let lookup = format!("{management}/{delay_id}");
+        let pending = ok(&service, TestClient::get(&lookup)).await;
+        assert_eq!(pending["delay_id"], delay_id);
+        assert_eq!(pending["content"], body["content"]);
+        assert_eq!(pending["delay_ms"], 60000);
+        assert!(pending["delayed_since_ts"].is_number());
+        assert!(pending.get("finalised").is_none());
         assert_eq!(
             ok(&service, TestClient::put(&url).json(&body)).await,
             scheduled
@@ -126,11 +134,7 @@ async fn delayed_sticky_body() {
             (body_sticky || query_sticky).then_some(60000)
         );
         if txn.starts_with("body-") {
-            ok(
-                &service,
-                TestClient::post(format!("{base}/delayed_events/{delay_id}/restart")),
-            )
-            .await;
+            ok(&service, TestClient::post(format!("{lookup}/restart"))).await;
             let restored = data::room::delayed_event::get_by_delay_id(&user, delay_id)
                 .await
                 .unwrap()
@@ -148,13 +152,14 @@ async fn delayed_sticky_body() {
             let event_id = row.event_id.unwrap();
             let pdu = crate::room::timeline::get_pdu(&event_id).await.unwrap();
             assert_eq!(pdu.sticky_object().unwrap()["duration_ms"], 60000);
+            let sent = ok(&service, TestClient::get(&lookup)).await;
+            assert_eq!(sent["finalised"]["event_id"], event_id.as_str());
             delivered.push(event_id);
         } else {
-            ok(
-                &service,
-                TestClient::post(format!("{base}/delayed_events/{delay_id}/cancel")),
-            )
-            .await;
+            ok(&service, TestClient::post(format!("{lookup}/cancel"))).await;
+            let cancelled = ok(&service, TestClient::get(&lookup)).await;
+            assert!(cancelled["finalised"]["finalised_ts"].is_number());
+            assert!(cancelled["finalised"].get("event_id").is_none());
         }
     }
     let sync_url = "http://localhost/_matrix/client/v3/sync?timeout=0";

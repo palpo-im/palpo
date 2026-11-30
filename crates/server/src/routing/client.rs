@@ -125,6 +125,12 @@ fn router_inner() -> Router {
     }
     client
         .push(
+            Router::with_path("v1")
+                .hoop(hoops::auth_by_access_token)
+                .hoop(hoops::limit_rate)
+                .push(delayed_event::management_router()),
+        )
+        .push(
             Router::with_path("v1/rtc/transports")
                 .hoop(hoops::auth_by_access_token)
                 .get(rtc::stable_transports),
@@ -485,6 +491,8 @@ mod router_tests {
             )
             .await
         );
+        assert!(is_routed(Method::GET, "/client/v1/delayed_events/delay-id").await);
+        assert!(is_routed(Method::POST, "/client/v1/delayed_events/delay-id/restart").await);
         assert!(is_routed(Method::GET, &format!("{prefix}/delayed_events/delay-id")).await);
         assert!(
             is_routed(
