@@ -15,13 +15,13 @@ pub(super) fn authed_router() -> Router {
             Router::with_path("rooms/{room_id}/delayed_event/{event_type}/{txn_id}")
                 .put(send_delayed_event),
         )
-        .push(
-            Router::with_path("delayed_events").push(
-                Router::with_path("{delay_id}")
-                    .get(get_delayed_event)
-                    .push(Router::with_path("{action}").post(update_delayed_event)),
-            ),
-        )
+        .push(management_router())
+}
+
+pub(super) fn management_router() -> Router {
+    Router::with_path("delayed_events/{delay_id}")
+        .get(get_delayed_event)
+        .push(Router::with_path("{action}").post(update_delayed_event))
 }
 
 /// `PUT /_matrix/client/unstable/org.matrix.msc4140/rooms/{room_id}/delayed_event/{event_type}/
@@ -53,7 +53,7 @@ async fn send_delayed_event(
     json_ok(SendDelayedEventResBody::new(delay_id))
 }
 
-/// `GET /_matrix/client/unstable/org.matrix.msc4140/delayed_events/{delay_id}`
+/// `GET /_matrix/client/v1/delayed_events/{delay_id}`
 ///
 /// Get the details of one of the requesting user's delayed events, whether
 /// still scheduled or already finalized.
@@ -68,7 +68,7 @@ async fn get_delayed_event(
     json_ok(delayed_event)
 }
 
-/// `POST /_matrix/client/unstable/org.matrix.msc4140/delayed_events/{delay_id}/{action}`
+/// `POST /_matrix/client/v1/delayed_events/{delay_id}/{action}`
 ///
 /// Restart, send, or cancel a scheduled delayed event.
 #[endpoint]
