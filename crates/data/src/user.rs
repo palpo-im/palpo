@@ -785,15 +785,39 @@ pub async fn create_user(new_user: &NewDbUser) -> DataResult<DbUser> {
         .map_err(Into::into)
 }
 
-/// Mark a user account as deactivated without touching its other data.
+/// Mark the account deactivated and finalize any scheduled events it owns.
 pub async fn mark_deactivated(user_id: &UserId) -> DataResult<()> {
-    // Evict before marking the account unusable so cached user state cannot
-    // authenticate after the update commits but before the post-update scan runs.
+    set_deactivated(user_id, true).await
+}
+
+async fn set_deactivated(user_id: &UserId, deactivated: bool) -> DataResult<()> {
+    use crate::room::delayed_event;
+
     access_token::invalidate_user(user_id);
-    diesel::update(users::table.find(user_id))
-        .set(users::deactivated_at.eq(UnixMillis::now()))
-        .execute(&mut crate::db())
-        .await?;
+    loop {
+        let updated = connect()
+            .transaction::<_, DataError, _>(async |conn| {
+                delayed_event::lock_scheduling(conn, user_id).await?;
+                // Accounts deactivated on an older server may still own pending rows.
+                // Repeated activation of an already-active account preserves its queue.
+                if !deactivated && !is_deactivated_with_conn(conn, user_id).await? {
+                    return Ok(true);
+                }
+                if !delayed_event::try_cancel_pending(conn, user_id).await? {
+                    return Ok(false);
+                }
+                diesel::update(users::table.find(user_id))
+                    .set(users::deactivated_at.eq(deactivated.then(UnixMillis::now)))
+                    .execute(conn)
+                    .await?;
+                Ok(true)
+            })
+            .await?;
+        if updated {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     access_token::invalidate_user(user_id);
     Ok(())
 }
@@ -874,10 +898,17 @@ pub async fn blurhash(user_id: &UserId) -> DataResult<Option<String>> {
 }
 
 pub async fn is_deactivated(user_id: &UserId) -> DataResult<bool> {
+    is_deactivated_with_conn(&mut crate::db(), user_id).await
+}
+
+pub(crate) async fn is_deactivated_with_conn(
+    conn: &mut impl horme::GetConnection<Connection = diesel_async::AsyncPgConnection>,
+    user_id: &UserId,
+) -> DataResult<bool> {
     let deactivated_at = users::table
         .filter(users::id.eq(user_id))
         .select(users::deactivated_at)
-        .first::<Option<UnixMillis>>(&mut crate::db())
+        .first::<Option<UnixMillis>>(conn)
         .await
         .optional()?
         .flatten();
@@ -1100,14 +1131,7 @@ pub fn clean_signatures<F: Fn(&UserId) -> bool>(
 }
 
 pub async fn deactivate(user_id: &UserId) -> DataResult<()> {
-    // Evict before the state change so a cache hit can't keep serving the
-    // still-usable account during the deletes below; invalidated again at the
-    // end to drop anything a concurrent lookup re-populated.
-    access_token::invalidate_user(user_id);
-    diesel::update(users::table.find(user_id))
-        .set((users::deactivated_at.eq(UnixMillis::now()),))
-        .execute(&mut crate::db())
-        .await?;
+    mark_deactivated(user_id).await?;
 
     diesel::delete(user_threepids::table.filter(user_threepids::user_id.eq(user_id)))
         .execute(&mut crate::db())
@@ -1121,12 +1145,7 @@ pub async fn deactivate(user_id: &UserId) -> DataResult<()> {
 }
 
 pub async fn reactivate(user_id: &UserId) -> DataResult<()> {
-    diesel::update(users::table.find(user_id))
-        .set(users::deactivated_at.eq::<Option<UnixMillis>>(None))
-        .execute(&mut crate::db())
-        .await?;
-    access_token::invalidate_user(user_id);
-    Ok(())
+    set_deactivated(user_id, false).await
 }
 
 pub async fn set_ignored_users(user_id: &UserId, ignored_ids: &[OwnedUserId]) -> DataResult<()> {
