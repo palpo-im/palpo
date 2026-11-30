@@ -717,6 +717,9 @@ fn error_body(error: AppError) -> JsonValue {
 }
 
 #[cfg(test)]
+mod deactivation_tests;
+
+#[cfg(test)]
 mod tests {
     use std::time::Duration;
 

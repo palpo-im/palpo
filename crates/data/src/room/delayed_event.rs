@@ -69,6 +69,18 @@ pub enum Scheduled {
     LimitReached,
 }
 
+/// Serialize scheduling and activation changes for one account.
+pub(crate) async fn lock_scheduling(
+    conn: &mut AsyncPgConnection,
+    user_id: &UserId,
+) -> DataResult<()> {
+    diesel::sql_query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind::<diesel::sql_types::Text, _>(user_id.as_str())
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 /// Store a newly scheduled delayed event, enforcing the per-user limit.
 ///
 /// The count and the insert run under a transaction-scoped advisory lock keyed
@@ -88,13 +100,8 @@ pub async fn create(new: NewDbDelayedEvent, max_scheduled: i64) -> DataResult<Sc
     let txn_id = new.txn_id.clone();
 
     let mut conn = connect();
-    conn.transaction::<_, horme::Error, _>(async |conn| {
-        // Serialize scheduling per user for the rest of this transaction;
-        // released automatically on commit or rollback.
-        diesel::sql_query("SELECT pg_advisory_xact_lock(hashtext($1))")
-            .bind::<diesel::sql_types::Text, _>(user_id.as_str())
-            .execute(&mut *conn)
-            .await?;
+    conn.transaction::<_, crate::DataError, _>(async |conn| {
+        lock_scheduling(conn, &user_id).await?;
 
         // Re-resolve the transaction now that this request holds the lock. The
         // caller's lookup ran before it, so a concurrent retry of the same
@@ -120,6 +127,13 @@ pub async fn create(new: NewDbDelayedEvent, max_scheduled: i64) -> DataResult<Sc
             return Ok(Scheduled::AlreadyScheduled(row));
         }
 
+        if crate::user::is_deactivated_with_conn(conn, &user_id).await? {
+            return Err(crate::core::MatrixError::user_deactivated(
+                "the user has been deactivated",
+            )
+            .into());
+        }
+
         let scheduled: i64 = delayed_events::table
             .filter(delayed_events::user_id.eq(&user_id))
             .filter(delayed_events::finalized_at.is_null())
@@ -135,9 +149,9 @@ pub async fn create(new: NewDbDelayedEvent, max_scheduled: i64) -> DataResult<Sc
             .get_result::<DbDelayedEvent>(&mut *conn)
             .await
             .map(Scheduled::Created)
+            .map_err(Into::into)
     })
     .await
-    .map_err(Into::into)
 }
 
 /// Look up a delayed event previously scheduled with the same transaction id
@@ -425,30 +439,51 @@ pub async fn cancel(conn: &mut crate::Db, user_id: &UserId, delay_id: &str) -> D
             return Ok(false);
         }
 
-        // Treat an independently committed timeline append as authoritative.
-        // Otherwise a cancel arriving during crash recovery could report
-        // success even though the event is already visible in the room.
-        if let Some(event_id) = get_output_with_conn(&mut *conn, &row.delay_id).await? {
-            set_sent_locked(
-                &mut *conn,
-                row.id,
-                &event_id,
-                UnixMillis::now().get() as i64,
-            )
-            .await?;
-            return Ok(false);
-        }
-
-        let now = UnixMillis::now().get() as i64;
-        delete_output_with_conn(&mut *conn, &row.delay_id).await?;
-        let count = diesel::update(delayed_events::table.find(row.id))
-            .filter(delayed_events::finalized_at.is_null())
-            .set(delayed_events::finalized_at.eq(now))
-            .execute(&mut *conn)
-            .await?;
-        Ok(count > 0)
+        cancel_locked(conn, row.id, &row.delay_id).await
     })
     .await
+}
+
+/// The caller holds the unfinalized row lock. A timeline append may already have
+/// committed even if the sender crashed before recording the outcome.
+async fn cancel_locked(conn: &mut AsyncPgConnection, id: i64, delay_id: &str) -> DataResult<bool> {
+    let now = UnixMillis::now().get() as i64;
+    if let Some(event_id) = get_output_with_conn(&mut *conn, delay_id).await? {
+        set_sent_locked(conn, id, &event_id, now).await?;
+        return Ok(false);
+    }
+    delete_output_with_conn(conn, delay_id).await?;
+    diesel::update(delayed_events::table.find(id))
+        .set(delayed_events::finalized_at.eq(now))
+        .execute(conn)
+        .await?;
+    Ok(true)
+}
+
+/// Called under the user's scheduling lock. An in-flight sender may still need
+/// an ordinary pool connection to append its event. If it owns a row, release
+/// this transaction and retry without reserving a connection while waiting.
+pub(crate) async fn try_cancel_pending(
+    conn: &mut AsyncPgConnection,
+    user_id: &UserId,
+) -> DataResult<bool> {
+    let pending = delayed_events::table
+        .filter(delayed_events::user_id.eq(user_id))
+        .filter(delayed_events::finalized_at.is_null());
+    let count = pending.count().get_result::<i64>(&mut *conn).await?;
+    let rows = pending
+        .select((delayed_events::id, delayed_events::delay_id))
+        .for_update()
+        .skip_locked()
+        .load::<(i64, String)>(&mut *conn)
+        .await?;
+    if rows.len() as i64 != count {
+        return Ok(false);
+    }
+    for (id, delay_id) in rows {
+        cancel_locked(conn, id, &delay_id).await?;
+    }
+    Ok(true)
 }
 
 /// Delete finalized delayed events whose retention period has passed.

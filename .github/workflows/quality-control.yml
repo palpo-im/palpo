@@ -212,6 +212,9 @@ jobs:
             routing::client::rtc::tests::review_rtc_discovery_disabled
             routing::client::rtc::tests::review_rtc_discovery_empty
             routing::client::delayed_event::tests::review_delayed_sticky_body_reaches_storage_and_delivery
+            delayed_event::deactivation_tests::deactivation_cancels_message_and_state
+            delayed_event::deactivation_tests::scheduling_races_deactivation
+            delayed_event::deactivation_tests::interrupted_dispatch_preserves_delivery
             routing::client::oidc::tests::review_security_receipts_sessions_and_oidc_bindings
             sync_v3::resource_review_tests::review_live_promotion_and_purge_share_fence_and_atomic_tips
             sync_v3::resource_review_tests::review_filtered_room_skips_payloads_and_keeps_independent_membership
