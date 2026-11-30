@@ -31,7 +31,7 @@ use crate::{
 /// The [maximum size allowed] for a PDU.
 ///
 /// [maximum size allowed]: https://spec.matrix.org/latest/client-server-api/#size-limits
-const MAX_PDU_BYTES: usize = 65_536;
+pub const MAX_PDU_BYTES: usize = 65_536;
 
 /// The fields to remove from a JSON object when converting JSON into the "canonical" form.
 static CANONICAL_JSON_FIELDS_TO_REMOVE: &[&str] = &["signatures", "unsigned"];

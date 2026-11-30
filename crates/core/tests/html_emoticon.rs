@@ -58,3 +58,23 @@ fn emoticons_keep_existing_scheme_and_attribute_restrictions() {
         );
     }
 }
+
+#[test]
+fn typed_image_recognizes_the_emoticon_attribute_by_presence() {
+    use palpo_core::html::matrix::MatrixElement;
+
+    for (input, expected) in [
+        ("<img>", false),
+        ("<img data-mx-emoticon>", true),
+        ("<img data-mx-emoticon='yes'>", true),
+    ] {
+        let html = Html::parse(input);
+        let node = html.children().next().unwrap();
+        let element = node.as_element().unwrap().to_matrix();
+        let MatrixElement::Img(image) = element.element else {
+            panic!("expected an image")
+        };
+        assert_eq!(image.emoticon, expected);
+        assert!(element.attrs.is_empty());
+    }
+}

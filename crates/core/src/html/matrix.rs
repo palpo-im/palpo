@@ -689,6 +689,9 @@ pub struct ImageData {
     /// It this is not a valid `mxc:` URI, the attribute will be in the `attrs` list of
     /// [`MatrixElementData`].
     pub src: Option<OwnedMxcUri>,
+
+    /// Whether the image has the Matrix inline emoticon attribute.
+    pub emoticon: bool,
 }
 
 impl ImageData {
@@ -700,6 +703,7 @@ impl ImageData {
             alt: None,
             title: None,
             src: None,
+            emoticon: false,
         }
     }
 
@@ -732,6 +736,7 @@ impl ImageData {
                         remaining_attrs.insert(attr.clone());
                     }
                 }
+                b"data-mx-emoticon" => data.emoticon = true,
                 b"alt" => data.alt = Some(attr.value.clone()),
                 b"title" => data.title = Some(attr.value.clone()),
                 b"src" => {

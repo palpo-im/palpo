@@ -76,12 +76,15 @@ impl SessionInfo {
 #[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
 pub struct ConnectionInfo {
     /// Most recently seen IP address of the session.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ip: Option<String>,
 
     /// Time when that the session was last active.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_seen: Option<UnixMillis>,
 
     /// User agent string last seen in the session.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub user_agent: Option<String>,
 }
 

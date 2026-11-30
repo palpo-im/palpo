@@ -1239,8 +1239,12 @@ impl PduBuilder {
             wire.remove("event_id");
         }
         sanitize_federation_unsigned(&mut wire);
-        crate::core::signatures::validate_pdu_size(&wire)
-            .map_err(|_| MatrixError::too_large("complete signed event is too large"))?;
+        crate::core::signatures::validate_pdu_size(&wire).map_err(|_| {
+            MatrixError::too_large(format!(
+                "complete signed event exceeds {} bytes",
+                crate::core::signatures::MAX_PDU_BYTES
+            ))
+        })?;
         let (event_sn, event_guard) = crate::event::ensure_event_sn(room_id, &pdu.event_id).await?;
         let received_at = UnixMillis::now();
         let content_value: JsonValue = serde_json::from_str(pdu.content.get())?;

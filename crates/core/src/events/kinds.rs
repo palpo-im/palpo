@@ -14,6 +14,7 @@ use super::{
     StaticStateEventContent, ToDeviceEventContent,
 };
 use crate::events::receipt::ReceiptEventContent;
+use crate::events::room::member::MembershipState;
 #[cfg(feature = "unstable-msc4354")]
 use crate::events::sticky::StickyObject;
 use crate::events::{AnyGlobalAccountDataEvent, AnyRoomAccountDataEvent};
@@ -795,6 +796,14 @@ impl_possibly_redacted_event!(
             }
         }
 
+    /// The requesting user's room membership at this event.
+    pub fn unsigned_membership(&self) -> Option<&MembershipState> {
+        match self {
+            Self::Original(ev) => ev.unsigned.membership.as_ref(),
+            Self::Redacted(ev) => ev.unsigned.membership.as_ref(),
+        }
+    }
+
         /// Get the inner `OriginalMessageLikeEvent` if this is an unredacted event.
         pub fn as_original(&self) -> Option<&OriginalMessageLikeEvent<C>> {
             as_variant!(self, Self::Original)
@@ -806,6 +815,14 @@ impl_possibly_redacted_event!(
     SyncMessageLikeEvent(
         MessageLikeEventContent, RedactedMessageLikeEventContent, MessageLikeEventType
     ) {
+    /// The requesting user's room membership at this event.
+    pub fn unsigned_membership(&self) -> Option<&MembershipState> {
+        match self {
+            Self::Original(ev) => ev.unsigned.membership.as_ref(),
+            Self::Redacted(ev) => ev.unsigned.membership.as_ref(),
+        }
+    }
+
         /// Get the inner `OriginalSyncMessageLikeEvent` if this is an unredacted event.
         pub fn as_original(&self) -> Option<&OriginalSyncMessageLikeEvent<C>> {
             as_variant!(self, Self::Original)

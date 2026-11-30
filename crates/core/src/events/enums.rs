@@ -2,6 +2,7 @@ use salvo::prelude::*;
 use serde::{Deserialize, de};
 
 use super::room::encrypted;
+use super::room::member::MembershipState;
 use crate::UnixMillis;
 use crate::identifiers::*;
 use crate::macros::{EventEnumFromEvent, event_enum};
@@ -311,6 +312,9 @@ impl AnyTimelineEvent {
         /// Returns this event's `transaction_id` from inside `unsigned`, if there is one.
         pub fn transaction_id(&self) -> Option<&TransactionId>;
 
+        /// The requesting user's room membership at this event.
+        pub fn unsigned_membership(&self) -> Option<&MembershipState>;
+
         /// Returns whether this event is in its redacted form or not.
         pub fn is_redacted(&self) -> bool;
     }
@@ -351,6 +355,9 @@ impl AnySyncTimelineEvent {
 
         /// Returns this event's `transaction_id` from inside `unsigned`, if there is one.
         pub fn transaction_id(&self) -> Option<&TransactionId>;
+
+        /// The requesting user's room membership at this event.
+        pub fn unsigned_membership(&self) -> Option<&MembershipState>;
 
         /// Returns whether this event is in its redacted form or not.
         pub fn is_redacted(&self) -> bool;

@@ -12,9 +12,11 @@ pub struct Device {
     pub device_id: OwnedDeviceId,
 
     /// Public display name of the device.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
 
     /// Most recently seen IP address of the session.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_seen_ip: Option<String>,
 
     /// Unix timestamp that the session was last active.
@@ -184,4 +186,22 @@ pub struct UpdatedDeviceReqBody {
     /// If this is `None`, the display name won't be changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{from_value, json, to_value};
+
+    use super::Device;
+
+    #[test]
+    fn device_omits_unknown_fields_and_preserves_known_values() {
+        let device: Device = from_value(json!({"device_id":"D","last_seen_ip":null})).unwrap();
+        assert_eq!(to_value(device).unwrap(), json!({"device_id":"D"}));
+        let known = json!({"device_id":"D","display_name":"Phone","last_seen_ip":"127.0.0.1"});
+        assert_eq!(
+            to_value(from_value::<Device>(known.clone()).unwrap()).unwrap(),
+            known
+        );
+    }
 }
