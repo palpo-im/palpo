@@ -6,6 +6,7 @@ use as_variant::as_variant;
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::events::room::member::MembershipState;
 use crate::events::{
     BundledMessageLikeRelations, MessageLikeEventContent, MessageLikeEventType, RedactContent,
     RedactedMessageLikeEventContent, RedactedUnsigned, StaticEventContent,
@@ -268,6 +269,14 @@ impl RedactedMessageLikeEventContent for RedactedRoomRedactionEventContent {
 }
 
 impl RoomRedactionEvent {
+    /// The requesting user's room membership at this event.
+    pub fn unsigned_membership(&self) -> Option<&MembershipState> {
+        match self {
+            Self::Original(ev) => ev.unsigned.membership.as_ref(),
+            Self::Redacted(ev) => ev.unsigned.membership.as_ref(),
+        }
+    }
+
     /// Returns the `type` of this event.
     pub fn event_type(&self) -> MessageLikeEventType {
         match self {
@@ -330,6 +339,14 @@ impl RoomRedactionEvent {
 }
 
 impl SyncRoomRedactionEvent {
+    /// The requesting user's room membership at this event.
+    pub fn unsigned_membership(&self) -> Option<&MembershipState> {
+        match self {
+            Self::Original(ev) => ev.unsigned.membership.as_ref(),
+            Self::Redacted(ev) => ev.unsigned.membership.as_ref(),
+        }
+    }
+
     /// Returns the `type` of this event.
     pub fn event_type(&self) -> MessageLikeEventType {
         match self {
@@ -461,6 +478,9 @@ pub struct RoomRedactionUnsigned {
     /// is the same one which sent it.
     pub transaction_id: Option<OwnedTransactionId>,
 
+    /// The requesting user's room membership immediately after this event.
+    pub membership: Option<MembershipState>,
+
     /// [Bundled aggregations] of related child events.
     ///
     /// [Bundled aggregations]: https://spec.matrix.org/latest/client-server-api/#aggregations-of-child-events
@@ -474,6 +494,7 @@ impl RoomRedactionUnsigned {
         Self {
             age: None,
             transaction_id: None,
+            membership: None,
             relations: BundledMessageLikeRelations::default(),
         }
     }
@@ -493,7 +514,10 @@ impl CanBeEmpty for RoomRedactionUnsigned {
     /// an incoming `unsigned` field was present - it could still have been
     /// present but contained none of the known fields.
     fn is_empty(&self) -> bool {
-        self.age.is_none() && self.transaction_id.is_none() && self.relations.is_empty()
+        self.age.is_none()
+            && self.transaction_id.is_none()
+            && self.membership.is_none()
+            && self.relations.is_empty()
     }
 }
 

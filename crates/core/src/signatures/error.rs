@@ -1,5 +1,7 @@
 use thiserror::Error;
 
+use super::MAX_PDU_BYTES;
+
 use crate::serde::Base64DecodeError;
 use crate::serde::canonical_json::{CanonicalJsonError, JsonType, RedactionError};
 use crate::{EventId, IdParseError, OwnedEventId, RoomVersionId};
@@ -49,7 +51,7 @@ pub enum Error {
     UnsupportedAlgorithm(String),
 
     /// PDU was too large
-    #[error("pdu is larger than maximum of 65536 bytes")]
+    #[error("pdu is larger than maximum of {MAX_PDU_BYTES} bytes")]
     PduSize,
 }
 

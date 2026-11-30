@@ -116,6 +116,7 @@ pub struct RegisterResBody {
     /// was specified.
     ///
     /// Required if the request's `inhibit_login` was set to `false`.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub device_id: Option<OwnedDeviceId>,
 
     /// A [refresh token] for the account.

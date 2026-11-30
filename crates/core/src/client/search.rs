@@ -224,6 +224,7 @@ impl EventContextResult {
 #[derive(ToSchema, Clone, Default, Debug, Deserialize, Serialize)]
 pub struct Grouping {
     /// The key within events to use for this grouping.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub key: Option<GroupingKey>,
 }
 

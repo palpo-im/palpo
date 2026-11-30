@@ -50,7 +50,7 @@ pub use self::error::{Error, JsonError, ParseError, VerificationError};
 #[allow(deprecated)]
 pub use self::functions::canonical_json;
 pub use self::functions::{
-    content_hash, hash_and_sign_event, reference_hash, required_keys, sign_json,
+    MAX_PDU_BYTES, content_hash, hash_and_sign_event, reference_hash, required_keys, sign_json,
     to_canonical_json_string_for_signing, validate_pdu_size, verify_canonical_json_bytes,
     verify_event, verify_json, verify_policy_server_signature,
 };

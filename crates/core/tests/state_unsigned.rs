@@ -124,3 +124,61 @@ fn sticky_duration_alone_is_not_empty() {
         1000
     );
 }
+
+#[test]
+fn timeline_membership_is_the_readers_and_survives_redaction() {
+    use palpo_core::events::room::member::MembershipState;
+    use palpo_core::events::{AnySyncTimelineEvent, AnyTimelineEvent};
+
+    for (ty, content) in [
+        ("m.room.name", json!({"name":"new"})),
+        ("m.room.member", json!({"membership":"invite"})),
+        ("m.room.message", json!({"msgtype":"m.text","body":"hi"})),
+        ("m.room.redaction", json!({"redacts":"$old"})),
+        ("com.example.custom", json!({})),
+    ] {
+        for redacted in [false, true] {
+            let mut event = state_event(ty, content.clone(), json!({"membership":"join"}));
+            if ty == "m.room.member" {
+                event["state_key"] = json!("@target:example.org");
+            } else if ty != "m.room.name" {
+                event.as_object_mut().unwrap().remove("state_key");
+            }
+            if redacted {
+                event["unsigned"]["redacted_because"] = json!({
+                    "type": "m.room.redaction", "sender": "@mod:example.org", "content": {},
+                    "origin_server_ts": 2, "event_id": "$redaction",
+                });
+            }
+            let full: AnyTimelineEvent = serde_json::from_value(event.clone()).unwrap();
+            assert_eq!(full.unsigned_membership(), Some(&MembershipState::Join));
+            event.as_object_mut().unwrap().remove("room_id");
+            let sync: AnySyncTimelineEvent = serde_json::from_value(event).unwrap();
+            assert_eq!(sync.unsigned_membership(), full.unsigned_membership());
+        }
+    }
+}
+
+#[test]
+fn state_events_keep_prev_sender_without_prev_content() {
+    let unsigned = json!({"prev_sender":"@previous:example.org"});
+    let event = state_event("m.room.name", json!({"name":"new"}), unsigned.clone());
+    let full: OriginalStateEvent<RoomNameEventContent> = serde_json::from_value(event).unwrap();
+    assert_eq!(
+        full.unsigned.prev_sender.unwrap().as_str(),
+        "@previous:example.org"
+    );
+
+    let mut event = state_event("m.room.member", json!({"membership":"join"}), unsigned);
+    event["state_key"] = json!("@alice:example.org");
+    let full: OriginalStateEvent<RoomMemberEventContent> =
+        serde_json::from_value(event.clone()).unwrap();
+    let sync: OriginalSyncStateEvent<RoomMemberEventContent> =
+        serde_json::from_value(event).unwrap();
+    assert_eq!(
+        full.prev_sender().unwrap().as_str(),
+        "@previous:example.org"
+    );
+    assert_eq!(sync.prev_sender(), full.prev_sender());
+    assert!(!sync.unsigned.is_empty());
+}
