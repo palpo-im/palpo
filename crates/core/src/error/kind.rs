@@ -101,10 +101,13 @@ pub enum ErrorKind {
     /// The connection to the application service timed out.
     ConnectionTimeout,
 
-    /// `ORG.MATRIX.MSC4140_DELAY_TOO_LARGE`
+    /// `M_DELAY_TOO_LARGE`
     ///
     /// A delayed event requested a delay larger than the homeserver permits.
     DelayTooLarge,
+
+    /// Wire spelling of [`Self::DelayTooLarge`] for the unstable MSC4140 endpoint.
+    UnstableDelayTooLarge,
 
     /// `M_DUPLICATE_ANNOTATION`
     ///
@@ -487,6 +490,7 @@ impl ErrorKind {
             ErrorKind::ConnectionFailed => ErrorCode::ConnectionFailed,
             ErrorKind::ConnectionTimeout => ErrorCode::ConnectionTimeout,
             ErrorKind::DelayTooLarge => ErrorCode::DelayTooLarge,
+            ErrorKind::UnstableDelayTooLarge => ErrorCode::UnstableDelayTooLarge,
             ErrorKind::DuplicateAnnotation => ErrorCode::DuplicateAnnotation,
             ErrorKind::Exclusive => ErrorCode::Exclusive,
             ErrorKind::Forbidden => ErrorCode::Forbidden,

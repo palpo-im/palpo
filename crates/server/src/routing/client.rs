@@ -125,6 +125,12 @@ fn router_inner() -> Router {
     }
     client
         .push(
+            Router::with_path("v3")
+                .hoop(hoops::auth_by_access_token)
+                .hoop(hoops::limit_rate)
+                .push(delayed_event::ScheduleDelayedEvent::V3.router()),
+        )
+        .push(
             Router::with_path("v1")
                 .hoop(hoops::auth_by_access_token)
                 .hoop(hoops::limit_rate)
@@ -484,13 +490,13 @@ mod router_tests {
     #[tokio::test]
     async fn current_delayed_event_routes_are_registered() {
         let prefix = "/client/unstable/org.matrix.msc4140";
-        assert!(
-            is_routed(
-                Method::PUT,
-                &format!("{prefix}/rooms/!room:example.org/delayed_event/m.room.message/txn")
-            )
-            .await
-        );
+        let schedule = "/rooms/!room:example.org/delayed_event/m.room.message/txn";
+        for version in ["/client/v3", prefix] {
+            assert!(is_routed(Method::PUT, &format!("{version}{schedule}")).await);
+        }
+        for version in ["/client/v1", "/client/r0"] {
+            assert!(!is_routed(Method::PUT, &format!("{version}{schedule}")).await);
+        }
         assert!(is_routed(Method::GET, "/client/v1/delayed_events/delay-id").await);
         assert!(is_routed(Method::POST, "/client/v1/delayed_events/delay-id/restart").await);
         assert!(is_routed(Method::GET, &format!("{prefix}/delayed_events/delay-id")).await);

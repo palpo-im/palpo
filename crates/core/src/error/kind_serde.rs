@@ -203,7 +203,7 @@ impl<'de> Visitor<'de> for ErrorKindVisitor {
             ErrorCode::ConflictingUnsubscription => ErrorKind::ConflictingUnsubscription,
             ErrorCode::ConnectionFailed => ErrorKind::ConnectionFailed,
             ErrorCode::ConnectionTimeout => ErrorKind::ConnectionTimeout,
-            ErrorCode::DelayTooLarge => ErrorKind::DelayTooLarge,
+            ErrorCode::DelayTooLarge | ErrorCode::UnstableDelayTooLarge => ErrorKind::DelayTooLarge,
             ErrorCode::DuplicateAnnotation => ErrorKind::DuplicateAnnotation,
             ErrorCode::Exclusive => ErrorKind::Exclusive,
             ErrorCode::Forbidden => ErrorKind::Forbidden,
@@ -401,11 +401,14 @@ pub enum ErrorCode {
     /// The connection to the application service timed out.
     ConnectionTimeout,
 
-    /// `ORG.MATRIX.MSC4140_DELAY_TOO_LARGE`
+    /// `M_DELAY_TOO_LARGE`
     ///
     /// A delayed event requested a delay larger than the homeserver permits.
-    #[palpo_enum(rename = "ORG.MATRIX.MSC4140_DELAY_TOO_LARGE")]
     DelayTooLarge,
+
+    /// Historical wire spelling used on the unstable scheduling endpoint.
+    #[palpo_enum(rename = "ORG.MATRIX.MSC4140_DELAY_TOO_LARGE")]
+    UnstableDelayTooLarge,
 
     /// `M_DUPLICATE_ANNOTATION`
     ///
@@ -867,13 +870,20 @@ mod tests {
 
     #[test]
     fn delay_too_large_serde() {
-        let value = json!({ "errcode": "ORG.MATRIX.MSC4140_DELAY_TOO_LARGE" });
-
-        assert_eq!(
-            from_json_value::<ErrorKind>(value.clone()).unwrap(),
-            ErrorKind::DelayTooLarge
-        );
-        assert_eq!(to_json_value(ErrorKind::DelayTooLarge).unwrap(), value);
+        for (kind, code) in [
+            (ErrorKind::DelayTooLarge, "M_DELAY_TOO_LARGE"),
+            (
+                ErrorKind::UnstableDelayTooLarge,
+                "ORG.MATRIX.MSC4140_DELAY_TOO_LARGE",
+            ),
+        ] {
+            let value = json!({ "errcode": code });
+            assert_eq!(to_json_value(kind).unwrap(), value);
+            assert_eq!(
+                from_json_value::<ErrorKind>(value).unwrap(),
+                ErrorKind::DelayTooLarge
+            );
+        }
     }
 
     #[test]

@@ -15,6 +15,7 @@ fn review_delayed_sticky_body_reaches_storage_and_delivery() {
 async fn delayed_sticky_body() {
     let (service, user, room) = setup().await;
     let base = "http://localhost/_matrix/client/unstable/org.matrix.msc4140";
+    let stable = "http://localhost/_matrix/client/v3";
     let management = "http://localhost/_matrix/client/v1/delayed_events";
     let mut delivered = Vec::new();
     for (txn, state, body_sticky, query_sticky) in [
@@ -43,7 +44,13 @@ async fn delayed_sticky_body() {
         } else {
             ""
         };
-        let url = format!("{base}/rooms/{room}/delayed_event/{ty}/{txn}{query}");
+        let path = format!("/rooms/{room}/delayed_event/{ty}/{txn}{query}");
+        let (first, retry) = if body_sticky {
+            (stable, base)
+        } else {
+            (base, stable)
+        };
+        let url = format!("{first}{path}");
         let scheduled = ok(&service, TestClient::put(&url).json(&body)).await;
         let delay_id = scheduled["delay_id"].as_str().unwrap();
         let lookup = format!("{management}/{delay_id}");
@@ -54,7 +61,11 @@ async fn delayed_sticky_body() {
         assert!(pending["delayed_since_ts"].is_number());
         assert!(pending.get("finalised").is_none());
         assert_eq!(
-            ok(&service, TestClient::put(&url).json(&body)).await,
+            ok(
+                &service,
+                TestClient::put(format!("{retry}{path}")).json(&body)
+            )
+            .await,
             scheduled
         );
         let row = data::room::delayed_event::get_by_delay_id(&user, delay_id)
@@ -93,6 +104,22 @@ async fn delayed_sticky_body() {
             assert!(cancelled["finalised"]["finalised_ts"].is_number());
             assert!(cancelled["finalised"].get("event_id").is_none());
         }
+    }
+    let limit = crate::config::get().delayed_events.max_delay_ms;
+    for (prefix, code) in [
+        (stable, "M_DELAY_TOO_LARGE"),
+        (base, "ORG.MATRIX.MSC4140_DELAY_TOO_LARGE"),
+    ] {
+        let url = format!("{prefix}/rooms/{room}/delayed_event/m.room.message/limit");
+        let (status, error) = send(
+            &service,
+            TestClient::put(url).json(
+                &json!({"delay_ms": limit + 1, "content": {"msgtype":"m.text", "body":"limit"}}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        assert_eq!(error["errcode"], code);
     }
     let sync_url = "http://localhost/_matrix/client/v3/sync?timeout=0";
     let first = ok(&service, TestClient::get(sync_url)).await;
