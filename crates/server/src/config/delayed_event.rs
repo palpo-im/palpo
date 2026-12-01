@@ -20,8 +20,8 @@ pub struct DelayedEventsConfig {
     pub enable: bool,
 
     /// The maximum delay in milliseconds a client may request for a delayed
-    /// event. Requests above this limit are rejected with the unstable
-    /// `ORG.MATRIX.MSC4140_DELAY_TOO_LARGE` error code.
+    /// event. Requests above this limit receive `M_DELAY_TOO_LARGE` on v3 or
+    /// `ORG.MATRIX.MSC4140_DELAY_TOO_LARGE` on the unstable endpoint.
     /// Defaults to 24 hours.
     ///
     /// default: 86400_000
