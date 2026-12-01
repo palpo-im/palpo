@@ -204,3 +204,96 @@ async fn membership_change_targets() {
         "{invited}"
     );
 }
+
+#[cfg(feature = "sync-v4")]
+#[test]
+#[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL"]
+fn database_v4_sync_windows_state_and_positions() {
+    run_database_test("v4-room-sync", v4_room_sync);
+}
+
+#[cfg(feature = "sync-v4")]
+async fn v4_room_sync() {
+    configure();
+    let owner = create_user("v4-owner", "v4-owner").await;
+    create_user("v4-outsider", "v4-outsider").await;
+    let service = Service::new(crate::routing::root());
+    let path = "http://localhost/_matrix/client/v4/sync";
+    let create = async |name: &str| {
+        client_api(
+            &service,
+            "v4-owner",
+            "createRoom",
+            json!({"room_version":"11","preset":"private_chat","name":name}),
+        )
+        .await["room_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let first_room = create("First room").await;
+    let second_room = create("Second room").await;
+    let mut body = json!({"conn_id":"windows","lists":{"all":{"range":[0,0],"required_state":{"include":[{}],"exclude":[{"type":"m.room.member"}]},"timeline_limit":0}}});
+    let initial = post(&service, "v4-owner", path.into(), body.clone()).await;
+    assert_eq!(initial["lists"]["all"]["count"], 2, "{initial}");
+    let visible = &initial["rooms"][&second_room];
+    assert_eq!(visible["initial"], true, "{initial}");
+    assert!(initial["rooms"].get(&first_room).is_none());
+    let required = visible["required_state"].as_array().unwrap();
+    assert!(required.iter().any(|e| e["type"] == "m.room.create"));
+    assert!(required.iter().all(|e| e["type"] != "m.room.member"));
+    body["pos"] = initial["pos"].clone();
+    let quiet = post(&service, "v4-owner", path.into(), body.clone()).await;
+    assert!(quiet["rooms"].get(&second_room).is_none(), "{quiet}");
+    body["lists"]["all"]
+        .as_object_mut()
+        .unwrap()
+        .remove("range");
+    body["room_subscriptions"] = json!({(&second_room):{"timeline_limit":1,"required_state":{"include":[{"type":"m.room.member","state_key":owner.as_str()}]}}});
+    let expanded = post(&service, "v4-owner", path.into(), body.clone()).await;
+    assert_eq!(
+        expanded["rooms"][&first_room]["initial"], true,
+        "{expanded}"
+    );
+    assert!(
+        expanded["rooms"][&second_room]["required_state"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["type"] == "m.room.member" && e["state_key"] == owner.as_str()),
+        "{expanded}"
+    );
+    let retry = post(&service, "v4-owner", path.into(), body.clone()).await;
+    let room_payloads = |mut response: Value| {
+        let mut rooms = response["rooms"].take();
+        for room in rooms.as_object_mut().unwrap().values_mut() {
+            for field in ["timeline", "required_state"] {
+                if let Some(events) = room.get_mut(field).and_then(Value::as_array_mut) {
+                    for event in events {
+                        if let Some(unsigned) =
+                            event.get_mut("unsigned").and_then(Value::as_object_mut)
+                        {
+                            // Event age is measured when the response is rendered.
+                            unsigned.remove("age");
+                        }
+                    }
+                }
+            }
+        }
+        rooms
+    };
+    assert_eq!(room_payloads(expanded), room_payloads(retry));
+    let mut bad = send(
+        TestClient::post(path)
+            .add_header("Authorization", "Bearer v4-outsider", true)
+            .json(&body),
+        &service,
+    )
+    .await;
+    assert_eq!(
+        bad.take_json::<Value>().await.unwrap()["errcode"],
+        "M_UNKNOWN_POS"
+    );
+    let other=post(&service,"v4-outsider",path.into(),json!({"room_subscriptions":{(&second_room):{"timeline_limit":1,"required_state":{"include":[{}]}}}})).await;
+    assert!(other.get("rooms").is_none(), "{other}");
+}

@@ -21,6 +21,8 @@ mod rtc;
 mod session;
 pub mod sync_msc4186;
 mod sync_v3;
+#[cfg(feature = "sync-v4")]
+mod sync_v4;
 mod third_party;
 mod to_device;
 mod unstable;
@@ -123,6 +125,12 @@ fn router_inner() -> Router {
                     ),
             )
     }
+    #[cfg(feature = "sync-v4")]
+    let client = client.push(
+        Router::with_path("v4/sync")
+            .hoop(hoops::auth_by_access_token)
+            .post(sync_v4::sync),
+    );
     client
         .push(
             Router::with_path("v3")
