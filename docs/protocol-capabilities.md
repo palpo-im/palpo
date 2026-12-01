@@ -29,6 +29,16 @@ use the recipient's global `m.direct` list for both encrypted and plaintext
 messages, regardless of room size. Switching this feature carries the user's
 enabled flag and actions between the corresponding default rules. [MSC4563](https://github.com/matrix-org/matrix-spec-proposals/pull/4563)
 
+## Simplified sliding sync v4
+
+Building the server with `sync-v4` enables authenticated `POST /_matrix/client/v4/sync`.
+This implements the core list, subscription, state and timeline request. Each request
+supplies its complete configuration. Connection positions are scoped to the device
+and connection ID; expiry, restart or a request sent to a different server process
+can yield `M_UNKNOWN_POS`. The client can start a new connection in that case.
+This route currently rejects enabled extensions. The stable discovery flag remains
+pending the extension contracts tracked in [#651](https://github.com/palpo-im/palpo/issues/651).
+
 ## Identity and third-party contracts
 
 | Surface | Revision and policy | HTTP regression and limit |

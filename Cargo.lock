@@ -3743,6 +3743,7 @@ dependencies = [
  "indexmap",
  "ipaddress",
  "itertools 0.15.0",
+ "js_option",
  "jsonwebtoken",
  "kdl",
  "lru-cache",

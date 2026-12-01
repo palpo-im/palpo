@@ -1,7 +1,7 @@
 //! Wire contract for the pending-publication `POST /_matrix/client/v4/sync` API.
 //!
 //! Adapted from Ruma commit 472a23ef86bc0bb40a22d856fc0af539eb9d71b7.
-//! These independent models do not enable a server route or advertise support.
+//! The server exposes the core route with its optional `sync-v4` feature.
 //! The legacy unstable endpoint continues to use `v5`; no lossy conversion is provided.
 
 use std::collections::BTreeMap;
@@ -84,7 +84,7 @@ impl SyncEventsReqBody {
     /// invalid ranges so the caller can return `M_INVALID_PARAM`.
     pub fn validate(&self) -> crate::MatrixResult<()> {
         if self.lists.len() > 100 || self.room_subscriptions.len() > 100 {
-            return Err(crate::MatrixError::too_large(
+            return Err(crate::MatrixError::invalid_param(
                 "Sliding sync permits at most 100 lists and 100 room subscriptions",
             ));
         }
@@ -1094,7 +1094,7 @@ pub mod response {
     }
 
     /// A room hero (see [`FullRoomData::heroes`]).
-    #[derive(Clone, Debug, Deserialize, Serialize)]
+    #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
     #[non_exhaustive]
     pub struct Hero {
         /// The user ID.

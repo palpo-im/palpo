@@ -11,6 +11,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
+sync-v4 = ["palpo-core/unstable-msc4186", "dep:js_option"]
 unstable-msc4563 = ["palpo-data/unstable-msc4563"]
 compat-push-unicode-word-boundaries = ["palpo-core/compat-push-unicode-word-boundaries"]
 # OAuth administration authorization is independent of event-format extensions.
@@ -31,6 +32,7 @@ unstable-msc4560 = ["palpo-core/unstable-msc4560"]
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 [dependencies]
+js_option = { workspace = true, optional = true }
 ctor = { workspace = true }
 dtor = { workspace = true }
 anyhow = { workspace = true }
