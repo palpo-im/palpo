@@ -1,0 +1,62 @@
+diff --git a/tests/restricted_rooms_test.go b/tests/restricted_rooms_test.go
+index b72b630..33d1c7b 100644
+--- a/tests/restricted_rooms_test.go
++++ b/tests/restricted_rooms_test.go
+@@ -406,7 +406,7 @@ func doTestRestrictedRoomsRemoteJoinFailOver(t *testing.T, roomVersion string, j
+ 
+ 	// Bump the power-level of bob.
+ 	t.Logf("%s allows %s to send invites.", alice.UserID, bob.UserID)
+-	alice.SendEventSynced(t, room, b.Event{
++	powerLevelsID := alice.SendEventSynced(t, room, b.Event{
+ 		Type:     "m.room.power_levels",
+ 		StateKey: &state_key,
+ 		Content: map[string]interface{}{
+@@ -418,6 +418,10 @@ func doTestRestrictedRoomsRemoteJoinFailOver(t *testing.T, roomVersion string, j
+ 		},
+ 	})
+ 
++	// The leave can reference the new power levels. Wait for hs2 to receive
++	// them while hs3 is still in the room and can serve missing events.
++	bob.MustSyncUntil(t, client.SyncReq{}, client.SyncTimelineHasEventID(room, powerLevelsID))
++
+ 	// Charlie leaves the room (so they can rejoin).
+ 	t.Logf("%s leaves the restricted room.", charlie.UserID)
+ 	charlie.MustLeaveRoom(t, room)
+@@ -508,9 +512,10 @@ func doTestRestrictedRoomsLocalJoinNoCreatorsUsesPowerLevels(t *testing.T, roomV
+ 	// Alice restricts the invite power level to moderators and promotes Bob to
+ 	// moderator.
+ 	state_key := ""
++	var powerLevelsID string
+ 	if roomVersion == "12" {
+ 		// Alice is a creator and cannot appear in the power levels
+-		alice.SendEventSynced(t, room, b.Event{
++		powerLevelsID = alice.SendEventSynced(t, room, b.Event{
+ 			Type:     "m.room.power_levels",
+ 			StateKey: &state_key,
+ 			Content: map[string]interface{}{
+@@ -522,7 +527,7 @@ func doTestRestrictedRoomsLocalJoinNoCreatorsUsesPowerLevels(t *testing.T, roomV
+ 		})
+ 	} else {
+ 		// rooms <v12 need alice to be in the power levels to retain power
+-		alice.SendEventSynced(t, room, b.Event{
++		powerLevelsID = alice.SendEventSynced(t, room, b.Event{
+ 			Type:     "m.room.power_levels",
+ 			StateKey: &state_key,
+ 			Content: map[string]interface{}{
+@@ -539,12 +544,15 @@ func doTestRestrictedRoomsLocalJoinNoCreatorsUsesPowerLevels(t *testing.T, roomV
+ 	charlie.JoinRoom(t, allowed_room, []spec.ServerName{
+ 		deployment.GetFullyQualifiedHomeserverName(t, "hs1"),
+ 	})
++	// Bob must have invite power on hs2 before hs2 can authorise Charlie.
++	bob.MustSyncUntil(t, client.SyncReq{}, client.SyncTimelineHasEventID(room, powerLevelsID))
++
+ 	// Charlie attempts to join the restricted room.
+ 	// hs2 should use bob to authorise the join as he is a local user with
+ 	// invite power levels.
+ 	// If the server did not correctly detect that bob could issue an invite,
+ 	// this join would instead be a remote join authorised via @alice:hs1.
+-	charlie.JoinRoom(t, room, []spec.ServerName{
++	charlie.MustJoinRoom(t, room, []spec.ServerName{
+ 		deployment.GetFullyQualifiedHomeserverName(t, "hs2"),
+ 	})
+ 
