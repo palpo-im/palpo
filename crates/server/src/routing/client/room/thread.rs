@@ -916,6 +916,13 @@ mod summary_tests {
             );
 
             let baseline = start["pos"].as_str().unwrap();
+            let bounded = get(
+                &api,
+                member,
+                &format!("{endpoint}&from={cursor}&to={baseline}"),
+            )
+            .await;
+            assert!(bounded.get("chunk").is_none(), "{bounded}");
             send(
                 &service,
                 member,

@@ -196,9 +196,11 @@ pub(crate) async fn page(
     args.validate()?;
     let requested = args.to.as_deref().map(lower).transpose()?;
     let w = if let Some(from) = args.from.as_deref() {
-        let w = decode(from, user, device)?;
-        if requested.is_some_and(|pair| pair != w.lower) {
-            return Err(invalid().into());
+        let mut w = decode(from, user, device)?;
+        if let Some(to) = requested {
+            // A client may supply its previous sync position when it first follows
+            // a sync spill cursor. Subsequent pages keep the narrower interval.
+            w.lower = w.lower.max(to);
         }
         w
     } else {
