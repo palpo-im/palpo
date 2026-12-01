@@ -21,6 +21,14 @@ MSC references in the inventory identify the proposal, but this repository does
 not pin each proposal's draft revision. Resolving that revision and validating
 full behavior remain separate work.
 
+Two independent Cargo features affect push notifications. With
+`compat-push-unicode-word-boundaries`, message-body patterns use Unicode word
+characters for languages such as French and Greek. The default uses Matrix's
+ASCII word boundaries. With `unstable-msc4563`, direct-message notifications
+use the recipient's global `m.direct` list for both encrypted and plaintext
+messages, regardless of room size. Switching this feature carries the user's
+enabled flag and actions between the corresponding default rules. [MSC4563](https://github.com/matrix-org/matrix-spec-proposals/pull/4563)
+
 ## Identity and third-party contracts
 
 | Surface | Revision and policy | HTTP regression and limit |

@@ -11,6 +11,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
+unstable-msc4563 = ["palpo-core/unstable-msc4563"]
 unstable-msc4532 = ["palpo-core/unstable-msc4532"]
 # manage = []
 

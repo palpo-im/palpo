@@ -11,6 +11,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
+unstable-msc4563 = ["palpo-data/unstable-msc4563"]
 compat-push-unicode-word-boundaries = ["palpo-core/compat-push-unicode-word-boundaries"]
 # OAuth administration authorization is independent of event-format extensions.
 unstable-msc4484 = []

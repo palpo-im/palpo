@@ -68,6 +68,11 @@ impl RoomVersionFeature {
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum PushCondition {
+    /// Whether this room is listed in the recipient's global `m.direct` account data.
+    #[cfg(feature = "unstable-msc4563")]
+    #[serde(rename = "eu.cyrneko.msc4563.direct_message")]
+    DirectMessage,
+
     /// A glob pattern match on a field of the event.
     EventMatch(EventMatchConditionData),
 
@@ -116,6 +121,8 @@ impl PushCondition {
             Self::EventMatch(_) => "event_match",
             #[allow(deprecated)]
             Self::ContainsDisplayName => "contains_display_name",
+            #[cfg(feature = "unstable-msc4563")]
+            Self::DirectMessage => "eu.cyrneko.msc4563.direct_message",
             Self::RoomMemberCount(_) => "room_member_count",
             Self::SenderNotificationPermission(_) => "sender_notification_permission",
             #[cfg(feature = "unstable-msc3931")]
@@ -148,6 +155,8 @@ impl PushCondition {
             Self::EventMatch(c) => Cow::Owned(serialize(c)),
             #[allow(deprecated)]
             Self::ContainsDisplayName => Cow::Owned(JsonObject::new()),
+            #[cfg(feature = "unstable-msc4563")]
+            Self::DirectMessage => Cow::Owned(JsonObject::new()),
             Self::RoomMemberCount(c) => Cow::Owned(serialize(c)),
             Self::SenderNotificationPermission(c) => Cow::Owned(serialize(c)),
             #[cfg(feature = "unstable-msc3931")]
@@ -455,6 +464,8 @@ impl PushCondition {
                 value.matches_pattern(&context.user_display_name, true)
             }
             Self::RoomMemberCount(condition) => condition.applies(context),
+            #[cfg(feature = "unstable-msc4563")]
+            Self::DirectMessage => context.is_direct,
             Self::SenderNotificationPermission(condition) => condition.applies(event, context),
 
             #[cfg(feature = "unstable-msc3931")]
@@ -488,6 +499,10 @@ pub struct _CustomPushCondition {
 pub struct PushConditionRoomCtx {
     /// The ID of the room.
     pub room_id: OwnedRoomId,
+
+    /// Whether the recipient lists this room in `m.direct`.
+    #[cfg(feature = "unstable-msc4563")]
+    pub is_direct: bool,
 
     /// The number of members in the room.
     pub member_count: u64,
@@ -535,6 +550,8 @@ impl PushConditionRoomCtx {
             member_count,
             user_id,
             user_display_name,
+            #[cfg(feature = "unstable-msc4563")]
+            is_direct: false,
             power_levels: None,
             #[cfg(feature = "unstable-msc3931")]
             supported_features: Vec::new(),

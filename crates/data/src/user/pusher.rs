@@ -130,21 +130,29 @@ pub async fn get_actions<'a>(
         notifications: power_levels.notifications.clone(),
         rules: power_levels.rules.clone(),
     };
-    let ctx = PushConditionRoomCtx {
-        room_id: room_id.to_owned(),
+    let display_name = crate::user::display_name(user)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| user.localpart().to_owned());
+    let mut ctx = PushConditionRoomCtx::new(
+        room_id.to_owned(),
         member_count,
-        user_id: user.to_owned(),
-        user_display_name: crate::user::display_name(user)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| user.localpart().to_owned()),
-        power_levels: Some(power_levels),
-        // #[cfg(feature = "unstable-msc3931")]
-        supported_features: vec![],
-        // #[cfg(feature = "unstable-msc4306")]
-        has_thread_subscription_fn: None,
-    };
+        user.to_owned(),
+        display_name,
+    );
+    ctx.power_levels = Some(power_levels);
+    #[cfg(feature = "unstable-msc4563")]
+    {
+        use palpo_core::events::direct::DirectEventContent;
+
+        ctx.is_direct =
+            match crate::user::get_global_data::<DirectEventContent>(user, "m.direct").await {
+                Ok(Some(direct)) => direct.0.values().flatten().any(|id| id == room_id),
+                Ok(None) | Err(DataError::SerdeJson(_)) => false,
+                Err(error) => return Err(error),
+            };
+    }
 
     Ok(ruleset.get_actions(pdu, &ctx).await)
 }

@@ -11,6 +11,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
+unstable-msc4563 = []
 html = []
 html-matrix = []
 markdown = ["dep:pulldown-cmark"]

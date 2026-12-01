@@ -18,6 +18,8 @@ impl<'de> Deserialize<'de> for PushCondition {
         let ConditionDeHelper { kind } = from_raw_json_value(&json)?;
 
         match kind.as_ref() {
+            #[cfg(feature = "unstable-msc4563")]
+            "eu.cyrneko.msc4563.direct_message" => Ok(Self::DirectMessage),
             "event_match" => from_raw_json_value(&json).map(Self::EventMatch),
             #[allow(deprecated)]
             "contains_display_name" => Ok(Self::ContainsDisplayName),
