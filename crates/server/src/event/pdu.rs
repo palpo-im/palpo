@@ -473,7 +473,8 @@ impl PduEvent {
             }
         }
 
-        self.unsigned = BTreeMap::new();
+        // Keep the local scheduling reference available to the sender after redaction.
+        self.unsigned.retain(|key, _| key == STORED_DELAY_ID_KEY);
         self.unsigned.insert(
             "redacted_because".to_owned(),
             to_raw_value(reason).expect("to_raw_value(PduEvent) always works"),
@@ -508,7 +509,8 @@ impl PduEvent {
     /// Strip unsigned metadata which is only visible to the event sender.
     pub fn remove_sender_only_unsigned(&mut self) -> AppResult<()> {
         self.unsigned.remove("transaction_id");
-        self.unsigned.remove(DELAY_ID_UNSIGNED_KEY);
+        self.unsigned.remove(STORED_DELAY_ID_KEY);
+        self.unsigned.remove(DELAY_ID_KEY);
         Ok(())
     }
 
@@ -521,6 +523,8 @@ impl PduEvent {
         let originating_device =
             is_sender && device_id.is_some() && self.transaction_device.as_deref() == device_id;
         if originating_device
+            && !self.unsigned.contains_key(STORED_DELAY_ID_KEY)
+            && !self.unsigned.contains_key(DELAY_ID_KEY)
             && !self.unsigned.contains_key("redacted_because")
             && !self.unsigned.contains_key("m.relations")
         {
@@ -531,8 +535,9 @@ impl PduEvent {
                 unsigned.insert("transaction_id".into(), txn.clone());
             }
             // MSC4140: the delay id is visible to every device of the sender.
-            if is_sender && let Some(delay_id) = self.unsigned.get(DELAY_ID_UNSIGNED_KEY) {
-                unsigned.insert(DELAY_ID_UNSIGNED_KEY.into(), delay_id.clone());
+            if is_sender && let Some(delay_id) = self.unsigned.get(STORED_DELAY_ID_KEY) {
+                unsigned.insert(DELAY_ID_KEY.into(), delay_id.clone());
+                unsigned.insert(STORED_DELAY_ID_KEY.into(), delay_id.clone());
             }
             // A thread's summary goes to the user its latest reply was checked for.
             if let Some((reader, latest)) = &self.thread_latest
@@ -565,7 +570,8 @@ impl PduEvent {
     fn unsigned_without_transaction_id(&self) -> BTreeMap<String, Box<RawJsonValue>> {
         let mut unsigned = self.unsigned.clone();
         unsigned.remove("transaction_id");
-        unsigned.remove(DELAY_ID_UNSIGNED_KEY);
+        unsigned.remove(STORED_DELAY_ID_KEY);
+        unsigned.remove(DELAY_ID_KEY);
         // Embedded events have independent senders and devices. Old stored bundles
         // may predate the privacy filtering at their creation sites.
         for key in ["redacted_because", "m.relations"] {
@@ -1539,9 +1545,9 @@ impl Default for PduBuilder {
     }
 }
 
-/// MSC4140 unsigned field naming the delayed event which produced a PDU. Like
-/// `transaction_id`, it is only visible to the event sender and never federated.
-pub(crate) const DELAY_ID_UNSIGNED_KEY: &str = "org.matrix.msc4140.delay_id";
+/// The database promotion trigger uses the original MSC4140 key for crash recovery.
+pub(crate) const STORED_DELAY_ID_KEY: &str = "org.matrix.msc4140.delay_id";
+const DELAY_ID_KEY: &str = "delay_id";
 
 /// Only event metadata is private; similarly named fields inside content are user data.
 ///
@@ -1552,7 +1558,8 @@ fn strip_embedded_metadata(value: &mut JsonValue) {
         JsonValue::Object(object) => {
             if let Some(JsonValue::Object(unsigned)) = object.get_mut("unsigned") {
                 unsigned.remove("transaction_id");
-                unsigned.remove(DELAY_ID_UNSIGNED_KEY);
+                unsigned.remove(STORED_DELAY_ID_KEY);
+                unsigned.remove(DELAY_ID_KEY);
                 if let Some(JsonValue::Object(relations)) = unsigned.get_mut("m.relations") {
                     relations.remove("m.thread");
                 }
@@ -1578,7 +1585,8 @@ pub(crate) fn sanitize_federation_unsigned(pdu: &mut CanonicalJsonObject) {
         return;
     };
     unsigned.remove("transaction_id");
-    unsigned.remove(DELAY_ID_UNSIGNED_KEY);
+    unsigned.remove(STORED_DELAY_ID_KEY);
+    unsigned.remove(DELAY_ID_KEY);
     for key in ["redacted_because", "m.relations"] {
         if let Some(value) = unsigned.get_mut(key) {
             let mut json = serde_json::to_value(&*value).expect("valid canonical JSON");
@@ -1730,7 +1738,7 @@ mod sender_only_unsigned_tests {
         let mut event = event_with_transaction_id();
         event.transaction_device = Some("PHONE".into());
         event.unsigned.insert(
-            DELAY_ID_UNSIGNED_KEY.to_owned(),
+            STORED_DELAY_ID_KEY.to_owned(),
             to_raw_value("delay").unwrap(),
         );
         let bob: OwnedUserId = "@bob:example.org".try_into().unwrap();
@@ -1740,44 +1748,38 @@ mod sender_only_unsigned_tests {
             let json: JsonValue =
                 serde_json::from_str(event.to_room_event_for(&event.sender, device).as_str())
                     .unwrap();
-            assert_eq!(
-                json.pointer("/unsigned/org.matrix.msc4140.delay_id"),
-                Some(&json!("delay"))
-            );
+            for key in [DELAY_ID_KEY, STORED_DELAY_ID_KEY] {
+                assert_eq!(json["unsigned"][key], "delay");
+            }
         }
-        let json: JsonValue =
+        // Either spelling in input must be stripped before building a shared event.
+        event
+            .unsigned
+            .insert(DELAY_ID_KEY.into(), to_raw_value("delay").unwrap());
+        let other: JsonValue =
             serde_json::from_str(event.to_room_event_for(&bob, Some(laptop)).as_str()).unwrap();
-        assert!(
-            json.pointer("/unsigned/org.matrix.msc4140.delay_id")
-                .is_none()
-        );
-
-        let nested: JsonValue = serde_json::from_str(
+        let shared: JsonValue = serde_json::from_str(
             event
                 .to_message_like_event_without_transaction_id()
                 .as_str(),
         )
         .unwrap();
-        assert!(
-            nested
-                .pointer("/unsigned/org.matrix.msc4140.delay_id")
-                .is_none()
-        );
-
-        let mut federation: CanonicalJsonObject =
-            serde_json::from_value(serde_json::to_value(&event).unwrap()).unwrap();
+        let mut federation = to_canonical_object(&event).unwrap();
         sanitize_federation_unsigned(&mut federation);
-        let federation = serde_json::to_value(&federation).unwrap();
-        assert!(
-            federation
-                .pointer("/unsigned/org.matrix.msc4140.delay_id")
-                .is_none()
-        );
-        assert!(federation.pointer("/unsigned/transaction_id").is_none());
-
+        let federation = serde_json::to_value(federation).unwrap();
+        for form in [other, shared, federation] {
+            for key in ["transaction_id", DELAY_ID_KEY, STORED_DELAY_ID_KEY] {
+                assert!(form["unsigned"].get(key).is_none(), "{key}");
+            }
+        }
+        event.redact(&event_with_transaction_id()).unwrap();
+        let redacted: JsonValue =
+            serde_json::from_str(event.to_room_event_for(&event.sender, None).as_str()).unwrap();
+        assert_eq!(redacted["unsigned"][DELAY_ID_KEY], "delay");
         event.remove_sender_only_unsigned().unwrap();
-        assert!(!event.unsigned.contains_key(DELAY_ID_UNSIGNED_KEY));
-        assert!(!event.unsigned.contains_key("transaction_id"));
+        for key in ["transaction_id", DELAY_ID_KEY, STORED_DELAY_ID_KEY] {
+            assert!(!event.unsigned.contains_key(key));
+        }
     }
 
     #[test]
@@ -1865,7 +1867,8 @@ mod sender_only_unsigned_tests {
         let embedded = json!({
             "type": "m.room.message", "sender": "@other:example.org",
             "content": {"unsigned": {"transaction_id": "user content"}},
-            "unsigned": {"transaction_id": "private nested transaction", "age": 12}
+            "unsigned": {"transaction_id": "private nested transaction", "age": 12,
+                "delay_id": "delay", "org.matrix.msc4140.delay_id": "delay"}
         });
         event
             .unsigned
@@ -1890,10 +1893,9 @@ mod sender_only_unsigned_tests {
                 "/unsigned/m.relations/m.thread/latest_event",
                 "/unsigned/m.relations/m.replace",
             ] {
-                assert!(
-                    json.pointer(&format!("{path}/unsigned/transaction_id"))
-                        .is_none()
-                );
+                for key in ["transaction_id", DELAY_ID_KEY, STORED_DELAY_ID_KEY] {
+                    assert!(json.pointer(&format!("{path}/unsigned/{key}")).is_none());
+                }
                 assert_eq!(
                     json.pointer(&format!("{path}/unsigned/age")),
                     Some(&json!(12))
@@ -1918,11 +1920,13 @@ mod sender_only_unsigned_tests {
             "/unsigned/redacted_because",
             "/unsigned/m.relations/m.replace",
         ] {
-            assert!(
-                federation
-                    .pointer(&format!("{path}/unsigned/transaction_id"))
-                    .is_none()
-            );
+            for key in ["transaction_id", DELAY_ID_KEY, STORED_DELAY_ID_KEY] {
+                assert!(
+                    federation
+                        .pointer(&format!("{path}/unsigned/{key}"))
+                        .is_none()
+                );
+            }
             assert_eq!(
                 federation.pointer(&format!("{path}/content/unsigned/transaction_id")),
                 Some(&json!("user content"))

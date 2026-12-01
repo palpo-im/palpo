@@ -17,6 +17,14 @@ async fn delayed_sticky_body() {
     let base = "http://localhost/_matrix/client/unstable/org.matrix.msc4140";
     let stable = "http://localhost/_matrix/client/v3";
     let management = "http://localhost/_matrix/client/v1/delayed_events";
+    let capabilities = ok(&service, TestClient::get(format!("{stable}/capabilities"))).await;
+    let config = &crate::config::get().delayed_events;
+    for key in ["m.delayed_events", "org.matrix.msc4140.delayed_events"] {
+        assert_eq!(
+            capabilities["capabilities"][key],
+            json!({"max_delay_ms": config.max_delay_ms, "max_scheduled": config.max_scheduled})
+        );
+    }
     let mut delivered = Vec::new();
     for (txn, state, body_sticky, query_sticky) in [
         ("body-message", false, true, false),
@@ -97,7 +105,7 @@ async fn delayed_sticky_body() {
             assert_eq!(pdu.sticky_object().unwrap()["duration_ms"], 60000);
             let sent = ok(&service, TestClient::get(&lookup)).await;
             assert_eq!(sent["finalised"]["event_id"], event_id.as_str());
-            delivered.push(event_id);
+            delivered.push((event_id, delay_id.to_owned()));
         } else {
             ok(&service, TestClient::post(format!("{lookup}/cancel"))).await;
             let cancelled = ok(&service, TestClient::get(&lookup)).await;
@@ -123,22 +131,25 @@ async fn delayed_sticky_body() {
     }
     let sync_url = "http://localhost/_matrix/client/v3/sync?timeout=0";
     let first = ok(&service, TestClient::get(sync_url)).await;
-    let ttl = |sync: &Value, id: &str| {
-        sync["rooms"]["join"][room.as_str()]["timeline"]["events"]
+    fn unsigned<'a>(sync: &'a Value, room: &str, id: &str) -> &'a Value {
+        &sync["rooms"]["join"][room]["timeline"]["events"]
             .as_array()
             .unwrap()
             .iter()
             .find(|e| e["event_id"] == id)
-            .unwrap()["unsigned"]["msc4354_sticky_duration_ttl_ms"]
-            .as_u64()
-            .unwrap()
-    };
+            .unwrap()["unsigned"]
+    }
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     let second = ok(&service, TestClient::get(sync_url)).await;
-    for id in delivered {
-        let initial = ttl(&first, id.as_str());
+    for (id, delay_id) in delivered {
+        let first = unsigned(&first, room.as_str(), id.as_str());
+        let second = unsigned(&second, room.as_str(), id.as_str());
+        assert_eq!(first["delay_id"], delay_id);
+        assert_eq!(first["org.matrix.msc4140.delay_id"], delay_id);
+        assert!(first.get("transaction_id").is_none());
+        let initial = first["msc4354_sticky_duration_ttl_ms"].as_u64().unwrap();
         assert!(initial > 0 && initial <= 60000);
-        assert!(ttl(&second, id.as_str()) < initial);
+        assert!(second["msc4354_sticky_duration_ttl_ms"].as_u64().unwrap() < initial);
     }
     for (index, invalid) in [json!(-1), json!(3600001), json!(1.5), json!("60000")]
         .into_iter()

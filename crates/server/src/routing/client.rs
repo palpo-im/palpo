@@ -228,14 +228,16 @@ fn get_capabilities(_aa: AuthArgs, depot: &mut Depot) -> JsonResult<Capabilities
         );
     }
     if conf.delayed_events.enable {
-        // MSC4140 limits capability, using the unstable-prefixed name.
-        capabilities.custom_capabilities.insert(
-            "org.matrix.msc4140.delayed_events".to_owned(),
-            json!({
-                "max_delay_ms": conf.delayed_events.max_delay_ms,
-                "max_scheduled": conf.delayed_events.max_scheduled,
-            }),
-        );
+        let limits = json!({
+            "max_delay_ms": conf.delayed_events.max_delay_ms,
+            "max_scheduled": conf.delayed_events.max_scheduled,
+        });
+        capabilities
+            .custom_capabilities
+            .insert("m.delayed_events".to_owned(), limits.clone());
+        capabilities
+            .custom_capabilities
+            .insert("org.matrix.msc4140.delayed_events".to_owned(), limits);
     }
     json_ok(CapabilitiesResBody { capabilities })
 }
@@ -325,6 +327,7 @@ fn supported_versions_body(delayed_events: bool) -> VersionsResBody {
     if delayed_events {
         // delayed events (https://github.com/matrix-org/matrix-spec-proposals/pull/4140)
         unstable_features.insert("org.matrix.msc4140".to_owned(), true);
+        unstable_features.insert("org.matrix.msc4140.stable".to_owned(), true);
     }
 
     #[cfg(feature = "unstable-msc4484")]
@@ -420,18 +423,16 @@ mod supported_versions_tests {
     /// MSC4140 is only advertised when delayed events are actually enabled.
     #[test]
     fn msc4140_flag_tracks_the_delayed_events_setting() {
-        assert_eq!(
-            supported_versions_body(false)
-                .unstable_features
-                .get("org.matrix.msc4140"),
-            None
-        );
-        assert_eq!(
-            supported_versions_body(true)
-                .unstable_features
-                .get("org.matrix.msc4140"),
-            Some(&true)
-        );
+        for flag in ["org.matrix.msc4140", "org.matrix.msc4140.stable"] {
+            assert_eq!(
+                supported_versions_body(false).unstable_features.get(flag),
+                None
+            );
+            assert_eq!(
+                supported_versions_body(true).unstable_features.get(flag),
+                Some(&true)
+            );
+        }
     }
 
     /// MSC4262 is only promised when the sliding sync extension is compiled in, so a build

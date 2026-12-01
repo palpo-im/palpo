@@ -148,11 +148,9 @@ async fn threepid_contract() {
             "{feature}"
         );
     }
-    assert!(
-        versions["unstable_features"]
-            .get("org.matrix.msc4140")
-            .is_none()
-    );
+    for flag in ["org.matrix.msc4140", "org.matrix.msc4140.stable"] {
+        assert!(versions["unstable_features"].get(flag).is_none());
+    }
     assert_eq!(
         versions["unstable_features"]["org.palpo.registration.email_otp"],
         false
@@ -165,6 +163,9 @@ async fn threepid_contract() {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
+        for key in ["m.delayed_events", "org.matrix.msc4140.delayed_events"] {
+            assert!(capabilities["capabilities"].get(key).is_none());
+        }
         assert_eq!(
             capabilities["capabilities"]["m.3pid_changes"],
             json!({"enabled":false})
