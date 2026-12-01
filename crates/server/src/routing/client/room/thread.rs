@@ -839,5 +839,114 @@ mod summary_tests {
             "{event}"
         );
         assert_eq!(summary(&event)["count"], 2, "{event}");
+
+        #[cfg(feature = "unstable-msc4360")]
+        {
+            let api = Service::new(crate::routing::client::unstable::router());
+            let endpoint = "unstable/io.element.msc4360/thread_updates?dir=b&limit=1";
+            let second_root = send(
+                &service,
+                member,
+                elsewhere,
+                "page-root",
+                json!({"msgtype":"m.text","body":"second root"}),
+            )
+            .await;
+            let second_reply = json!({"msgtype":"m.text","body":"second reply","m.relates_to":{"rel_type":"m.thread","event_id":second_root,"m.in_reply_to":{"event_id":second_root}}});
+            send(
+                &service,
+                member,
+                elsewhere,
+                "page-reply",
+                second_reply.clone(),
+            )
+            .await;
+            let first = get(&api, member, endpoint).await;
+            assert_eq!(
+                first["chunk"][elsewhere][&second_root]["thread_root"]["event_id"], second_root,
+                "{first}"
+            );
+            let cursor = first["next_batch"].as_str().unwrap();
+            let next_url = format!("{endpoint}&from={cursor}");
+            send(
+                &service,
+                member,
+                room,
+                "page-newer",
+                reply("after the snapshot"),
+            )
+            .await;
+            let next = get(&api, member, &next_url).await;
+            let item = &next["chunk"][room][root];
+            assert_eq!(item["thread_root"]["event_id"], *root, "{next}");
+            assert_eq!(
+                summary(&item["thread_root"])["latest_event"]["event_id"],
+                *unseen
+            );
+            assert!(item["prev_batch"].is_string());
+            assert!(next.get("next_batch").is_none());
+            assert_eq!(get(&api, member, &next_url).await, next);
+            assert!(get(&api, leaver, endpoint).await.get("chunk").is_none());
+            let mut denied = TestClient::get(format!("http://localhost/{next_url}"))
+                .add_header("authorization", format!("Bearer {leaver}"), true)
+                .send(&api)
+                .await;
+            assert_eq!(
+                denied.take_json::<Value>().await.unwrap()["errcode"],
+                "M_INVALID_PARAM"
+            );
+
+            let sync_api = Service::new(crate::routing::root());
+            let url = "http://localhost/_matrix/client/unstable/org.matrix.simplified_msc3575/sync";
+            let ext = "io.element.msc4360.threads";
+            let sync = async |url: String, body: Value| {
+                request(&sync_api, member, TestClient::post(url).json(&body)).await
+            };
+            let start=sync(format!("{url}?timeout=0"),json!({"conn_id":"thread-updates","extensions":{(ext):{"enabled":true,"include_roots":true,"limit":1}}})).await;
+            let threads = &start["extensions"][ext];
+            assert_eq!(
+                threads["updates"][room][root]["thread_root"]["event_id"], *root,
+                "{start}"
+            );
+            let cursor = threads["prev_batch"].as_str().unwrap();
+            let spill = get(&api, member, &format!("{endpoint}&from={cursor}")).await;
+            assert_eq!(
+                spill["chunk"][elsewhere][&second_root]["thread_root"]["event_id"],
+                second_root
+            );
+
+            let baseline = start["pos"].as_str().unwrap();
+            send(
+                &service,
+                member,
+                room,
+                "page-in-timeline",
+                reply("in the timeline"),
+            )
+            .await;
+            let with_timeline = sync(
+                format!("{url}?timeout=0&pos={baseline}"),
+                json!({"conn_id":"thread-updates",
+                "room_subscriptions":{(room):{"timeline_limit":10}},
+                "extensions":{(ext):{"enabled":true,"include_roots":false}}}),
+            )
+            .await;
+            assert!(
+                with_timeline["rooms"][room]["timeline"].is_array(),
+                "{with_timeline}"
+            );
+            assert!(
+                with_timeline["extensions"].get(ext).is_none(),
+                "{with_timeline}"
+            );
+            let baseline = with_timeline["pos"].as_str().unwrap();
+            send(&service, member, elsewhere, "page-missed", second_reply).await;
+            let missed=sync(format!("{url}?timeout=0&pos={baseline}"),json!({"conn_id":"thread-updates","extensions":{(ext):{"enabled":true,"include_roots":false}}})).await;
+            assert_eq!(
+                missed["extensions"][ext]["updates"][elsewhere][&second_root],
+                json!({}),
+                "{missed}"
+            );
+        }
     }
 }

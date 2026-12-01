@@ -509,6 +509,15 @@ impl SyncRoomHero {
 /// Sliding-Sync extension configuration.
 #[derive(ToSchema, Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct ExtensionsConfig {
+    /// Cross-room thread activity for this request.
+    #[cfg(feature = "unstable-msc4360")]
+    #[serde(
+        default,
+        rename = "io.element.msc4360.threads",
+        skip_serializing_if = "crate::client::thread_updates::ThreadsConfig::is_disabled"
+    )]
+    #[salvo(schema(value_type = Object))]
+    pub threads: crate::client::thread_updates::ThreadsConfig,
     /// Per-request sticky event delivery (MSC4480); no separate extension cursor.
     #[cfg(feature = "unstable-msc4480")]
     #[serde(
@@ -566,6 +575,10 @@ pub struct ExtensionsConfig {
 impl ExtensionsConfig {
     /// Whether all fields are empty or `None`.
     pub fn is_empty(&self) -> bool {
+        #[cfg(feature = "unstable-msc4360")]
+        if self.threads.enabled {
+            return false;
+        }
         #[cfg(feature = "unstable-msc4480")]
         if self.sticky_events.enabled {
             return false;
@@ -590,6 +603,15 @@ impl ExtensionsConfig {
 /// Extensions specific response data.
 #[derive(ToSchema, Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Extensions {
+    /// Cross-room thread activity for this request.
+    #[cfg(feature = "unstable-msc4360")]
+    #[serde(
+        default,
+        rename = "io.element.msc4360.threads",
+        skip_serializing_if = "crate::client::thread_updates::Threads::is_empty"
+    )]
+    #[salvo(schema(value_type = Object))]
+    pub threads: crate::client::thread_updates::Threads,
     /// Sticky events not duplicated in the room timeline.
     #[cfg(feature = "unstable-msc4480")]
     #[serde(
@@ -644,6 +666,10 @@ impl Extensions {
     ///
     /// True if neither to-device, e2ee nor account data are to be found.
     pub fn is_empty(&self) -> bool {
+        #[cfg(feature = "unstable-msc4360")]
+        if !self.threads.is_empty() {
+            return false;
+        }
         #[cfg(feature = "unstable-msc4480")]
         if !self.sticky_events.is_empty() {
             return false;
@@ -668,6 +694,10 @@ impl Extensions {
 
     /// Whether the extension carries meaningful incremental updates for long-polling.
     pub fn is_empty_for_long_poll(&self) -> bool {
+        #[cfg(feature = "unstable-msc4360")]
+        if !self.threads.is_empty() {
+            return false;
+        }
         #[cfg(feature = "unstable-msc4480")]
         if !self.sticky_events.is_empty() {
             return false;
