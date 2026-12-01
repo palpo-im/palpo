@@ -341,6 +341,65 @@ mod tests {
     use crate::data::room::NewDbRoomUser;
     use crate::data::schema::*;
 
+    #[cfg(feature = "unstable-msc4563")]
+    #[tokio::test]
+    #[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL"]
+    async fn database_msc4563_uses_the_recipients_current_direct_rooms() {
+        use serde_json::json;
+
+        use crate::core::events::room::power_levels::{RoomPowerLevels, RoomPowerLevelsSource};
+        use crate::core::room_version_rules::AuthorizationRules;
+        use crate::core::serde::RawJson;
+
+        crate::test_database::init();
+        let alice = UserId::parse("@msc4563-alice:example.org").unwrap();
+        let bob = UserId::parse("@msc4563-bob:example.org").unwrap();
+        let room = RoomId::parse("!msc4563:example.org").unwrap();
+        let levels =
+            RoomPowerLevels::new(RoomPowerLevelsSource::None, &AuthorizationRules::V11, []);
+        let actions = async |recipient: &UserId, event_type: &str, count| {
+            let rules = Ruleset::server_default(recipient);
+            let event = RawJson::from_value(&json!({
+                "type": event_type, "sender": "@msc4563-sender:example.org", "content": {}
+            }))
+            .unwrap();
+            let actions =
+                data::user::pusher::get_actions(recipient, &rules, &levels, &event, &room, count)
+                    .await
+                    .unwrap();
+            serde_json::to_value(actions).unwrap()
+        };
+
+        let direct = json!({"@peer:example.org": [room.as_str()]});
+        data::user::set_data(&alice, None, "m.direct", direct.clone())
+            .await
+            .unwrap();
+        data::user::set_data(&bob, Some(room.clone()), "m.direct", direct)
+            .await
+            .unwrap();
+        for event_type in ["m.room.message", "m.room.encrypted"] {
+            assert_eq!(
+                actions(&alice, event_type, 5).await,
+                json!(["notify", {"set_tweak":"sound","value":"default"}])
+            );
+            assert_eq!(actions(&bob, event_type, 2).await, json!(["notify"]));
+        }
+        data::user::delete_global_data(&alice, "m.direct")
+            .await
+            .unwrap();
+        assert_eq!(
+            actions(&alice, "m.room.message", 2).await,
+            json!(["notify"])
+        );
+        data::user::set_data(&alice, None, "m.direct", json!({"@peer:example.org":false}))
+            .await
+            .unwrap();
+        assert_eq!(
+            actions(&alice, "m.room.message", 2).await,
+            json!(["notify"])
+        );
+    }
+
     fn gateway(body: &'static str, status: &'static str) -> (Url, std::thread::JoinHandle<()>) {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

@@ -50,7 +50,13 @@ impl Ruleset {
             .into(),
             underride: [
                 ConditionalPushRule::call(),
+                #[cfg(feature = "unstable-msc4563")]
+                ConditionalPushRule::encrypted_direct(),
+                #[cfg(not(feature = "unstable-msc4563"))]
                 ConditionalPushRule::encrypted_room_one_to_one(),
+                #[cfg(feature = "unstable-msc4563")]
+                ConditionalPushRule::direct(),
+                #[cfg(not(feature = "unstable-msc4563"))]
                 ConditionalPushRule::room_one_to_one(),
                 ConditionalPushRule::message(),
                 ConditionalPushRule::encrypted(),
@@ -82,6 +88,30 @@ impl Ruleset {
     /// - `server_default`: the new server-default push rules. This ruleset must not contain
     ///   non-default rules.
     pub fn update_with_server_default(&mut self, mut new_server_default: Ruleset) {
+        // Preserve customized actions and enabled flags when switching the MSC4563 build
+        // feature in either direction. An existing setting for the active ID takes precedence.
+        for (legacy, direct) in [
+            (".m.rule.room_one_to_one", ".eu.cyrneko.msc4563.direct"),
+            (
+                ".m.rule.encrypted_room_one_to_one",
+                ".eu.cyrneko.msc4563.encrypted_direct",
+            ),
+        ] {
+            let (from, to) = if new_server_default.underride.contains(direct) {
+                (legacy, direct)
+            } else {
+                (direct, legacy)
+            };
+            if new_server_default.underride.contains(to)
+                && !self.underride.contains(to)
+                && self.underride.get(from).is_some_and(|rule| rule.default)
+                && let Some(mut rule) = self.underride.shift_take(from)
+            {
+                rule.rule_id = to.to_owned();
+                self.underride.insert(rule);
+            }
+        }
+
         // Copy the default rules states from the old rules to the new rules and remove
         // the server-default rules from the old rules.
         macro_rules! copy_rules_state {
@@ -447,6 +477,41 @@ impl ConditionalPushRule {
         }
     }
 
+    /// Matches encrypted events in a room listed in the recipient's `m.direct`.
+    #[cfg(feature = "unstable-msc4563")]
+    pub fn encrypted_direct() -> Self {
+        Self::direct_message_rule(
+            PredefinedUnderrideRuleId::EncryptedDirect,
+            "m.room.encrypted",
+        )
+    }
+
+    /// Matches messages in a room listed in the recipient's `m.direct`.
+    #[cfg(feature = "unstable-msc4563")]
+    pub fn direct() -> Self {
+        Self::direct_message_rule(PredefinedUnderrideRuleId::Direct, "m.room.message")
+    }
+
+    #[cfg(feature = "unstable-msc4563")]
+    fn direct_message_rule(id: PredefinedUnderrideRuleId, event_type: &str) -> Self {
+        Self {
+            rule_id: id.to_string(),
+            default: true,
+            enabled: true,
+            conditions: vec![
+                DirectMessage,
+                EventMatch(EventMatchConditionData::new(
+                    "type".into(),
+                    event_type.into(),
+                )),
+            ],
+            actions: vec![
+                Action::Notify,
+                Action::SetTweak(Tweak::Sound(SoundTweakValue::Default)),
+            ],
+        }
+    }
+
     /// Matches all chat messages.
     pub fn message() -> Self {
         Self {
@@ -751,6 +816,16 @@ pub enum PredefinedUnderrideRuleId {
     /// `.m.rule.call`
     Call,
 
+    /// `.eu.cyrneko.msc4563.encrypted_direct`
+    #[cfg(feature = "unstable-msc4563")]
+    #[palpo_enum(rename = ".eu.cyrneko.msc4563.encrypted_direct")]
+    EncryptedDirect,
+
+    /// `.eu.cyrneko.msc4563.direct`
+    #[cfg(feature = "unstable-msc4563")]
+    #[palpo_enum(rename = ".eu.cyrneko.msc4563.direct")]
+    Direct,
+
     /// `.m.rule.encrypted_room_one_to_one`
     EncryptedRoomOneToOne,
 
@@ -858,6 +933,50 @@ mod tests {
     use super::PredefinedUnderrideRuleId;
     use crate::push::{Action, ConditionalPushRule, Ruleset};
     use crate::user_id;
+
+    #[test]
+    fn msc4563_switch_preserves_customized_direct_notifications() {
+        let user = user_id!("@user:localhost");
+        for (legacy, direct) in [
+            (".m.rule.room_one_to_one", ".eu.cyrneko.msc4563.direct"),
+            (
+                ".m.rule.encrypted_room_one_to_one",
+                ".eu.cyrneko.msc4563.encrypted_direct",
+            ),
+        ] {
+            let (old_id, active_id) = if cfg!(feature = "unstable-msc4563") {
+                (legacy, direct)
+            } else {
+                (direct, legacy)
+            };
+            let mut set = Ruleset::server_default(user);
+            let mut old = set.underride.shift_take(active_id).unwrap();
+            old.rule_id = old_id.to_owned();
+            old.enabled = false;
+            old.actions.clear();
+            set.underride.insert(old.clone());
+            set.update_with_server_default(Ruleset::server_default(user));
+            assert!(!set.underride.contains(old_id));
+            let active = set.underride.get(active_id).unwrap();
+            assert!(!active.enabled);
+            assert!(active.actions.is_empty());
+
+            old.enabled = true;
+            set.underride.insert(old);
+            set.update_with_server_default(Ruleset::server_default(user));
+            assert!(!set.underride.get(active_id).unwrap().enabled);
+        }
+    }
+
+    #[cfg(feature = "unstable-msc4563")]
+    #[test]
+    fn msc4563_condition_round_trips_with_the_unstable_kind() {
+        use crate::push::PushCondition;
+        let wire = serde_json::json!({"kind": "eu.cyrneko.msc4563.direct_message"});
+        let parsed: PushCondition = serde_json::from_value(wire.clone()).unwrap();
+        assert!(matches!(parsed, PushCondition::DirectMessage));
+        assert_eq!(serde_json::to_value(parsed).unwrap(), wire);
+    }
 
     #[test]
     fn update_with_server_default() {
