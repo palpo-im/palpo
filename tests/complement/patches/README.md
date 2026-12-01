@@ -44,6 +44,19 @@ These tests run before the image build and again in the full suite. The
 required-case manifest enforces both the helper tests and the original room
 publication assertion.
 
+## restricted-join-failover.patch
+
+The restricted-join failover fixture grants Bob invite power on hs1 before
+Charlie leaves via hs3. The leave can reach hs2 before the power-level event
+it references. Once Charlie leaves, hs3 can refuse hs2's request for that
+missing predecessor. Both the [main run](https://github.com/palpo-im/palpo/actions/runs/46556009338/job/142331108344)
+and the [PR run](https://github.com/palpo-im/palpo/actions/runs/46562204347/job/142352228340)
+timed out waiting for Bob to see Charlie leave.
+
+Bob now waits for the exact power-level event in his timeline before Charlie
+leaves. The fixture then checks leave propagation and join failover in both
+room versions.
+
 ## registration-uiaa.patch
 
 - Complete an advertised dummy-only UIAA registration flow with the issued
