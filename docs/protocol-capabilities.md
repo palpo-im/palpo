@@ -128,6 +128,20 @@ feature combinations beyond default/all, client/peer interoperability, and Space
 or membership topology × permission × room-version combinations. Historical test
 counts or passing advertisement tests must not be used as a substitute for that work.
 
+## Cross-room thread updates
+
+The `unstable-msc4360` server feature exposes the authenticated backward
+pagination endpoint `GET /_matrix/client/unstable/io.element.msc4360/thread_updates`.
+Pass `dir=b`, reuse `next_batch` as `from`, and keep the original `to`
+bound. Continuations retain the original publication window and are bound to
+the user and device. Room membership and event visibility are checked again
+on each request. The database records activity even when the endpoint is
+disabled. On the MSC4186 unstable sync route, request
+`io.element.msc4360.threads` per request. With `include_roots=false`,
+the server omits threads whose updates all appear in the returned timelines.
+With `include_roots=true`, it includes a root and a reader-specific reply
+aggregation. A limited response can be continued through the pagination endpoint.
+
 ## MatrixRTC transport discovery
 
 Set `[rtc] enabled = true` to enable authenticated `GET /_matrix/client/v1/rtc/transports`

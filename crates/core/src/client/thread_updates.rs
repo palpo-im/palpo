@@ -1,8 +1,8 @@
 //! Experimental MSC4360 cross-room thread-update wire contracts.
 //!
 //! Adapted from Ruma ea7c5471cf46bb04be3efeac4d9ee4c937842446; its MIT notice is
-//! retained in `sync_events/v4/LICENSE-ruma`. These models do not register routes,
-//! advertise support, implement cursors, or authorize access to thread roots.
+//! retained in `sync_events/v4/LICENSE-ruma`. The optional server feature uses these
+//! models for sync and authenticated pagination.
 
 use std::collections::BTreeMap;
 
@@ -13,7 +13,7 @@ use crate::events::AnySyncTimelineEvent;
 use crate::serde::RawJson;
 use crate::{Direction, MatrixError, MatrixResult, OwnedEventId, OwnedRoomId};
 
-/// Authenticated GET endpoint, pending server implementation.
+/// Authenticated GET endpoint for the experimental server feature.
 pub const PATH: &str = "/_matrix/client/unstable/io.element.msc4360/thread_updates";
 /// Name of the optional sync extension.
 pub const EXTENSION: &str = "io.element.msc4360.threads";

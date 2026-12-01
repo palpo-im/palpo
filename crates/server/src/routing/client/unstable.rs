@@ -10,6 +10,9 @@ pub(super) fn router() -> Router {
         .hoop(hoops::limit_rate)
         .push(super::profile_query::router())
         .push(super::delayed_event::authed_router());
+    #[cfg(feature = "unstable-msc4360")]
+    let authed =
+        authed.push(Router::with_path("io.element.msc4360/thread_updates").get(thread_updates));
     let authed = authed.push(
         Router::with_path("org.matrix.msc4143/rtc/transports").get(super::rtc::unstable_transports),
     );
@@ -168,4 +171,21 @@ pub(super) async fn auth_metadata(res: &mut Response) -> JsonResult<serde_json::
     })?;
 
     json_ok(metadata)
+}
+
+#[cfg(feature = "unstable-msc4360")]
+#[handler]
+async fn thread_updates(
+    req: &mut Request,
+    depot: &mut Depot,
+) -> crate::JsonResult<crate::core::client::thread_updates::ThreadUpdatesResBody> {
+    use crate::DepotExt as _;
+    let authed = depot.authed_info()?;
+    let args = req
+        .parse_queries()
+        .map_err(|_| MatrixError::invalid_param("Invalid thread update query"))?;
+    json_ok(
+        crate::room::thread::updates::page(authed.user_id(), authed.require_device_id()?, args)
+            .await?,
+    )
 }

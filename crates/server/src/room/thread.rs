@@ -12,6 +12,8 @@ use crate::room::timeline;
 use crate::{AppResult, MatrixError, SnPduEvent, data};
 
 mod pagination;
+#[cfg(feature = "unstable-msc4360")]
+pub(crate) mod updates;
 
 const THREAD_SCAN_BUDGET: usize = 512;
 const THREAD_SCAN_BATCH: usize = 128;
