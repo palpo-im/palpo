@@ -13,7 +13,7 @@ pub struct DelayedEventsConfig {
     /// feature is not advertised; lookup and management routes remain available
     /// so existing delayed events can still be inspected or cancelled, but they
     /// are not sent automatically until the feature is enabled again. Disabled
-    /// by default while MSC4140 is unstable.
+    /// by default.
     ///
     /// default: false
     #[serde(default)]

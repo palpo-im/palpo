@@ -1,6 +1,6 @@
 //! Endpoints for sending and interacting with delayed events.
 //!
-//! Delayed events are an unstable feature added by [MSC4140].
+//! [MSC4140] defines scheduling, lookup and management of delayed events.
 //!
 //! [MSC4140]: https://github.com/matrix-org/matrix-spec-proposals/pull/4140
 

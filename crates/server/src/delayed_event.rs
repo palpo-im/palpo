@@ -258,7 +258,7 @@ async fn deliver_after_commit(room_id: &RoomId, event_id: &EventId) {
 fn delayed_pdu_builder(event: &DbDelayedEvent) -> AppResult<PduBuilder> {
     let mut unsigned = BTreeMap::new();
     unsigned.insert(
-        crate::event::DELAY_ID_UNSIGNED_KEY.to_owned(),
+        crate::event::STORED_DELAY_ID_KEY.to_owned(),
         to_raw_value(&event.delay_id)?,
     );
     Ok(PduBuilder {
