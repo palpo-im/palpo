@@ -17,6 +17,7 @@ markdown = ["dep:pulldown-cmark"]
 
 ring-compat = ["dep:subslice"]
 compat-empty-string-null = []
+compat-push-unicode-word-boundaries = []
 
 # unstable: by using any of these, you opt out of all semver guarantees Palpo
 #           otherwise provides!

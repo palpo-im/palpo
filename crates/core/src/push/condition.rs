@@ -618,10 +618,63 @@ trait CharExt {
     fn is_word_char(&self) -> bool;
 }
 
+/// The characters that can be part of a word, as the content of a regex character class.
+///
+/// This respects the spec, which defines a word boundary as any character not in the sets
+/// `[A-Z]`, `[a-z]`, `[0-9]` or `_`.
+#[cfg(not(feature = "compat-push-unicode-word-boundaries"))]
+const WORD_CHARS: &str = "A-Za-z0-9_";
+
+/// The characters that can be part of a word, as the content of a regex character class.
+///
+/// This deviates from the spec. It is adapted from the [Unicode word boundary rules], which don't
+/// define such a list, without Hangul because Korean attaches particles to words, and without emoji
+/// modifiers like `U+FE0F`.
+///
+/// [Unicode word boundary rules]: https://www.unicode.org/reports/tr29/#Word_Boundary_Rules
+#[cfg(feature = "compat-push-unicode-word-boundaries")]
+const WORD_CHARS: &str = r"\p{wb=ALetter}\p{wb=Hebrew_Letter}\p{wb=Numeric}\p{wb=ExtendNumLet}\p{wb=Extend}--[\p{sc=Hangul}\p{Variation_Selector}\p{Emoji_Modifier}]";
+
 impl CharExt for char {
     fn is_word_char(&self) -> bool {
+        #[cfg(feature = "compat-push-unicode-word-boundaries")]
+        if !self.is_ascii() {
+            static WORD_CHAR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+                regex::Regex::new(&format!("^[{WORD_CHARS}]$"))
+                    .expect("regex construction should succeed")
+            });
+
+            return WORD_CHAR.is_match(self.encode_utf8(&mut [0; 4]));
+        }
+
         self.is_ascii_alphanumeric() || *self == '_'
     }
+}
+
+fn word_regex(pattern: String) -> Option<Regex> {
+    #[cfg(feature = "compat-push-unicode-word-boundaries")]
+    {
+        // Keep recently used patterns because compiling Unicode classes is expensive.
+        static CACHE: std::sync::Mutex<BTreeMap<String, Regex>> =
+            std::sync::Mutex::new(BTreeMap::new());
+        let cached = || {
+            CACHE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        if let Some(regex) = cached().get(&pattern) {
+            return Some(regex.clone());
+        }
+        let regex = Regex::new(&pattern).ok()?;
+        let mut cache = cached();
+        if cache.len() >= 32 {
+            cache.clear();
+        }
+        cache.insert(pattern, regex.clone());
+        Some(regex)
+    }
+    #[cfg(not(feature = "compat-push-unicode-word-boundaries"))]
+    Regex::new(&pattern).ok()
 }
 
 /// Additional functions for string matching.
@@ -654,8 +707,8 @@ trait StrExt {
     ///
     /// The pattern can be a glob with wildcards `*` and `?`.
     ///
-    /// A word boundary is defined as the start or end of the value, or any
-    /// character not in the sets `[A-Z]`, `[a-z]`, `[0-9]` or `_`.
+    /// A boundary is the start or end of the value or a non-word character.
+    /// `WORD_CHARS` defines the character class for the selected build.
     ///
     /// The match is case sensitive.
     fn matches_word(&self, pattern: &str) -> bool;
@@ -716,40 +769,56 @@ impl StrExt for str {
         let has_wildcards = pattern.contains(['?', '*']);
 
         if has_wildcards {
-            let mut chunks: Vec<String> = vec![];
-            let mut prev_wildcard = false;
-            let mut chunk_start = 0;
+            // The match starts and ends at a word boundary. A non-word character there is a
+            // boundary itself, and so is a `*`, which can stretch to the start or end of the line.
+            // `\b` uses `\w` instead of `WORD_CHARS`, and lookarounds are not supported.
+            let non_word = format!("[^{WORD_CHARS}]");
+            let non_word_char = format!(r"[^\n{WORD_CHARS}]");
+            if pattern == "?" {
+                let regex = format!("(?:^|{non_word}).(?:{non_word}|$)|{non_word_char}");
+                return word_regex(regex).is_some_and(|re| re.is_match(self.as_bytes()));
+            }
 
-            for (i, c) in pattern.char_indices() {
-                if matches!(c, '?' | '*') && !prev_wildcard {
-                    if i != 0 {
-                        chunks.push(regex::escape(&pattern[chunk_start..i]));
-                        chunk_start = i;
-                    }
+            let (start, pattern) = if pattern.trim_start_matches('?').starts_with('*') {
+                (String::new(), pattern)
+            } else if let Some(rest) = pattern.strip_prefix('?') {
+                (format!("(?:(?:^|{non_word}).|{non_word_char})"), rest)
+            } else if pattern.chars().next().is_some_and(|c| c.is_word_char()) {
+                (format!("(?:^|{non_word})"), pattern)
+            } else {
+                (String::new(), pattern)
+            };
+            let (end, pattern) = if pattern.trim_end_matches('?').ends_with('*') {
+                (String::new(), pattern)
+            } else if let Some(rest) = pattern.strip_suffix('?') {
+                (format!("(?:.(?:{non_word}|$)|{non_word_char})"), rest)
+            } else if pattern
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_word_char())
+            {
+                (format!("(?:{non_word}|$)"), pattern)
+            } else {
+                (String::new(), pattern)
+            };
 
-                    prev_wildcard = true;
-                } else if prev_wildcard {
-                    let chunk = &pattern[chunk_start..i];
-                    chunks.push(chunk.wildcards_to_regex());
-
-                    chunk_start = i;
-                    prev_wildcard = false;
+            let mut regex = start;
+            let mut remaining = pattern;
+            while !remaining.is_empty() {
+                let is_wildcard = remaining.starts_with(['?', '*']);
+                let end = remaining
+                    .find(|c| matches!(c, '?' | '*') != is_wildcard)
+                    .unwrap_or(remaining.len());
+                let (chunk, rest) = remaining.split_at(end);
+                if is_wildcard {
+                    regex.push_str(&chunk.wildcards_to_regex());
+                } else {
+                    regex.push_str(&regex::escape(chunk));
                 }
+                remaining = rest;
             }
-
-            let len = pattern.len();
-            if !prev_wildcard {
-                chunks.push(regex::escape(&pattern[chunk_start..len]));
-            } else if prev_wildcard {
-                let chunk = &pattern[chunk_start..len];
-                chunks.push(chunk.wildcards_to_regex());
-            }
-
-            // The word characters in ASCII compatible mode (with the `-u` flag) match the
-            // definition in the spec: any character not in the set `[A-Za-z0-9_]`.
-            let regex = format!(r"(?-u:^|\W|\b){}(?-u:\b|\W|$)", chunks.concat());
-            let re = Regex::new(&regex).expect("regex construction should succeed");
-            re.is_match(self.as_bytes())
+            regex.push_str(&end);
+            word_regex(regex).is_some_and(|re| re.is_match(self.as_bytes()))
         } else {
             match self.find(pattern) {
                 Some(start) => {
@@ -812,6 +881,91 @@ type HasThreadSubscriptionFuture<'a> = Pin<Box<dyn Future<Output = bool> + 'a>>;
 #[cfg(not(target_family = "wasm"))]
 type HasThreadSubscriptionFn =
     dyn for<'a> Fn(&'a EventId) -> HasThreadSubscriptionFuture<'a> + Send + Sync;
+
+#[cfg(test)]
+mod word_matching_tests {
+    use super::StrExt;
+
+    #[test]
+    fn words_match() {
+        assert!("foo bar".matches_word("foo"));
+        assert!(!"Foo bar".matches_word("foo"));
+        assert!(!"foobar".matches_word("foo"));
+        assert!("foobar foo".matches_word("foo"));
+        assert!(!"foobar foobar".matches_word("foo"));
+        assert!(!"foobar bar".matches_word("bar bar"));
+        assert!("foobar bar bar".matches_word("bar bar"));
+        assert!(!"foobar bar barfoo".matches_word("bar bar"));
+        assert!("conduit ⚡️".matches_word("conduit ⚡️"));
+        assert!("conduit ⚡️".matches_word("conduit"));
+        assert!("conduit ⚡️".matches_word("⚡️"));
+        assert!("conduit⚡️".matches_word("conduit"));
+        assert!("conduit⚡️".matches_word("⚡️"));
+        assert!("⚡️conduit".matches_word("conduit"));
+        assert!("⚡️conduit".matches_word("⚡️"));
+        assert!("Ruma Dev👩‍💻".matches_word("Dev"));
+        assert!("Ruma Dev👩‍💻".matches_word("👩‍💻"));
+        assert!("Ruma Dev👩‍💻".matches_word("Dev👩‍💻"));
+
+        // Regex syntax is escaped
+        assert!(!"matrix".matches_word(r"\w*"));
+        assert!(r"\w".matches_word(r"\w*"));
+        assert!(!"matrix".matches_word("[a-z]*"));
+        assert!("[a-z] and [0-9]".matches_word("[a-z]*"));
+        assert!(!"m".matches_word("[[:alpha:]]?"));
+        assert!("[[:alpha:]]!".matches_word("[[:alpha:]]?"));
+
+        // From the spec: <https://spec.matrix.org/v1.19/client-server-api/#conditions-1>
+        assert!("An example event.".matches_word("ex*ple"));
+        assert!("exple".matches_word("ex*ple"));
+        assert!("An exciting triple-whammy".matches_word("ex*ple"));
+    }
+
+    #[test]
+    #[cfg(feature = "compat-push-unicode-word-boundaries")]
+    fn unicode_words_match() {
+        assert!(!"ǝlqɐʇ".matches_word("lq"));
+        assert!(!"ǝlqɐʇ".matches_word("l*q"));
+        assert!(!"passé".matches_word("pass"));
+        assert!(!"cafe\u{301}".matches_word("cafe"));
+        assert!("Ruma Dev👩‍💻".matches_word("Dev"));
+        assert!("conduit⚡️".matches_word("conduit"));
+        assert!("⚡️conduit".matches_word("conduit"));
+        assert!("👍🏻conduit".matches_word("conduit"));
+        assert!("❤️you".matches_word("❤️"));
+        assert!("foo.bar".matches_word("foo"));
+        assert!("สวัสดีครับ".matches_word("ครับ"));
+        assert!("私は東京に住む".matches_word("東京"));
+        assert!("Linuxを使う".matches_word("Linux"));
+        assert!("서울에".matches_word("서울"));
+        assert!(!"ǝlq".matches_word("?q"));
+        assert!("-lq".matches_word("?q"));
+        assert!(!"lqɐ".matches_word("l?"));
+        assert!(!"éa".matches_word("?"));
+        assert!("é".matches_word("?"));
+        assert!("passé crème".matches_word("pass? cr?me"));
+        assert!(!"passés".matches_word("pass?"));
+        assert!("Ελληνικά".matches_word("Ελλ*κά"));
+        assert!(!"Ελληνικά".matches_word("Ελλ?"));
+        assert!("私は東京に住む".matches_word("東?"));
+        assert!(!"ǝlqɐʇx".matches_word("ǝ*ɐ?"));
+    }
+
+    #[test]
+    fn consecutive_wildcards_keep_their_minimum_length() {
+        assert!("axxb".matches_word("a?**?b"));
+        assert!(!"axb".matches_word("a?**?b"));
+        assert!("mid-word!".matches_word("*word?"));
+        assert_eq!(
+            "passé".matches_word("pass"),
+            !cfg!(feature = "compat-push-unicode-word-boundaries")
+        );
+        assert_eq!(
+            "passé".matches_word("p*s"),
+            !cfg!(feature = "compat-push-unicode-word-boundaries")
+        );
+    }
+}
 
 #[cfg(test)]
 mod serde_tests {
