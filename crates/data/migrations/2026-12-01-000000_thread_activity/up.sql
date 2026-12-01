@@ -57,6 +57,11 @@ WITH edges AS (
     WHERE p.live_published_sn IS NOT NULL
 )
 INSERT INTO thread_activity(event_id,room_id,root_id,published_sn,direct_reply)
-SELECT c.event_id,c.room_id,COALESCE(c.thread_id,t.thread_id,t.event_id),c.sn,c.direct
+SELECT c.event_id,c.room_id,
+       CASE WHEN c.direct THEN COALESCE(t.event_id,c.thread_id)
+            ELSE COALESCE(c.thread_id,t.thread_id,parent.event_id,t.event_id) END,
+       c.sn,c.direct
 FROM candidates c LEFT JOIN event_points t ON t.event_id=c.target AND t.room_id=c.room_id
-WHERE COALESCE(c.thread_id,t.thread_id,t.event_id) IS NOT NULL;
+LEFT JOIN edges parent ON parent.child_id=t.event_id AND parent.room_id=c.room_id
+                      AND parent.rel_type='m.thread'
+WHERE c.thread_id IS NOT NULL OR t.event_id IS NOT NULL;
