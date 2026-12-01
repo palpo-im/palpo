@@ -264,7 +264,25 @@ async fn v4_room_sync() {
         "{expanded}"
     );
     let retry = post(&service, "v4-owner", path.into(), body.clone()).await;
-    assert_eq!(expanded["rooms"], retry["rooms"]);
+    let room_payloads = |mut response: Value| {
+        let mut rooms = response["rooms"].take();
+        for room in rooms.as_object_mut().unwrap().values_mut() {
+            for field in ["timeline", "required_state"] {
+                if let Some(events) = room.get_mut(field).and_then(Value::as_array_mut) {
+                    for event in events {
+                        if let Some(unsigned) =
+                            event.get_mut("unsigned").and_then(Value::as_object_mut)
+                        {
+                            // Event age is measured when the response is rendered.
+                            unsigned.remove("age");
+                        }
+                    }
+                }
+            }
+        }
+        rooms
+    };
+    assert_eq!(room_payloads(expanded), room_payloads(retry));
     let mut bad = send(
         TestClient::post(path)
             .add_header("Authorization", "Bearer v4-outsider", true)
