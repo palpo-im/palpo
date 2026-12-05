@@ -74,6 +74,72 @@ fn decoded(events: &[EduBuf]) -> Vec<Value> {
 
 #[tokio::test]
 #[ignore = "run alone with an empty dedicated PALPO_TEST_DATABASE_URL"]
+async fn rejected_pdu_survives_its_batch_without_blocking_new_traffic() {
+    configure();
+    let server = crate::core::server_name!("recipient.example");
+    let kind = OutgoingKind::Normal(server.to_owned());
+    let failed = crate::core::event_id!("$failed").to_owned();
+    let accepted = crate::core::event_id!("$accepted").to_owned();
+    let mut ids = Vec::new();
+    for event in [accepted.clone(), failed.clone()] {
+        ids.push(
+            super::super::queue_request(&kind, &SendingEventType::Pdu(event))
+                .await
+                .unwrap(),
+        );
+    }
+    let rows = super::super::queued_requests(&kind, 2).await.unwrap();
+    super::super::claim_queued_requests(&rows).await.unwrap();
+    let response = serde_json::from_value(json!({"pdus": {
+        "$accepted": {}, "$failed": {"error":"temporary failure"}, "$unsent": {"error":"unrelated"}
+    }}))
+    .unwrap();
+    let rejected = super::super::rejected_pdus(server, vec![accepted, failed.clone()], response);
+    assert_eq!(rejected, vec![failed.clone()]);
+    acknowledge_destination(&kind, None, &ids, &rejected)
+        .await
+        .unwrap();
+
+    let next = super::super::queue_request(&kind, &SendingEventType::Flush)
+        .await
+        .unwrap();
+    let ready = super::super::queued_requests(&kind, 10).await.unwrap();
+    assert_eq!(ready, vec![(next, SendingEventType::Flush)]);
+    data::sending::reset_destination_retry(server)
+        .await
+        .unwrap();
+    let ready = super::super::queued_requests(&kind, 10).await.unwrap();
+    assert_eq!(ready.len(), 2);
+    assert_eq!(ready[0].1, SendingEventType::Pdu(failed));
+    assert!(
+        ready[0].0 > ids[1],
+        "resubmit in a fresh federation transaction"
+    );
+    let claimed = super::super::claim_queued_requests(&ready).await.unwrap();
+    assert_eq!(
+        claimed,
+        super::super::active_requests_for(&kind).await.unwrap()
+    );
+    let retry_ids = claimed.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+    acknowledge_destination(&kind, None, &retry_ids, &[])
+        .await
+        .unwrap();
+    assert!(
+        super::super::active_requests_for(&kind)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        super::super::queued_requests(&kind, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+#[ignore = "run alone with an empty dedicated PALPO_TEST_DATABASE_URL"]
 async fn review_outbound_windows_are_bounded_and_acknowledged_atomically() {
     configure();
     let server: &ServerName = REMOTE.try_into().unwrap();
@@ -276,7 +342,11 @@ async fn review_outbound_windows_are_bounded_and_acknowledged_atomically() {
         },
         receipt: data::sending::SelectorPosition::complete(2000),
     };
-    assert!(acknowledge_destination(&kind, Some(&window)).await.is_err());
+    assert!(
+        acknowledge_destination(&kind, Some(&window), &[id], &[])
+            .await
+            .is_err()
+    );
     assert_eq!(
         data::sending::get_edu_cursor(server).await.unwrap(),
         Some(99)
@@ -309,7 +379,9 @@ async fn review_outbound_windows_are_bounded_and_acknowledged_atomically() {
         2
     );
     execute("DROP TRIGGER review_selector_ack ON outgoing_requests").await;
-    acknowledge_destination(&kind, Some(&window)).await.unwrap();
+    acknowledge_destination(&kind, Some(&window), &[id], &[])
+        .await
+        .unwrap();
     assert_eq!(
         data::sending::get_edu_cursor(server).await.unwrap(),
         Some(100)

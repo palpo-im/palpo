@@ -69,7 +69,7 @@ async fn assert_queued(name: &str, event: &EventId, expected: bool) {
 }
 
 async fn deliver(name: &str, event: &EventId) {
-    send_events(kind(name), vec![SendingEventType::Pdu(event.to_owned())])
+    send_events(kind(name), vec![SendingEventType::Pdu(event.to_owned())], 1)
         .await
         .unwrap();
 }

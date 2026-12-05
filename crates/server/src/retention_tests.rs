@@ -478,6 +478,7 @@ async fn purge_queue_and_search_pages() {
         crate::sending::send_events(
             kind,
             vec![crate::sending::SendingEventType::Pdu(ids[0].clone())],
+            1,
         )
         .await
         .unwrap();
@@ -513,6 +514,7 @@ async fn purge_queue_and_search_pages() {
     crate::sending::send_events(
         crate::sending::OutgoingKind::Appservice("retention-test-unregistered".to_owned()),
         vec![crate::sending::SendingEventType::Pdu(ids[0].clone())],
+        1,
     )
     .await
     .unwrap();
