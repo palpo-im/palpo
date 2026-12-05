@@ -6,10 +6,10 @@ use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use diesel::{ExpressionMethods, QueryDsl};
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
 use futures_util::stream::{FuturesUnordered, StreamExt};
-#[cfg(not(feature = "unstable-msc4495"))]
 use horme::RunQueryDsl;
 use tokio::sync::mpsc;
 
@@ -305,44 +305,38 @@ async fn process(receiver: &mut mpsc::Receiver<super::WakeupMessage>) -> AppResu
 /// One destination owns its preparation, network exchange and acknowledgement.
 /// Dropping this future leaves all claimed rows and cursors recoverable.
 async fn destination_transaction(kind: &OutgoingKind) -> AppResult<bool> {
-    let active = super::active_requests_for(kind).await?;
-    let mut events: Vec<_> = active.into_iter().map(|(_, event)| event).collect();
-    if events.is_empty() {
+    let mut claimed = super::active_requests_for(kind).await?;
+    if claimed.is_empty() {
         let queued = super::queued_requests(kind, super::QUEUED_REQUEST_LIMIT).await?;
-        events = super::claim_queued_requests(&queued).await?;
+        claimed = super::claim_queued_requests(&queued).await?;
     }
     let mut window = None;
     if let OutgoingKind::Normal(server) = kind {
-        let durable_edus = events
+        let durable_edus = claimed
             .iter()
-            .filter(|event| matches!(event, SendingEventType::Edu(_)))
+            .filter(|(_, event)| matches!(event, SendingEventType::Edu(_)))
             .count();
         let selected =
             select_edu_window(server, super::EDU_LIMIT.saturating_sub(durable_edus)).await?;
-        if !selected.events.is_empty() {
-            if events.is_empty() {
-                // Dynamic-only wakeups need a durable retry anchor too.
-                let id = super::queue_request(kind, &SendingEventType::Flush).await?;
-                events = super::claim_queued_requests(&[(id, SendingEventType::Flush)]).await?;
-                if events.is_empty() {
-                    return Ok(false);
-                }
-            }
-            events.extend(selected.events.iter().cloned().map(SendingEventType::Edu));
+        if claimed.is_empty() && !selected.events.is_empty() {
+            let id = super::queue_request(kind, &SendingEventType::Flush).await?;
+            claimed = super::claim_queued_requests(&[(id, SendingEventType::Flush)]).await?;
         }
-        if !events.is_empty() {
-            window = Some(selected);
-        }
+        window = Some(selected);
     }
-    if events.is_empty() {
+    if claimed.is_empty() {
         #[cfg(test)]
         selection_tests::pause_empty_probe(kind).await;
         return Ok(false);
     }
-    super::send_events(kind.clone(), events)
+    let (ids, mut events): (Vec<_>, Vec<_>) = claimed.into_iter().unzip();
+    if let Some(window) = &window {
+        events.extend(window.events.iter().cloned().map(SendingEventType::Edu));
+    }
+    let rejected = super::send_events(kind.clone(), events, *ids.last().unwrap())
         .await
         .map_err(|(_, error)| error)?;
-    acknowledge_destination(kind, window.as_ref()).await?;
+    acknowledge_destination(kind, window.as_ref(), &ids, &rejected).await?;
     #[cfg(feature = "unstable-msc4532")]
     if let Err(error) = crate::user::presence::revised::queue_completed(kind).await {
         warn!(?error, "presence delivery recovery failed");
@@ -353,7 +347,12 @@ async fn destination_transaction(kind: &OutgoingKind) -> AppResult<bool> {
 #[cfg(test)]
 use crate::data::pool::TransactionConnection;
 
-async fn acknowledge_destination(kind: &OutgoingKind, window: Option<&EduWindow>) -> AppResult<()> {
+async fn acknowledge_destination(
+    kind: &OutgoingKind,
+    window: Option<&EduWindow>,
+    ids: &[i64],
+    rejected: &[crate::core::OwnedEventId],
+) -> AppResult<()> {
     data::connect().transaction::<_, crate::AppError, _>(async |conn| {
         if let (OutgoingKind::Normal(server), Some(window)) = (kind, window) {
             #[cfg(feature = "unstable-msc4495")]
@@ -371,7 +370,22 @@ async fn acknowledge_destination(kind: &OutgoingKind, window: Option<&EduWindow>
             data::sending::confirm_selector_position(conn, server, "device", &window.device).await?;
             data::sending::confirm_selector_position(conn, server, "receipt", &window.receipt).await?;
         }
-        super::delete_active_requests_with_connection(conn, kind).await?;
+        if !rejected.is_empty() {
+            // Rotate the queue ID only after an explicit remote rejection. An ACK
+            // rollback restores the original ID and the same transport transaction.
+            diesel::sql_query(
+                "UPDATE outgoing_requests SET id = DEFAULT, state = 'pdu_retry', \
+                 retry_count = LEAST(retry_count, 54) + 1, last_failed_at = $1 \
+                 WHERE id = ANY($2) AND state = 'pending' AND pdu_id = ANY($3)"
+            ).bind::<diesel::sql_types::BigInt,_>(crate::core::UnixMillis::now().get() as i64)
+             .bind::<diesel::sql_types::Array<diesel::sql_types::BigInt>,_>(ids)
+             .bind::<diesel::sql_types::Array<diesel::sql_types::Text>,_>(rejected.iter().map(|id| id.as_str()).collect::<Vec<_>>())
+             .execute(conn).await?;
+        }
+        diesel::delete(crate::data::schema::outgoing_requests::table
+            .filter(crate::data::schema::outgoing_requests::id.eq_any(ids))
+            .filter(crate::data::schema::outgoing_requests::state.eq("pending")))
+            .execute(conn).await?;
         Ok(())
     }).await
 }

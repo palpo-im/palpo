@@ -576,9 +576,10 @@ async fn integration_pdu(event_id: &EventId) -> AppResult<Option<crate::SnPduEve
 pub(crate) async fn send_events(
     kind: OutgoingKind,
     events: Vec<SendingEventType>,
-) -> Result<OutgoingKind, (OutgoingKind, AppError)> {
+    batch_id: i64,
+) -> Result<Vec<OwnedEventId>, (OutgoingKind, AppError)> {
     let attempt = crate::observability::SendAttempt::start(&kind);
-    let result = send_events_inner(kind, events).await;
+    let result = send_events_inner(kind, events, batch_id).await;
     attempt.finish(result.as_ref().err().map(|(_, error)| error));
     result
 }
@@ -586,7 +587,8 @@ pub(crate) async fn send_events(
 async fn send_events_inner(
     kind: OutgoingKind,
     events: Vec<SendingEventType>,
-) -> Result<OutgoingKind, (OutgoingKind, AppError)> {
+    batch_id: i64,
+) -> Result<Vec<OwnedEventId>, (OutgoingKind, AppError)> {
     match &kind {
         OutgoingKind::Appservice(id) => {
             let mut pdu_jsons = Vec::new();
@@ -639,7 +641,7 @@ async fn send_events_inner(
             }
 
             if pdu_jsons.is_empty() && ephemeral.is_empty() {
-                return Ok(kind);
+                return Ok(Vec::new());
             }
             let max_request = crate::sending::max_request();
             let permit = crate::observability::acquire_outbound_permit(&max_request).await;
@@ -680,7 +682,7 @@ async fn send_events_inner(
                 .map_err(|e| (kind.clone(), e))
                 .and_then(|response| {
                     if response.status() == reqwest::StatusCode::OK {
-                        Ok(kind.clone())
+                        Ok(Vec::new())
                     } else {
                         // Keep the durable transaction queued on a refused or
                         // unavailable appservice; receiving HTTP is not an ACK.
@@ -770,7 +772,7 @@ async fn send_events_inner(
 
                 drop(permit);
             }
-            Ok(OutgoingKind::Push(user_id.clone(), pushkey.clone()))
+            Ok(Vec::new())
         }
         OutgoingKind::Normal(server) => {
             let mut edu_jsons = Vec::new();
@@ -797,17 +799,20 @@ async fn send_events_inner(
                 }
             }
 
-            let txn_id = &*general_purpose::URL_SAFE_NO_PAD.encode(utils::hash_keys(
+            let payload_hash = general_purpose::URL_SAFE_NO_PAD.encode(utils::hash_keys(
                 events.iter().filter_map(|e| match e {
                     SendingEventType::Edu(b) => Some(&**b),
                     SendingEventType::Pdu(b) => Some(b.as_bytes()),
                     SendingEventType::Flush => None,
                 }),
             ));
+            // A per-event retry has a new queue row; replaying an unacknowledged
+            // transport attempt keeps its transaction identity.
+            let txn_id = format!("{batch_id}-{payload_hash}");
 
             let request = send_message_request(
                 &server.origin().await,
-                txn_id,
+                &txn_id,
                 SendMessageReqBody {
                     origin: config::get().server_name.to_owned(),
                     pdus: pdu_jsons,
@@ -822,17 +827,28 @@ async fn send_events_inner(
                 .map_err(|e| (kind.clone(), e))?
                 .json::<SendMessageResBody>()
                 .await
-                .map(|response| {
-                    for pdu in response.pdus {
-                        if pdu.1.is_err() {
-                            warn!("failed to send to {}: {:?}", server, pdu);
-                        }
-                    }
-                    kind.clone()
-                })
+                .map(|response| rejected_pdus(server, pdu_ids, response))
                 .map_err(|e| (kind, e.into()))
         }
     }
+}
+
+/// A successful HTTP response may still explicitly reject individual room events.
+fn rejected_pdus(
+    server: &ServerName,
+    sent: Vec<OwnedEventId>,
+    response: SendMessageResBody,
+) -> Vec<OwnedEventId> {
+    sent.into_iter()
+        .filter(|id| {
+            if let Some(Err(reason)) = response.pdus.get(id) {
+                warn!(%server, event_id = %id, %reason, "peer rejected outgoing PDU");
+                true
+            } else {
+                false
+            }
+        })
+        .collect()
 }
 
 #[tracing::instrument(skip(request))]
@@ -882,47 +898,6 @@ where
     // drop(permit);
 
     Ok(response.json().await?)
-}
-
-async fn delete_active_requests_with_connection(
-    conn: &mut diesel_async::AsyncPgConnection,
-    outgoing_kind: &OutgoingKind,
-) -> AppResult<()> {
-    match outgoing_kind {
-        OutgoingKind::Appservice(appservice_id) => {
-            diesel::delete(
-                outgoing_requests::table
-                    .filter(outgoing_requests::kind.eq(outgoing_kind.name()))
-                    .filter(outgoing_requests::state.eq("pending"))
-                    .filter(outgoing_requests::appservice_id.eq(appservice_id)),
-            )
-            .execute(conn)
-            .await?;
-        }
-        OutgoingKind::Normal(server_id) => {
-            diesel::delete(
-                outgoing_requests::table
-                    .filter(outgoing_requests::kind.eq(outgoing_kind.name()))
-                    .filter(outgoing_requests::state.eq("pending"))
-                    .filter(outgoing_requests::server_id.eq(server_id.as_str())),
-            )
-            .execute(conn)
-            .await?;
-        }
-        OutgoingKind::Push(user_id, pushkey) => {
-            diesel::delete(
-                outgoing_requests::table
-                    .filter(outgoing_requests::kind.eq(outgoing_kind.name()))
-                    .filter(outgoing_requests::state.eq("pending"))
-                    .filter(outgoing_requests::user_id.eq(user_id.as_str()))
-                    .filter(outgoing_requests::pushkey.eq(pushkey)),
-            )
-            .execute(conn)
-            .await?;
-        }
-    }
-
-    Ok(())
 }
 
 async fn delete_all_requests_for(outgoing_kind: &OutgoingKind) -> AppResult<()> {
@@ -1052,6 +1027,7 @@ async fn active_requests_for(
     }
 
     let list = query
+        .order_by(outgoing_requests::id.asc())
         .load::<DbOutgoingRequest>(&mut crate::data::db())
         .await?
         .into_iter()
@@ -1119,6 +1095,11 @@ async fn queued_requests(
         .filter(outgoing_requests::kind.eq(outgoing_kind.name()))
         // Exclude already active requests (state="pending" means being processed)
         .filter(outgoing_requests::state.ne("pending"))
+        .filter(diesel::dsl::sql::<diesel::sql_types::Bool>(
+            "(state <> 'pdu_retry' OR last_failed_at IS NULL OR last_failed_at + \
+             LEAST(86400000::bigint, 30000::bigint * LEAST(retry_count, 54) * LEAST(retry_count, 54)) \
+             <= (extract(epoch from clock_timestamp()) * 1000)::bigint)",
+        ))
         .order_by(outgoing_requests::id.asc())
         .limit(limit as i64)
         .into_boxed();
@@ -1160,7 +1141,7 @@ async fn queued_requests(
 /// concurrent recovery cannot send an already-completed request.
 async fn claim_queued_requests(
     events: &[(i64, SendingEventType)],
-) -> AppResult<Vec<SendingEventType>> {
+) -> AppResult<Vec<(i64, SendingEventType)>> {
     connect()
         .transaction::<_, AppError, _>(async |conn| {
             let mut claimed = Vec::with_capacity(events.len());
@@ -1182,7 +1163,7 @@ async fn claim_queued_requests(
                 .execute(conn)
                 .await?;
                 if updated == 1 {
-                    claimed.push(event.clone());
+                    claimed.push((*id, event.clone()));
                 }
             }
 
@@ -1441,6 +1422,7 @@ mod tests {
             send_events(
                 OutgoingKind::Normal(remote.clone()),
                 vec![SendingEventType::Flush],
+                1,
             )
         });
         let results = tokio::time::timeout(
