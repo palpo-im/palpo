@@ -244,6 +244,7 @@ jobs:
             directory::batch_tests::review_public_directory_batching_preserves_pages_and_measures_queries
             sending::pdu_batch_tests::review_federation_pdu_batch_preserves_semantics_and_measures_queries
             sending::guard::selection_tests::review_outbound_windows_are_bounded_and_acknowledged_atomically
+            sending::guard::selection_tests::rejected_pdu_survives_its_batch_without_blocking_new_traffic
             sending::guard::selection_tests::review_outbound_scheduler_is_fair_under_slow_claim_and_ack
             sending::guard::selection_tests::review_outbound_scheduler_preserves_wakeup_during_empty_probe
             observability::tests::review_outbound_diagnostics_tracks_queue_pool_failures_and_restored_rows
