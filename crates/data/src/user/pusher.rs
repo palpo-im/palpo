@@ -9,7 +9,8 @@ use crate::core::events::AnySyncTimelineEvent;
 use crate::core::events::room::power_levels::RoomPowerLevels;
 use crate::core::identifiers::*;
 use crate::core::push::{
-    Action, PushConditionPowerLevelsCtx, PushConditionRoomCtx, Pusher, PusherKind, Ruleset,
+    Action, FlattenedJson, PushConditionPowerLevelsCtx, PushConditionRoomCtx, Pusher, PusherKind,
+    Ruleset,
 };
 use crate::core::serde::{JsonValue, RawJson};
 use crate::schema::*;
@@ -124,12 +125,37 @@ pub async fn get_actions<'a>(
     room_id: &RoomId,
     member_count: u64,
 ) -> DataResult<&'a [Action]> {
+    let event = FlattenedJson::from_raw(pdu);
+    if event
+        .get_str("sender")
+        .is_some_and(|sender| sender == user.as_str())
+    {
+        return Ok(&[]);
+    }
     let power_levels = PushConditionPowerLevelsCtx {
         users: power_levels.users.clone(),
         users_default: power_levels.users_default,
         notifications: power_levels.notifications.clone(),
         rules: power_levels.rules.clone(),
     };
+    get_actions_flattened(user, ruleset, &power_levels, &event, room_id, member_count).await
+}
+
+/// Evaluates `ruleset` for a pre-flattened `pdu` on behalf of `user`.
+pub async fn get_actions_flattened<'a>(
+    user: &UserId,
+    ruleset: &'a Ruleset,
+    power_levels: &PushConditionPowerLevelsCtx,
+    pdu: &FlattenedJson,
+    room_id: &RoomId,
+    member_count: u64,
+) -> DataResult<&'a [Action]> {
+    if pdu
+        .get_str("sender")
+        .is_some_and(|sender| sender == user.as_str())
+    {
+        return Ok(&[]);
+    }
     let display_name = crate::user::display_name(user)
         .await
         .ok()
@@ -141,7 +167,7 @@ pub async fn get_actions<'a>(
         user.to_owned(),
         display_name,
     );
-    ctx.power_levels = Some(power_levels);
+    ctx.power_levels = Some(power_levels.clone());
     #[cfg(feature = "unstable-msc4563")]
     {
         use palpo_core::events::direct::DirectEventContent;
@@ -154,7 +180,7 @@ pub async fn get_actions<'a>(
             };
     }
 
-    Ok(ruleset.get_actions(pdu, &ctx).await)
+    Ok(ruleset.get_actions_flattened(pdu, &ctx).await)
 }
 
 pub async fn get_push_keys(user_id: &UserId) -> DataResult<Vec<String>> {

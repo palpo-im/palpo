@@ -40,6 +40,8 @@ mod profiles;
 mod resource_review_tests;
 #[cfg(feature = "unstable-msc4480")]
 mod sticky;
+#[cfg(test)]
+mod typing_batch_review_tests;
 
 /// Apply a sliding-sync list's filter pipeline to the candidate room sets.
 ///
@@ -2260,29 +2262,28 @@ where
         return Ok(Typing::default());
     }
 
-    let typing_rooms = &req_body.extensions.typing.rooms;
+    let room_filter: Option<HashSet<&RoomId>> = req_body
+        .extensions
+        .typing
+        .rooms
+        .as_ref()
+        .filter(|rooms| !rooms.is_empty())
+        .map(|rooms| rooms.iter().map(AsRef::as_ref).collect());
+
+    let candidate_rooms: Vec<&RoomId> = match &room_filter {
+        Some(allowed) => rooms.filter(|room_id| allowed.contains(room_id)).collect(),
+        None => rooms.collect(),
+    };
 
     let mut typing = Typing::new();
-    for room_id in rooms {
-        // Filter by rooms config if specified
-        if let Some(room_filter) = typing_rooms
-            && !room_filter.is_empty()
-            && !room_filter.contains(&room_id.to_owned())
-        {
-            continue;
-        }
-
-        // A room whose typing changed since this connection's position is
-        // sent even when nobody is typing any more: the empty list is what
-        // clears a client's indicator (as /v3 sync does). Omitting it left
-        // "is typing" on screen forever after a stop.
-        let changed = since_sn > 0 && room::typing::last_typing_update(room_id).await? >= since_sn;
-        let typing_event = room::typing::all_typings(room_id).await?;
-        if changed || !typing_event.content.user_ids.is_empty() {
-            typing.rooms.insert(room_id.to_owned(), typing_event);
-        }
+    if candidate_rooms.is_empty() {
+        return Ok(typing);
     }
 
+    // A room whose typing changed since this connection's position is sent
+    // even when nobody is typing any more: the empty list clears a client's
+    // indicator without issuing per-room queries or read-path deletes.
+    typing.rooms = room::typing::typings_for_sync(&candidate_rooms, since_sn).await?;
     Ok(typing)
 }
 
