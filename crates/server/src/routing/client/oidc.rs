@@ -124,6 +124,10 @@ use crate::exts::*;
 use crate::{AppError, AppResult, JsonResult, TOKEN_LENGTH, json_ok, user, utils};
 
 const SSO_LOGIN_TOKEN_TTL_MS: u64 = 5_000;
+const OIDC_SESSION_COOKIE_NAME: &str = "oidc_session";
+const OIDC_SESSION_COOKIE_PATH: &str = "/_matrix/client";
+const OIDC_SESSION_COOKIE_KEY_LABEL: &[u8] = b"palpo/oidc-session-cookie/hmac-sha256/v1";
+const MAX_OIDC_SESSION_COOKIE_BYTES: usize = 8192;
 
 #[cfg(test)]
 #[path = "oidc_redirect_tests.rs"]
@@ -136,6 +140,7 @@ mod redirect_tests;
 /// - PKCE code verifier for enhanced security
 /// - Provider selection for multi-provider setups
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OidcSession {
     /// CSRF protection state parameter
     pub state: String,
@@ -375,6 +380,75 @@ fn capitalize_first(s: &str) -> String {
     }
 }
 
+/// Truncate a string to at most `max_bytes` UTF-8 bytes without splitting a scalar value.
+fn truncate_str(s: &str, max_bytes: usize) -> &str {
+    &s[..s.floor_char_boundary(max_bytes.min(s.len()))]
+}
+
+pub(super) fn encode_oidc_session_cookie(session: &OidcSession) -> Result<String, MatrixError> {
+    let key = config::keypair().derive_secret(OIDC_SESSION_COOKIE_KEY_LABEL);
+    encode_oidc_session_cookie_with_key(session, &key)
+}
+
+fn encode_oidc_session_cookie_with_key(
+    session: &OidcSession,
+    key: &[u8; 32],
+) -> Result<String, MatrixError> {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+    let payload = serde_json::to_vec(session)
+        .map_err(|e| MatrixError::unknown(format!("Failed to serialize OIDC session: {e}")))?;
+    let signing_input = format!("s1.{}", URL_SAFE_NO_PAD.encode(&payload));
+    let mac_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
+    let tag = ring::hmac::sign(&mac_key, signing_input.as_bytes());
+    Ok(format!(
+        "{signing_input}.{}",
+        URL_SAFE_NO_PAD.encode(tag.as_ref())
+    ))
+}
+
+fn decode_oidc_session_cookie(cookie_value: &str) -> Result<OidcSession, MatrixError> {
+    let key = config::keypair().derive_secret(OIDC_SESSION_COOKIE_KEY_LABEL);
+    decode_oidc_session_cookie_with_key(cookie_value, &key)
+}
+
+fn decode_oidc_session_cookie_with_key(
+    cookie_value: &str,
+    key: &[u8; 32],
+) -> Result<OidcSession, MatrixError> {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+    let invalid = || MatrixError::unauthorized("Invalid OIDC session cookie");
+    if cookie_value.len() > MAX_OIDC_SESSION_COOKIE_BYTES {
+        return Err(invalid());
+    }
+    let (signing_input, tag_b64) = cookie_value.rsplit_once('.').ok_or_else(invalid)?;
+    let payload_b64 = signing_input.strip_prefix("s1.").ok_or_else(invalid)?;
+    if payload_b64.is_empty() || payload_b64.contains('.') {
+        return Err(invalid());
+    }
+    let tag = URL_SAFE_NO_PAD.decode(tag_b64).map_err(|_| invalid())?;
+    let mac_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
+    ring::hmac::verify(&mac_key, signing_input.as_bytes(), &tag).map_err(|_| invalid())?;
+    let payload = URL_SAFE_NO_PAD.decode(payload_b64).map_err(|_| invalid())?;
+    serde_json::from_slice(&payload).map_err(|_| invalid())
+}
+
+fn clear_oidc_session_cookie(res: &mut Response) {
+    let is_production = !cfg!(debug_assertions);
+    res.add_cookie(
+        salvo::http::cookie::Cookie::build((OIDC_SESSION_COOKIE_NAME, ""))
+            .path(OIDC_SESSION_COOKIE_PATH)
+            .http_only(true)
+            .secure(is_production)
+            .same_site(salvo::http::cookie::SameSite::Lax)
+            .max_age(Duration::ZERO)
+            .build(),
+    );
+}
+
 /// Generate a cryptographically secure random string for CSRF/PKCE
 fn generate_random_string(length: usize) -> String {
     crate::utils::random_string(length)
@@ -580,14 +654,14 @@ pub async fn oidc_auth(req: &mut Request, res: &mut Response) -> AppResult<()> {
             .as_secs(),
     };
 
-    // Step 6: Store session in secure cookie
-    let session_data = serde_json::to_string(&session)
-        .map_err(|e| MatrixError::unknown(format!("Failed to serialize OIDC session: {}", e)))?;
+    // Step 6: Store session in authenticated cookie
+    let session_data = encode_oidc_session_cookie(&session)?;
 
     // Configure cookie security based on environment
     let is_production = !cfg!(debug_assertions);
     res.add_cookie(
-        salvo::http::cookie::Cookie::build(("oidc_session", session_data))
+        salvo::http::cookie::Cookie::build((OIDC_SESSION_COOKIE_NAME, session_data))
+            .path(OIDC_SESSION_COOKIE_PATH)
             .http_only(true)
             .secure(is_production) // HTTPS only in production
             .same_site(salvo::http::cookie::SameSite::Lax)
@@ -630,7 +704,7 @@ pub async fn oidc_auth(req: &mut Request, res: &mut Response) -> AppResult<()> {
     tracing::info!(
         "Starting OIDC authentication flow for provider '{}' with state '{}'",
         provider_name,
-        &state[..8] // Log only first 8 chars for security
+        truncate_str(&state, 8) // Log only first 8 bytes for security
     );
 
     // Step 9: Redirect user to OIDC provider for authentication
@@ -712,20 +786,19 @@ pub async fn oidc_callback(req: &mut Request, res: &mut Response) -> AppResult<(
         .query::<String>("state")
         .ok_or_else(|| MatrixError::invalid_param("Missing state parameter in callback"))?;
 
-    // Step 3: Restore OIDC session from secure cookie
+    // Step 3: Restore OIDC session from authenticated cookie
     let session_cookie = req
-        .cookie("oidc_session")
+        .cookie(OIDC_SESSION_COOKIE_NAME)
         .ok_or_else(|| MatrixError::unauthorized("OIDC session not found or expired"))?;
 
-    let session: OidcSession = serde_json::from_str(session_cookie.value())
-        .map_err(|e| MatrixError::unauthorized(format!("Invalid OIDC session data: {}", e)))?;
+    let session = decode_oidc_session_cookie(session_cookie.value())?;
 
     // Step 4: Validate CSRF state parameter
     if state != session.state {
         tracing::warn!(
             "OIDC state mismatch: received '{}', expected '{}'",
-            &state[..8.min(state.len())],
-            &session.state[..8.min(session.state.len())]
+            truncate_str(&state, 8),
+            truncate_str(&session.state, 8)
         );
         return Err(MatrixError::forbidden("CSRF state validation failed", None).into());
     }
@@ -825,6 +898,7 @@ pub async fn oidc_callback(req: &mut Request, res: &mut Response) -> AppResult<(
         user::create_login_token_with_ttl(&user.id, &login_token, SSO_LOGIN_TOKEN_TTL_MS).await?;
         let client_callback = append_login_token(redirect_url, &login_token)?;
 
+        clear_oidc_session_cookie(res);
         tracing::info!(
             "OIDC SSO authentication successful for user '{}' via provider '{}'",
             matrix_user_id,
@@ -834,12 +908,14 @@ pub async fn oidc_callback(req: &mut Request, res: &mut Response) -> AppResult<(
         return Ok(());
     }
 
+    let login_response = direct_login_response(&user).await?;
+    clear_oidc_session_cookie(res);
     tracing::info!(
         "OIDC authentication successful for user '{}' via provider '{}'",
         user.id,
         session.provider
     );
-    res.render(Json(direct_login_response(&user).await?));
+    res.render(Json(login_response));
     Ok(())
 }
 
@@ -1227,12 +1303,7 @@ fn generate_display_name(user_info: &OidcUserInfo, provider_config: &OidcProvide
         .name
         .clone()
         .or_else(|| user_info.email.clone())
-        .unwrap_or_else(|| {
-            format!(
-                "User {}",
-                &user_info.sub[..std::cmp::min(8, user_info.sub.len())]
-            )
-        })
+        .unwrap_or_else(|| format!("User {}", truncate_str(&user_info.sub, 8)))
 }
 
 /// Resolve the configured avatar claim to a Matrix Content URI. OIDC picture
@@ -2146,6 +2217,62 @@ mod tests {
         }));
 
         assert_eq!(generate_display_name(&user_info, &provider), "Tester");
+    }
+
+    #[test]
+    fn oidc_session_cookie_hmac_and_utf8_truncation_preserve_integrity_and_char_boundaries() {
+        let session = OidcSession {
+            state: "éaaaaaaa-state".to_owned(),
+            code_verifier: Some("pkce-verifier".to_owned()),
+            provider: "test".to_owned(),
+            redirect_url: Some("https://client.example/callback".to_owned()),
+            created_at: 1_700_000_000,
+        };
+        let encoded = encode_oidc_session_cookie_with_key(&session, &[7; 32]).unwrap();
+        assert!(encoded.starts_with("s1."));
+        assert!(serde_json::from_str::<serde_json::Value>(&encoded).is_err());
+
+        let decoded = decode_oidc_session_cookie_with_key(&encoded, &[7; 32]).unwrap();
+        assert_eq!(decoded.state, session.state);
+        assert_eq!(decoded.code_verifier, session.code_verifier);
+        assert_eq!(decoded.provider, session.provider);
+        assert_eq!(decoded.redirect_url, session.redirect_url);
+        assert_eq!(decoded.created_at, session.created_at);
+
+        // Wrong key, raw unsigned JSON, or tampered payload/MAC must all fail with 401.
+        assert!(decode_oidc_session_cookie_with_key(&encoded, &[8; 32]).is_err());
+        let raw_json = serde_json::to_string(&session).unwrap();
+        assert!(decode_oidc_session_cookie_with_key(&raw_json, &[7; 32]).is_err());
+        let (signing_input, tag) = encoded.rsplit_once('.').unwrap();
+        let forged_session = OidcSession {
+            code_verifier: None,
+            ..session.clone()
+        };
+        let forged_b64 = {
+            use base64::Engine as _;
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(serde_json::to_vec(&forged_session).unwrap())
+        };
+        assert!(
+            decode_oidc_session_cookie_with_key(&format!("s1.{forged_b64}.{tag}"), &[7; 32])
+                .is_err()
+        );
+        assert!(
+            decode_oidc_session_cookie_with_key(&format!("{signing_input}.AAAA"), &[7; 32])
+                .is_err()
+        );
+
+        // Multi-byte UTF-8 boundaries at byte 8 must never panic.
+        assert_eq!(truncate_str("1234567é", 8), "1234567");
+        assert_eq!(truncate_str("éaaaaaaa", 8), "éaaaaaa");
+        let provider = provider_with_mapping(&[]);
+        let multibyte_sub = user_info_with_claims(serde_json::json!({
+            "sub": "1234567é-subject"
+        }));
+        assert_eq!(
+            generate_display_name(&multibyte_sub, &provider),
+            "User 1234567"
+        );
     }
 
     #[tokio::test]
