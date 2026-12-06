@@ -102,37 +102,7 @@ pub(crate) fn safe_redirect_policy_with(
     })
 }
 
-/// Follow redirects on the SRV transport only while `(scheme, host, port)` stays identical to the
-/// original SRV-discovered destination. Any authority-changing redirect stops on `srv_client` and
-/// is handed off to the standard non-SRV federation client so SRV and non-SRV connection pools
-/// never cross-pollinate.
-pub(crate) fn safe_same_authority_redirect_policy_with(
-    max_hops: usize,
-    denied: Arc<[IPAddress]>,
-) -> reqwest::redirect::Policy {
-    reqwest::redirect::Policy::custom(move |attempt| {
-        let previous = attempt.previous().len();
-        let within_hops = previous <= max_hops;
-        let same_authority = attempt
-            .previous()
-            .first()
-            .is_some_and(|origin| same_url_authority(origin, attempt.url()));
-        if within_hops
-            && same_authority
-            && redirect_destination_allowed(attempt.url(), previous, max_hops, &denied)
-        {
-            crate::sending::resolver::set_scoped_srv_cross_authority_handoff(false);
-            attempt.follow()
-        } else {
-            crate::sending::resolver::set_scoped_srv_cross_authority_handoff(
-                within_hops && !same_authority,
-            );
-            attempt.stop()
-        }
-    })
-}
-
-fn redirect_destination_allowed(
+pub(crate) fn redirect_destination_allowed(
     url: &Url,
     previous: usize,
     max_hops: usize,

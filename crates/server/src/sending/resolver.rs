@@ -2,7 +2,6 @@ use std::error::Error as StdError;
 use std::future::{self, Future};
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use futures_util::FutureExt;
@@ -36,7 +35,6 @@ struct ScopedSrvOverride {
     host: String,
     port: u16,
     ips: Arc<[IpAddr]>,
-    cross_authority_handoff: Arc<AtomicBool>,
 }
 
 tokio::task_local! {
@@ -48,24 +46,9 @@ pub(crate) async fn with_scoped_srv_override<F: Future>(
     port: u16,
     ips: Arc<[IpAddr]>,
     fut: F,
-) -> (F::Output, bool) {
-    let cross_authority_handoff = Arc::new(AtomicBool::new(false));
-    let state = ScopedSrvOverride {
-        host,
-        port,
-        ips,
-        cross_authority_handoff: cross_authority_handoff.clone(),
-    };
-    let output = SCOPED_SRV_OVERRIDE.scope(state, fut).await;
-    (output, cross_authority_handoff.load(Ordering::Acquire))
-}
-
-pub(crate) fn set_scoped_srv_cross_authority_handoff(handoff: bool) {
-    let _ = SCOPED_SRV_OVERRIDE.try_with(|scoped| {
-        scoped
-            .cross_authority_handoff
-            .store(handoff, Ordering::Release);
-    });
+) -> F::Output {
+    let state = ScopedSrvOverride { host, port, ips };
+    SCOPED_SRV_OVERRIDE.scope(state, fut).await
 }
 
 pub struct Resolver {
@@ -965,17 +948,56 @@ mod tests {
         let handoff_dest_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let handoff_dest_port = handoff_dest_listener.local_addr().unwrap().port();
         let handoff_srv_task = tokio::spawn(async move {
-            let (mut socket, _) = handoff_srv_listener.accept().await.unwrap();
-            let mut req = Vec::new();
+            // Hop 1 on SRV authority: receives `PUT` with JSON body + `Authorization`, returns
+            // same-authority `303 See Other` to `/_matrix/federation/v1/media/download/step2`.
+            let (mut socket1, _) = handoff_srv_listener.accept().await.unwrap();
+            let mut req1 = Vec::new();
             let mut byte = [0_u8; 1];
-            while !req.ends_with(b"\r\n\r\n") {
-                socket.read_exact(&mut byte).await.unwrap();
-                req.push(byte[0]);
+            while !req1.ends_with(b"\r\n\r\n") {
+                socket1.read_exact(&mut byte).await.unwrap();
+                req1.push(byte[0]);
             }
-            let resp = format!(
+            let req1_text = String::from_utf8_lossy(&req1).to_ascii_lowercase();
+            assert!(
+                req1_text.starts_with("put /_matrix/federation/v1/media/download/ok "),
+                "initial SRV hop must be PUT: {req1_text}"
+            );
+            assert!(
+                req1_text.contains("authorization:"),
+                "initial SRV hop must carry federation Authorization: {req1_text}"
+            );
+            let mut body_buf = [0_u8; 17];
+            socket1.read_exact(&mut body_buf).await.unwrap();
+            assert_eq!(&body_buf, b"{\"hello\":\"world\"}");
+            socket1
+                .write_all(
+                    b"HTTP/1.1 303 See Other\r\nConnection: close\r\nLocation: /_matrix/federation/v1/media/download/step2\r\nContent-Length: 0\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            drop(socket1);
+
+            // Hop 2 on SRV authority: receives bodyless `GET` (after 303 rewrite) with same-origin
+            // `Authorization`, then returns cross-authority `307 Temporary Redirect`.
+            let (mut socket2, _) = handoff_srv_listener.accept().await.unwrap();
+            let mut req2 = Vec::new();
+            while !req2.ends_with(b"\r\n\r\n") {
+                socket2.read_exact(&mut byte).await.unwrap();
+                req2.push(byte[0]);
+            }
+            let req2_text = String::from_utf8_lossy(&req2).to_ascii_lowercase();
+            assert!(
+                req2_text.starts_with("get /_matrix/federation/v1/media/download/step2 "),
+                "same-authority 303 must rewrite PUT to GET: {req2_text}"
+            );
+            assert!(
+                req2_text.contains("authorization:"),
+                "same-authority redirect must retain Authorization: {req2_text}"
+            );
+            let resp2 = format!(
                 "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:{handoff_dest_port}/cdn/media\r\nContent-Length: 0\r\n\r\n"
             );
-            socket.write_all(resp.as_bytes()).await.unwrap();
+            socket2.write_all(resp2.as_bytes()).await.unwrap();
         });
         let handoff_dest_task = tokio::spawn(async move {
             let (mut socket, _) = handoff_dest_listener.accept().await.unwrap();
@@ -986,6 +1008,14 @@ mod tests {
                 req.push(byte[0]);
             }
             let req_text = String::from_utf8_lossy(&req).to_ascii_lowercase();
+            assert!(
+                req_text.starts_with("get /cdn/media "),
+                "cross-authority 307 after same-authority 303 must preserve rewritten GET: {req_text}"
+            );
+            assert!(
+                !req_text.contains("content-length:") && !req_text.contains("content-type:"),
+                "bodyless GET after 303 must strip Content-Length and Content-Type: {req_text}"
+            );
             assert!(
                 !req_text.contains("authorization:"),
                 "cross-authority redirect handoff must strip Authorization header: {req_text}"
@@ -1017,7 +1047,7 @@ mod tests {
         }
         let handoff_server: OwnedServerName = HANDOFF_SRV_HOST.try_into().unwrap();
         let mut handoff_req = reqwest::Request::new(
-            reqwest::Method::GET,
+            reqwest::Method::PUT,
             Url::parse(&format!(
                 "http://{HANDOFF_SRV_HOST}:{handoff_srv_port}/_matrix/federation/v1/media/download/ok"
             ))
@@ -1027,6 +1057,11 @@ mod tests {
             reqwest::header::AUTHORIZATION,
             reqwest::header::HeaderValue::from_static("X-Matrix origin=\"a.example\",sig=\"s\""),
         );
+        handoff_req.headers_mut().insert(
+            reqwest::header::CONTENT_TYPE,
+            reqwest::header::HeaderValue::from_static("application/json"),
+        );
+        *handoff_req.body_mut() = Some(reqwest::Body::from("{\"hello\":\"world\"}"));
         let handoff_resp = crate::sending::execute_federation_request_with(
             &handoff_server,
             handoff_req,

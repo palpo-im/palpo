@@ -202,14 +202,13 @@ fn restricted_client_builder_with_denied(
 ) -> AppResult<reqwest::ClientBuilder> {
     crate::config::validate_restricted_outbound_proxy(config.proxy.as_ref())?;
     let (dns_resolver, redirect_policy) = if use_scoped_srv {
+        // Redirects on `federation_srv_client` are stepped explicitly in
+        // `execute_federation_request_with` so same-authority method/body/header mutations are
+        // preserved accurately and authority-changing hops are handed off to `federation_client`
+        // without touching `federation_srv_client`'s socket pool.
         (
-            Arc::new(resolver::Resolver::new_scoped_srv_with_denied_cidrs(
-                denied.clone(),
-            )),
-            crate::utils::url_guard::safe_same_authority_redirect_policy_with(
-                max_redirects,
-                denied,
-            ),
+            Arc::new(resolver::Resolver::new_scoped_srv_with_denied_cidrs(denied)),
+            reqwest::redirect::Policy::none(),
         )
     } else {
         (
@@ -306,11 +305,20 @@ pub(crate) fn federation_srv_client() -> FederationSrvClient {
         .clone()
 }
 
-fn build_cross_authority_redirect_handoff(
+const MAX_FEDERATION_REDIRECTS: usize = 10;
+
+enum FederationRedirectAdvance {
+    NotRedirect,
+    SameAuthority(reqwest::Request),
+    CrossAuthority(reqwest::Request),
+}
+
+fn advance_federation_redirect_request(
     mut next_req: reqwest::Request,
     response: &reqwest::Response,
+    hops_used: usize,
     denied_cidrs: &[ipaddress::IPAddress],
-) -> Option<reqwest::Request> {
+) -> FederationRedirectAdvance {
     let status = response.status();
     if !matches!(
         status,
@@ -320,21 +328,28 @@ fn build_cross_authority_redirect_handoff(
             | reqwest::StatusCode::TEMPORARY_REDIRECT
             | reqwest::StatusCode::PERMANENT_REDIRECT
     ) {
-        return None;
+        return FederationRedirectAdvance::NotRedirect;
     }
-    let loc_str = response
+    let Some(loc_str) = response
         .headers()
-        .get(reqwest::header::LOCATION)?
-        .to_str()
-        .ok()?;
-    let next_url = response.url().join(loc_str).ok()?;
-    if crate::utils::url_guard::same_url_authority(response.url(), &next_url) {
-        return None;
-    }
-    if crate::utils::url_guard::ensure_safe_outbound_url_with(&next_url, denied_cidrs).is_err() {
-        return None;
+        .get(reqwest::header::LOCATION)
+        .and_then(|h| h.to_str().ok())
+    else {
+        return FederationRedirectAdvance::NotRedirect;
+    };
+    let Ok(next_url) = response.url().join(loc_str) else {
+        return FederationRedirectAdvance::NotRedirect;
+    };
+    if !crate::utils::url_guard::redirect_destination_allowed(
+        &next_url,
+        hops_used + 1,
+        MAX_FEDERATION_REDIRECTS,
+        denied_cidrs,
+    ) {
+        return FederationRedirectAdvance::NotRedirect;
     }
 
+    let same_authority = crate::utils::url_guard::same_url_authority(response.url(), &next_url);
     let switch_to_get = (status == reqwest::StatusCode::SEE_OTHER
         && next_req.method() != reqwest::Method::HEAD)
         || (matches!(
@@ -354,40 +369,60 @@ fn build_cross_authority_redirect_handoff(
         }
     }
 
-    for sensitive in [
-        reqwest::header::AUTHORIZATION,
-        reqwest::header::COOKIE,
-        reqwest::header::PROXY_AUTHORIZATION,
-        reqwest::header::HOST,
-    ] {
-        next_req.headers_mut().remove(sensitive);
+    next_req.headers_mut().remove(reqwest::header::HOST);
+    if !same_authority {
+        for sensitive in [
+            reqwest::header::AUTHORIZATION,
+            reqwest::header::COOKIE,
+            reqwest::header::PROXY_AUTHORIZATION,
+        ] {
+            next_req.headers_mut().remove(sensitive);
+        }
     }
     *next_req.url_mut() = next_url;
-    Some(next_req)
+    if same_authority {
+        FederationRedirectAdvance::SameAuthority(next_req)
+    } else {
+        FederationRedirectAdvance::CrossAuthority(next_req)
+    }
 }
 
 pub(crate) async fn execute_federation_request_with(
     destination: &ServerName,
-    request: reqwest::Request,
+    mut request: reqwest::Request,
     standard_client: &ClientWithMiddleware,
     srv_client: &FederationSrvClient,
 ) -> reqwest_middleware::Result<reqwest::Response> {
     if let Some(srv) = crate::srv_override_for_federation_request(destination, request.url()) {
-        let redirect_seed = request.try_clone();
-        let (result, cross_authority_handoff) =
-            resolver::with_scoped_srv_override(srv.host, srv.port, srv.ips, async {
-                srv_client.client.execute(request).await
-            })
-            .await;
-        let response = result?;
-        if cross_authority_handoff
-            && let Some(seed) = redirect_seed
-            && let Some(handoff_req) =
-                build_cross_authority_redirect_handoff(seed, &response, &srv_client.denied_cidrs)
-        {
-            return standard_client.execute(handoff_req).await;
+        let mut hops_used = 0_usize;
+        loop {
+            let effective_seed = request.try_clone();
+            let response = resolver::with_scoped_srv_override(
+                srv.host.clone(),
+                srv.port,
+                srv.ips.clone(),
+                srv_client.client.execute(request),
+            )
+            .await?;
+            let Some(seed) = effective_seed else {
+                return Ok(response);
+            };
+            match advance_federation_redirect_request(
+                seed,
+                &response,
+                hops_used,
+                &srv_client.denied_cidrs,
+            ) {
+                FederationRedirectAdvance::NotRedirect => return Ok(response),
+                FederationRedirectAdvance::SameAuthority(next_req) => {
+                    hops_used += 1;
+                    request = next_req;
+                }
+                FederationRedirectAdvance::CrossAuthority(handoff_req) => {
+                    return standard_client.execute(handoff_req).await;
+                }
+            }
         }
-        Ok(response)
     } else {
         standard_client.execute(request).await
     }
