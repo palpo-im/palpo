@@ -15,6 +15,8 @@
 //! Both layers are needed: the resolver alone misses IP-literal hosts,
 //! and the pre-flight check alone is racy with the actual connect.
 
+use std::sync::Arc;
+
 use ipaddress::IPAddress;
 use url::Url;
 
@@ -43,21 +45,22 @@ pub fn ensure_ip_literal_host_allowed(url: &Url) -> AppResult<()> {
     ensure_ip_literal_host_allowed_with(url, crate::config::cidr_range_denylist())
 }
 
-fn ensure_ip_literal_host_allowed_with(url: &Url, denied: &[IPAddress]) -> AppResult<()> {
+pub(crate) fn ensure_ip_literal_host_allowed_with(
+    url: &Url,
+    denied: &[IPAddress],
+) -> AppResult<()> {
     let ip = match url.host() {
         Some(url::Host::Ipv4(ip)) => Some(std::net::IpAddr::V4(ip)),
         Some(url::Host::Ipv6(ip)) => Some(std::net::IpAddr::V6(ip)),
         Some(url::Host::Domain(_)) => None,
         None => return Err(MatrixError::forbidden("URL has no host", None).into()),
     };
-    if let Some(ip) = ip {
-        let ip = IPAddress::parse(ip.to_string())
-            .map_err(|_| MatrixError::forbidden("Invalid outbound IP address", None))?;
-        if denied.iter().any(|network| network.includes(&ip)) {
-            return Err(
-                MatrixError::forbidden("Requesting from this address is forbidden.", None).into(),
-            );
-        }
+    if let Some(ip) = ip
+        && !crate::config::ip_is_allowed_by_cidrs(ip, denied)
+    {
+        return Err(
+            MatrixError::forbidden("Requesting from this address is forbidden.", None).into(),
+        );
     }
     Ok(())
 }
@@ -72,6 +75,20 @@ pub fn safe_redirect_policy(max_hops: usize) -> reqwest::redirect::Policy {
             max_hops,
             crate::config::cidr_range_denylist(),
         ) {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
+}
+
+pub(crate) fn safe_redirect_policy_with(
+    max_hops: usize,
+    denied: Arc<[IPAddress]>,
+) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if redirect_destination_allowed(attempt.url(), attempt.previous().len(), max_hops, &denied)
+        {
             attempt.follow()
         } else {
             attempt.stop()
@@ -152,5 +169,33 @@ mod outbound_transport_policy_tests {
             2,
             &[]
         ));
+    }
+
+    #[test]
+    fn ip_literal_guard_canonicalizes_ipv4_mapped_nat64_and_6to4_against_ipv4_denylist() {
+        let v4_only = [IPAddress::parse("10.0.0.0/8").unwrap()];
+        for denied_target in [
+            "http://10.0.0.1:8448/",
+            "http://[::ffff:10.0.0.1]:8448/",
+            "http://[64:ff9b::a00:1]:8448/",
+            "http://[2002:0a00:0001::1]:8448/",
+        ] {
+            let url = Url::parse(denied_target).unwrap();
+            assert!(
+                ensure_ip_literal_host_allowed_with(&url, &v4_only).is_err(),
+                "{denied_target} must be rejected by IPv4-only denylist"
+            );
+            assert!(
+                !redirect_destination_allowed(&url, 1, 2, &v4_only),
+                "redirect to {denied_target} must be rejected by IPv4-only denylist"
+            );
+        }
+        assert!(
+            ensure_ip_literal_host_allowed_with(
+                &Url::parse("https://1.1.1.1:8448/").unwrap(),
+                &v4_only
+            )
+            .is_ok()
+        );
     }
 }

@@ -1,8 +1,8 @@
 use std::error::Error as StdError;
+use std::future;
 use std::net::SocketAddr;
 use std::str::FromStr;
 use std::sync::{Arc, RwLock};
-use std::{future, iter};
 
 use futures_util::FutureExt;
 use hyper_util::client::legacy::connect::dns::{GaiResolver, Name as HyperName};
@@ -19,10 +19,16 @@ pub const SESSION_ID_LENGTH: usize = 32;
 pub const AUTO_GEN_PASSWORD_LENGTH: usize = 15;
 pub const RANDOM_USER_ID_LENGTH: usize = 10;
 
+enum CidrDenylistPolicy {
+    Disabled,
+    GlobalConfig,
+    Explicit(Arc<[IPAddress]>),
+}
+
 pub struct Resolver {
     inner: GaiResolver,
     overrides: Arc<RwLock<TlsNameMap>>,
-    enforce_cidr_denylist: bool,
+    cidr_policy: CidrDenylistPolicy,
 }
 
 impl Resolver {
@@ -30,7 +36,7 @@ impl Resolver {
         Resolver {
             inner: GaiResolver::new(),
             overrides,
-            enforce_cidr_denylist: false,
+            cidr_policy: CidrDenylistPolicy::Disabled,
         }
     }
 
@@ -45,65 +51,539 @@ impl Resolver {
         Resolver {
             inner: GaiResolver::new(),
             overrides,
-            enforce_cidr_denylist: true,
+            cidr_policy: CidrDenylistPolicy::GlobalConfig,
+        }
+    }
+
+    pub(crate) fn new_with_denied_cidrs(
+        overrides: Arc<RwLock<TlsNameMap>>,
+        denied: Arc<[IPAddress]>,
+    ) -> Self {
+        Resolver {
+            inner: GaiResolver::new(),
+            overrides,
+            cidr_policy: CidrDenylistPolicy::Explicit(denied),
         }
     }
 }
 
 fn filter_denied_addrs(addrs: Addrs) -> Addrs {
-    if crate::config::get().ip_range_denylist.is_empty() {
+    filter_denied_addrs_with(addrs, crate::config::cidr_range_denylist())
+}
+
+pub(crate) fn filter_denied_addrs_with(addrs: Addrs, denied: &[IPAddress]) -> Addrs {
+    if denied.is_empty() {
         return addrs;
     }
     let allowed: Vec<SocketAddr> = addrs
-        .filter(|addr| {
-            IPAddress::parse(addr.ip().to_string())
-                .map(|ip| crate::config::valid_cidr_range(&ip))
-                .unwrap_or(true)
-        })
+        .filter(|addr| crate::config::ip_is_allowed_by_cidrs(addr.ip(), denied))
         .collect();
     Box::new(allowed.into_iter())
 }
 
 impl Resolve for Resolver {
     fn resolve(&self, name: Name) -> Resolving {
-        let enforce = self.enforce_cidr_denylist;
-        let resolving: Resolving = self
+        let overridden = self
             .overrides
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(name.as_str())
-            .and_then(|(override_name, port)| {
-                override_name.first().map(|first_name| {
-                    let x: Box<dyn Iterator<Item = SocketAddr> + Send> =
-                        Box::new(iter::once(SocketAddr::new(*first_name, *port)));
-                    let x: Resolving = Box::pin(future::ready(Ok(x)));
-                    x
-                })
-            })
-            .unwrap_or_else(|| {
-                let this = &mut self.inner.clone();
-                Box::pin(
-                    TowerService::<HyperName>::call(
-                        this,
-                        // Beautiful hack, please remove this in the future.
-                        HyperName::from_str(name.as_str())
-                            .expect("reqwest Name is just wrapper for hyper-util Name"),
-                    )
-                    .map(|result| {
-                        result
-                            .map(|addrs| -> Addrs { Box::new(addrs) })
-                            .map_err(|err| -> Box<dyn StdError + Send + Sync> { Box::new(err) })
-                    }),
-                )
+            .and_then(|(override_ips, port)| {
+                if override_ips.is_empty() {
+                    None
+                } else {
+                    let addrs: Vec<SocketAddr> = override_ips
+                        .iter()
+                        .map(|ip| SocketAddr::new(*ip, *port))
+                        .collect();
+                    let addrs: Addrs = Box::new(addrs.into_iter());
+                    Some(Box::pin(future::ready(Ok(addrs))) as Resolving)
+                }
             });
 
-        if !enforce {
-            return resolving;
+        let resolving: Resolving = overridden.unwrap_or_else(|| {
+            let this = &mut self.inner.clone();
+            Box::pin(
+                TowerService::<HyperName>::call(
+                    this,
+                    // Beautiful hack, please remove this in the future.
+                    HyperName::from_str(name.as_str())
+                        .expect("reqwest Name is just wrapper for hyper-util Name"),
+                )
+                .map(|result| {
+                    result
+                        .map(|addrs| -> Addrs { Box::new(addrs) })
+                        .map_err(|err| -> Box<dyn StdError + Send + Sync> { Box::new(err) })
+                }),
+            )
+        });
+
+        match &self.cidr_policy {
+            CidrDenylistPolicy::Disabled => resolving,
+            CidrDenylistPolicy::GlobalConfig => Box::pin(async move {
+                let addrs = resolving.await?;
+                Ok(filter_denied_addrs(addrs))
+            }),
+            CidrDenylistPolicy::Explicit(denied) => {
+                let denied = denied.clone();
+                Box::pin(async move {
+                    let addrs = resolving.await?;
+                    Ok(filter_denied_addrs_with(addrs, &denied))
+                })
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, RwLock};
+    use std::time::{Duration, Instant};
+
+    use ipaddress::IPAddress;
+    use reqwest::dns::{Name, Resolve};
+    use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use url::Url;
+
+    use super::{Resolver, filter_denied_addrs_with};
+    use crate::config::{
+        ServerConfig, default_ip_range_denylist, ip_is_allowed_by_cidrs, parse_cidr_range_denylist,
+    };
+    use crate::core::identifiers::OwnedServerName;
+    use crate::utils::url_guard::ensure_ip_literal_host_allowed_with;
+    use crate::{
+        DEFAULT_DISCOVERY_CACHE_CAPACITY, DestType, DestinationResponse, FedDest,
+        TLS_NAME_OVERRIDE, TlsNameMap, WellKnownMap, apply_srv_override_with,
+    };
+
+    fn ensure_default_test_config() {
+        let conf: ServerConfig = serde_json::from_value(json!({
+            "server_name": "outbound-review.example",
+            "db": { "url": "postgres://unused" },
+            "http_client": { "federation_retries": 0 }
+        }))
+        .expect("default test ServerConfig must deserialize");
+        let _ = crate::config::CONFIG.set(conf);
+    }
+
+    fn config_with_denylist(denylist: Vec<String>) -> ServerConfig {
+        serde_json::from_value(json!({
+            "server_name": "outbound-review.example",
+            "db": { "url": "postgres://unused" },
+            "ip_range_denylist": denylist,
+            "http_client": { "federation_retries": 0 },
+            "request_conn_timeout": 1500,
+            "request_timeout": 1500,
+            "request_total_timeout": 2000
+        }))
+        .expect("test ServerConfig must deserialize")
+    }
+
+    struct OverrideCleanup<'a>(&'a [&'a str]);
+
+    impl Drop for OverrideCleanup<'_> {
+        fn drop(&mut self) {
+            if let Ok(mut guard) = TLS_NAME_OVERRIDE.write() {
+                for host in self.0 {
+                    guard.remove(*host);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn review_outbound_cidr_ipv4_mapped_fail_closed_and_srv_override() {
+        ensure_default_test_config();
+
+        // 1. Default denylist rejects loopback, unspecified, link-local, IPv4-mapped IPv6, NAT64,
+        //    6to4, discard-only, and broadcast while allowing public IPv4 and public IPv6.
+        let default_cidrs =
+            parse_cidr_range_denylist(&default_ip_range_denylist()).expect("default CIDRs parse");
+
+        let rejected_by_default = [
+            "127.0.0.1",
+            "0.0.0.0",
+            "169.254.169.254",
+            "::1",
+            "::",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "64:ff9b::7f00:1",
+            "64:ff9b:1::1",
+            "2002:7f00:0001::1",
+            "100::1",
+            "255.255.255.255",
+        ];
+        for raw_ip in rejected_by_default {
+            let ip: IpAddr = raw_ip.parse().expect("fixture IP parses");
+            assert!(
+                !ip_is_allowed_by_cidrs(ip, &default_cidrs),
+                "default denylist must reject {raw_ip}"
+            );
+            let url_host = match ip {
+                IpAddr::V4(v4) => format!("http://{v4}:8448/"),
+                IpAddr::V6(v6) => format!("http://[{v6}]:8448/"),
+            };
+            let url = Url::parse(&url_host).expect("IP literal URL parses");
+            assert!(
+                ensure_ip_literal_host_allowed_with(&url, &default_cidrs).is_err(),
+                "url_guard must reject {url_host} under default denylist"
+            );
+            let mut filtered = filter_denied_addrs_with(
+                Box::new(std::iter::once(SocketAddr::new(ip, 8448))),
+                &default_cidrs,
+            );
+            assert!(
+                filtered.next().is_none(),
+                "Resolver filter must reject {raw_ip} under default denylist"
+            );
         }
 
-        Box::pin(async move {
-            let addrs = resolving.await?;
-            Ok(filter_denied_addrs(addrs))
-        })
+        for public_ip in ["1.1.1.1", "2606:4700:4700::1111"] {
+            let ip: IpAddr = public_ip.parse().expect("public IP parses");
+            assert!(
+                ip_is_allowed_by_cidrs(ip, &default_cidrs),
+                "default denylist must allow {public_ip}"
+            );
+            let url_host = match ip {
+                IpAddr::V4(v4) => format!("https://{v4}:8448/"),
+                IpAddr::V6(v6) => format!("https://[{v6}]:8448/"),
+            };
+            let url = Url::parse(&url_host).expect("public IP URL parses");
+            assert!(
+                ensure_ip_literal_host_allowed_with(&url, &default_cidrs).is_ok(),
+                "url_guard must allow {url_host}"
+            );
+            let mut filtered = filter_denied_addrs_with(
+                Box::new(std::iter::once(SocketAddr::new(ip, 8448))),
+                &default_cidrs,
+            );
+            assert_eq!(filtered.next(), Some(SocketAddr::new(ip, 8448)));
+        }
+
+        // 2. Custom IPv4-only denylist (["10.0.0.0/8"]) still blocks IPv4-mapped IPv6 (and NAT64 /
+        //    6to4 embedding 10.0.0.1) in both url_guard and Resolver.
+        let custom_v4_only: Arc<[IPAddress]> =
+            parse_cidr_range_denylist(&["10.0.0.0/8".to_owned()])
+                .expect("custom CIDR parses")
+                .into();
+        let mapped_private_url = Url::parse("http://[::ffff:10.0.0.1]:8448/").unwrap();
+        assert!(
+            ensure_ip_literal_host_allowed_with(&mapped_private_url, &custom_v4_only).is_err(),
+            "IPv4-only denylist must block IPv4-mapped IPv6 URL literal"
+        );
+        for embedded_ten in ["::ffff:10.0.0.1", "64:ff9b::a00:1", "2002:0a00:0001::1"] {
+            let ip: IpAddr = embedded_ten.parse().unwrap();
+            assert!(
+                !ip_is_allowed_by_cidrs(ip, &custom_v4_only),
+                "IPv4-only denylist must block {embedded_ten}"
+            );
+            let local_overrides = Arc::new(RwLock::new(TlsNameMap::new()));
+            local_overrides
+                .write()
+                .unwrap()
+                .insert("mapped-ten.example".to_owned(), (vec![ip], 8448));
+            let resolver = Resolver::new_with_denied_cidrs(local_overrides, custom_v4_only.clone());
+            let mut resolved = resolver
+                .resolve("mapped-ten.example".parse::<Name>().unwrap())
+                .await
+                .unwrap();
+            assert!(
+                resolved.next().is_none(),
+                "Resolver with IPv4-only denylist must reject {embedded_ten}"
+            );
+        }
+
+        // 3. Empty denylist ([]) still permits loopback (127.0.0.1, [::1]) for Complement.
+        let empty_cidrs: Arc<[IPAddress]> = Vec::<IPAddress>::new().into();
+        for loopback in ["http://127.0.0.1:8448/", "http://[::1]:8448/"] {
+            let url = Url::parse(loopback).unwrap();
+            assert!(
+                ensure_ip_literal_host_allowed_with(&url, &empty_cidrs).is_ok(),
+                "empty denylist must allow {loopback}"
+            );
+        }
+        for loopback_ip in ["127.0.0.1", "::1"] {
+            let ip: IpAddr = loopback_ip.parse().unwrap();
+            assert!(ip_is_allowed_by_cidrs(ip, &empty_cidrs));
+            let local_overrides = Arc::new(RwLock::new(TlsNameMap::new()));
+            local_overrides
+                .write()
+                .unwrap()
+                .insert("complement.local".to_owned(), (vec![ip], 8448));
+            let resolver = Resolver::new_with_denied_cidrs(local_overrides, empty_cidrs.clone());
+            let mut resolved = resolver
+                .resolve("complement.local".parse::<Name>().unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resolved.next(), Some(SocketAddr::new(ip, 8448)));
+        }
+
+        // 4. SRV resolution admission + TLS_NAME_OVERRIDE honored by federation_client() and
+        //    Resolver::new_with_cidr_denylist(TLS_NAME_OVERRIDE.clone()), while enforcing
+        //    filter_denied_addrs against malicious SRV targets.
+        {
+            let mut srv_map = TlsNameMap::new();
+            assert!(!apply_srv_override_with(
+                &mut srv_map,
+                "malicious-srv.example",
+                [
+                    "127.0.0.1".parse().unwrap(),
+                    "::ffff:127.0.0.1".parse().unwrap()
+                ],
+                8448,
+                &default_cidrs,
+            ));
+            assert!(srv_map.get("malicious-srv.example").is_none());
+
+            assert!(apply_srv_override_with(
+                &mut srv_map,
+                "mixed-srv.example",
+                [
+                    "127.0.0.1".parse().unwrap(),
+                    "::ffff:127.0.0.1".parse().unwrap(),
+                    "1.1.1.1".parse().unwrap(),
+                ],
+                9448,
+                &default_cidrs,
+            ));
+            assert_eq!(
+                srv_map.get("mixed-srv.example"),
+                Some(&(vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))], 9448))
+            );
+        }
+
+        const BLOCKED_V4_HOST: &str = "srv-blocked-v4.review-outbound.invalid";
+        const BLOCKED_V6_HOST: &str = "srv-blocked-v6.review-outbound.invalid";
+        const LIVE_HTTP_HOST: &str = "srv-live-http.review-outbound.invalid";
+        const LIVE_SNI_HOST: &str = "srv-live-sni.review-outbound.invalid";
+        let _cleanup = OverrideCleanup(&[
+            BLOCKED_V4_HOST,
+            BLOCKED_V6_HOST,
+            LIVE_HTTP_HOST,
+            LIVE_SNI_HOST,
+        ]);
+
+        // Blocked SRV override entries in global TLS_NAME_OVERRIDE must never connect.
+        let blocked_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let blocked_port = blocked_listener.local_addr().unwrap().port();
+        let blocked_hits = Arc::new(AtomicUsize::new(0));
+        let blocked_hits_clone = blocked_hits.clone();
+        let blocked_accept_task = tokio::spawn(async move {
+            if blocked_listener.accept().await.is_ok() {
+                blocked_hits_clone.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        {
+            let mut guard = TLS_NAME_OVERRIDE.write().unwrap();
+            guard.insert(
+                BLOCKED_V4_HOST.to_owned(),
+                (vec![IpAddr::V4(Ipv4Addr::LOCALHOST)], blocked_port),
+            );
+            guard.insert(
+                BLOCKED_V6_HOST.to_owned(),
+                (vec!["::ffff:127.0.0.1".parse().unwrap()], blocked_port),
+            );
+        }
+
+        let global_resolver = Resolver::new_with_cidr_denylist(TLS_NAME_OVERRIDE.clone());
+        for host in [BLOCKED_V4_HOST, BLOCKED_V6_HOST] {
+            let mut addrs = global_resolver
+                .resolve(host.parse::<Name>().unwrap())
+                .await
+                .expect("override lookup succeeds before filtering");
+            assert!(
+                addrs.next().is_none(),
+                "Resolver::new_with_cidr_denylist must strip denied SRV override for {host}"
+            );
+        }
+
+        let default_fed_client = crate::sending::build_federation_client(&config_with_denylist(
+            default_ip_range_denylist(),
+        ));
+        for host in [BLOCKED_V4_HOST, BLOCKED_V6_HOST] {
+            let res = default_fed_client
+                .get(format!(
+                    "http://{host}:{blocked_port}/_matrix/federation/v1/version"
+                ))
+                .send()
+                .await;
+            assert!(
+                res.is_err(),
+                "federation transport must block SRV override {host}"
+            );
+        }
+        if crate::config::get().http_client.federation_retries == 0
+            && !crate::config::get().ip_range_denylist.is_empty()
+        {
+            let res = crate::sending::federation_client()
+                .get(format!(
+                    "http://{BLOCKED_V4_HOST}:{blocked_port}/_matrix/federation/v1/version"
+                ))
+                .send()
+                .await;
+            assert!(
+                res.is_err(),
+                "singleton federation_client() must block loopback SRV target"
+            );
+        }
+        assert_eq!(
+            blocked_hits.load(Ordering::SeqCst),
+            0,
+            "denied SRV override must never open a TCP socket"
+        );
+        blocked_accept_task.abort();
+
+        // Real local TCP roundtrip + TLS ClientHello SNI verification via TLS_NAME_OVERRIDE
+        // when empty denylist permits local sockets.
+        let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        let http_server = tokio::spawn(async move {
+            let (mut socket, _) = http_listener.accept().await.unwrap();
+            let mut req = Vec::new();
+            let mut byte = [0_u8; 1];
+            while !req.ends_with(b"\r\n\r\n") {
+                socket.read_exact(&mut byte).await.unwrap();
+                req.push(byte[0]);
+            }
+            let req_text = String::from_utf8_lossy(&req).to_ascii_lowercase();
+            assert!(
+                req_text.contains(&format!("host: {LIVE_HTTP_HOST}:{}", http_addr.port())),
+                "request Host header must preserve delegated hostname: {req_text}"
+            );
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\r\n{\"srv\":\"wired\"}",
+                )
+                .await
+                .unwrap();
+        });
+
+        {
+            let mut guard = TLS_NAME_OVERRIDE.write().unwrap();
+            assert!(apply_srv_override_with(
+                &mut guard,
+                LIVE_HTTP_HOST,
+                [IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                http_addr.port(),
+                &empty_cidrs,
+            ));
+        }
+
+        let complement_fed_client =
+            crate::sending::build_federation_client(&config_with_denylist(vec![]));
+        let response = tokio::time::timeout(
+            Duration::from_secs(3),
+            complement_fed_client
+                .get(format!(
+                    "http://{LIVE_HTTP_HOST}:{}/_matrix/federation/v1/version",
+                    http_addr.port()
+                ))
+                .send(),
+        )
+        .await
+        .expect("SRV override HTTP request must not time out")
+        .expect("SRV override HTTP request must succeed when denylist is empty");
+        assert_eq!(response.text().await.unwrap(), "{\"srv\":\"wired\"}");
+        http_server.await.unwrap();
+
+        // Verify TLS ClientHello carries SNI == LIVE_SNI_HOST when connecting to overridden IP.
+        let tls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tls_addr = tls_listener.local_addr().unwrap();
+        let sni_server = tokio::spawn(async move {
+            let (mut socket, _) = tls_listener.accept().await.unwrap();
+            let mut buf = [0_u8; 1024];
+            let n = socket.read(&mut buf).await.unwrap();
+            assert!(n > 5, "expected TLS ClientHello bytes");
+            assert_eq!(buf[0], 0x16, "expected TLS Handshake record");
+            assert_eq!(buf[5], 0x01, "expected TLS ClientHello message");
+            assert!(
+                buf[..n]
+                    .windows(LIVE_SNI_HOST.len())
+                    .any(|w| w == LIVE_SNI_HOST.as_bytes()),
+                "TLS ClientHello must carry SNI = {LIVE_SNI_HOST}"
+            );
+        });
+
+        {
+            let mut guard = TLS_NAME_OVERRIDE.write().unwrap();
+            guard.insert(
+                LIVE_SNI_HOST.to_owned(),
+                (vec![IpAddr::V4(Ipv4Addr::LOCALHOST)], tls_addr.port()),
+            );
+        }
+        let _ = tokio::time::timeout(
+            Duration::from_secs(3),
+            complement_fed_client
+                .get(format!(
+                    "https://{LIVE_SNI_HOST}:{}/_matrix/federation/v1/version",
+                    tls_addr.port()
+                ))
+                .send(),
+        )
+        .await;
+        sni_server.await.unwrap();
+
+        // 5. Bounded eviction on TLS_NAME_OVERRIDE and ACTUAL_DESTINATION_CACHE.
+        assert_eq!(
+            TLS_NAME_OVERRIDE.read().unwrap().capacity(),
+            DEFAULT_DISCOVERY_CACHE_CAPACITY
+        );
+        assert_eq!(
+            crate::ACTUAL_DESTINATION_CACHE.read().unwrap().capacity(),
+            DEFAULT_DISCOVERY_CACHE_CAPACITY
+        );
+
+        let overflow = 64;
+        let total = DEFAULT_DISCOVERY_CACHE_CAPACITY + overflow;
+
+        let mut tls_cache = TlsNameMap::new();
+        for i in 0..total {
+            if i == DEFAULT_DISCOVERY_CACHE_CAPACITY {
+                // Refresh key 0 right before overflow so key 0 survives while 1..=overflow evict.
+                tls_cache.insert(
+                    "srv-0.example".to_owned(),
+                    (vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))], 8448),
+                );
+            }
+            tls_cache.insert(
+                format!("srv-{i}.example"),
+                (vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))], 8448),
+            );
+        }
+        assert_eq!(tls_cache.len(), DEFAULT_DISCOVERY_CACHE_CAPACITY);
+        assert!(tls_cache.contains_key("srv-0.example"));
+        assert!(!tls_cache.contains_key("srv-1.example"));
+        assert!(!tls_cache.contains_key(&format!("srv-{overflow}.example")));
+        assert!(tls_cache.contains_key(&format!("srv-{}.example", total - 1)));
+
+        let mut dest_cache = WellKnownMap::new();
+        let now = Instant::now();
+        for i in 0..total {
+            let server: OwnedServerName = format!("peer-{i}.example").try_into().unwrap();
+            dest_cache.insert(
+                server,
+                DestinationResponse {
+                    actual_destination: FedDest::Named(
+                        format!("peer-{i}.example"),
+                        ":8448".to_owned(),
+                    ),
+                    dest_type: DestType::WellKnown {
+                        expires: now + Duration::from_secs(60),
+                    },
+                },
+            );
+        }
+        assert_eq!(dest_cache.len(), DEFAULT_DISCOVERY_CACHE_CAPACITY);
+        let evicted_peer: OwnedServerName = "peer-0.example".try_into().unwrap();
+        let retained_peer: OwnedServerName =
+            format!("peer-{}.example", total - 1).try_into().unwrap();
+        assert!(!dest_cache.contains_key(&evicted_peer));
+        assert!(dest_cache.contains_key(&retained_peer));
     }
 }

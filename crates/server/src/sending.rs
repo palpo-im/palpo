@@ -1,5 +1,5 @@
 use std::fmt::Debug;
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -26,7 +26,7 @@ use crate::data::schema::*;
 use crate::data::sending::{DbOutgoingRequest, NewDbOutgoingRequest};
 use crate::data::{connect, diesel_exists};
 use crate::room::timeline;
-use crate::{AppError, AppResult, GetUrlOrigin, ServerConfig, TlsNameMap, config, data, utils};
+use crate::{AppError, AppResult, GetUrlOrigin, ServerConfig, config, data, utils};
 
 mod dest;
 pub use dest::*;
@@ -193,13 +193,38 @@ fn restricted_client_builder(
     max_redirects: usize,
 ) -> AppResult<reqwest::ClientBuilder> {
     crate::config::validate_restricted_outbound_proxy(config.proxy.as_ref())?;
-    let tls_name_override = Arc::new(RwLock::new(TlsNameMap::new()));
+    let denied: Arc<[ipaddress::IPAddress]> =
+        crate::config::parse_cidr_range_denylist(&config.ip_range_denylist)
+            .map_err(|e| AppError::internal(format!("invalid CIDR range in config: {e}")))?
+            .into();
     Ok(reqwest_client_builder(config)?
         .no_proxy()
-        .redirect(crate::utils::url_guard::safe_redirect_policy(max_redirects))
-        .dns_resolver(Arc::new(resolver::Resolver::new_with_cidr_denylist(
-            tls_name_override,
+        .redirect(crate::utils::url_guard::safe_redirect_policy_with(
+            max_redirects,
+            denied.clone(),
+        ))
+        .dns_resolver(Arc::new(resolver::Resolver::new_with_denied_cidrs(
+            crate::TLS_NAME_OVERRIDE.clone(),
+            denied,
         ))))
+}
+
+pub(crate) fn build_federation_client(conf: &ServerConfig) -> ClientWithMiddleware {
+    let retry_policy = ExponentialBackoff::builder()
+        .retry_bounds(
+            Duration::from_secs(5),
+            Duration::from_millis(conf.http_client.federation_timeout),
+        )
+        .build_with_max_retries(conf.http_client.federation_retries);
+
+    let client = restricted_client_builder(conf, 10)
+        .expect("build reqwest client failed")
+        .timeout(Duration::from_secs(2 * 60))
+        .build()
+        .expect("build reqwest client failed");
+    ClientBuilder::new(client)
+        .with(RetryTransientMiddleware::new_with_policy(retry_policy))
+        .build()
 }
 
 /// Federation discovery must have the same destination boundaries as federation traffic.
@@ -215,28 +240,11 @@ pub fn well_known_client() -> reqwest::Client {
         .clone()
 }
 
-/// Returns a client used for resolving .well-knowns
+/// Returns a client used for federation requests.
 pub fn federation_client() -> ClientWithMiddleware {
     static FEDERATION_CLIENT: OnceLock<ClientWithMiddleware> = OnceLock::new();
     FEDERATION_CLIENT
-        .get_or_init(|| {
-            let conf = crate::config::get();
-            let retry_policy = ExponentialBackoff::builder()
-                .retry_bounds(
-                    Duration::from_secs(5),
-                    Duration::from_millis(conf.http_client.federation_timeout),
-                )
-                .build_with_max_retries(conf.http_client.federation_retries);
-
-            let client = restricted_client_builder(conf, 10)
-                .expect("build reqwest client failed")
-                .timeout(Duration::from_secs(2 * 60))
-                .build()
-                .expect("build reqwest client failed");
-            ClientBuilder::new(client)
-                .with(RetryTransientMiddleware::new_with_policy(retry_policy))
-                .build()
-        })
+        .get_or_init(|| build_federation_client(crate::config::get()))
         .clone()
 }
 

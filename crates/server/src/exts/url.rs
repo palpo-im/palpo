@@ -1,16 +1,16 @@
-use std::collections::HashMap;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use hickory_resolver::proto::rr::rdata::SRV;
+use ipaddress::IPAddress;
 use salvo::http::headers::{CacheControl, Header};
 
 use crate::core::identifiers::*;
-use crate::{LazyRwLock, sending};
+use crate::{BoundedCache, LazyRwLock, TlsNameMap, sending};
 
-type WellKnownMap = HashMap<OwnedServerName, DestinationResponse>;
+pub type WellKnownMap = BoundedCache<OwnedServerName, DestinationResponse>;
 pub static ACTUAL_DESTINATION_CACHE: LazyRwLock<WellKnownMap> = LazyLock::new(Default::default); // actual_destination, host
 pub trait GetUrlOrigin {
     fn origin(&self) -> impl Future<Output = String>;
@@ -324,6 +324,30 @@ async fn find_actual_destination(
     response.actual_destination
 }
 
+pub(crate) fn apply_srv_override_with(
+    overrides: &mut TlsNameMap,
+    delegated_hostname: &str,
+    resolved_ips: impl IntoIterator<Item = IpAddr>,
+    port: u16,
+    denied: &[IPAddress],
+) -> bool {
+    let allowed_ips: Vec<IpAddr> = if denied.is_empty() {
+        resolved_ips.into_iter().collect()
+    } else {
+        resolved_ips
+            .into_iter()
+            .filter(|ip| crate::config::ip_is_allowed_by_cidrs(*ip, denied))
+            .collect()
+    };
+    if allowed_ips.is_empty() {
+        overrides.remove(delegated_hostname);
+        false
+    } else {
+        overrides.insert(delegated_hostname.to_owned(), (allowed_ips, port));
+        true
+    }
+}
+
 /// Looks up the SRV records for federation usage
 ///
 /// If no timestamp is returned, that means no SRV record was found
@@ -336,11 +360,19 @@ async fn get_srv_destination(delegated_hostname: String) -> (FedDest, Option<Ins
             .lookup_ip(hostname_override.hostname())
             .await
         {
-            if let Ok(mut guard) = crate::TLS_NAME_OVERRIDE.write() {
-                guard.insert(
-                    delegated_hostname.clone(),
-                    (override_ip.iter().collect(), force_port.unwrap_or(8448)),
-                );
+            let admitted = if let Ok(mut guard) = crate::TLS_NAME_OVERRIDE.write() {
+                apply_srv_override_with(
+                    &mut guard,
+                    &delegated_hostname,
+                    override_ip.iter(),
+                    force_port.unwrap_or(8448),
+                    crate::config::cidr_range_denylist(),
+                )
+            } else {
+                false
+            };
+            if !admitted {
+                warn!("SRV target for {delegated_hostname} resolved to no allowed IP addresses");
             }
         } else {
             // Removing in case there was previously a SRV record
