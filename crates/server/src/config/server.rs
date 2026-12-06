@@ -350,6 +350,13 @@ pub struct ServerConfig {
     #[serde(default = "default_rc_message")]
     pub rc_message: RateLimitConfig,
 
+    /// Rate limiting for read-only (`GET`) API endpoints, keyed by authenticated
+    /// user, federation origin, or client IP / IPv6 `/64` subnet.
+    ///
+    /// default: { per_second = 20.0, burst = 100 }
+    #[serde(default = "default_rc_read")]
+    pub rc_read: RateLimitConfig,
+
     /// Per-user rate limiting for user directory searches.
     ///
     /// default: { per_second = 0.016, burst = 200 }
@@ -1548,6 +1555,13 @@ fn default_rc_message() -> RateLimitConfig {
     RateLimitConfig {
         per_second: 10.0,
         burst: 50,
+    }
+}
+
+fn default_rc_read() -> RateLimitConfig {
+    RateLimitConfig {
+        per_second: 20.0,
+        burst: 100,
     }
 }
 

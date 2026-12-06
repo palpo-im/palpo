@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex as StdMutex, OnceLock, RwLock};
 use std::time::Duration;
 
-use ipaddress::IPAddress;
 use serde::Serialize;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 use url::Url;
@@ -105,6 +104,7 @@ fn client() -> &'static reqwest::Client {
         // and are rejected by `url_guard::ensure_safe_outbound_url`.
         let tls_name_override = Arc::new(RwLock::new(TlsNameMap::new()));
         reqwest::ClientBuilder::new()
+            .no_proxy()
             .timeout(Duration::from_secs(20))
             .user_agent("Palpo")
             .redirect(reqwest::redirect::Policy::none())
@@ -356,14 +356,13 @@ pub async fn get_url_preview_for_user(url: &Url, user: &UserId) -> AppResult<ser
     Ok(serde_json::to_value(get_url_preview(url).await?)?)
 }
 
-async fn request_url_preview(url: &Url) -> AppResult<UrlPreviewData> {
-    let client = client();
+async fn fetch_checked_preview_response(url: &Url) -> AppResult<reqwest::Response> {
     // Reject IP-literal hosts that fall inside the denylist — those bypass
     // DNS resolution and so are not caught by the resolver below.
     url_guard::ensure_safe_outbound_url(url)?;
     let denylist_configured = !config::get().ip_range_denylist.is_empty();
 
-    let response = client.get(url.clone()).send().await?;
+    let response = client().get(url.clone()).send().await?;
     debug!(
         ?url,
         "URL preview response headers: {:?}",
@@ -376,8 +375,7 @@ async fn request_url_preview(url: &Url) -> AppResult<UrlPreviewData> {
             "URL preview response remote address: {:?}", remote_addr
         );
         if denylist_configured
-            && let Ok(ip) = IPAddress::parse(remote_addr.ip().to_string())
-            && !config::valid_cidr_range(&ip)
+            && !config::ip_is_allowed_by_cidrs(remote_addr.ip(), config::cidr_range_denylist())
         {
             return Err(
                 MatrixError::forbidden("Requesting from this address is forbidden.", None).into(),
@@ -385,38 +383,62 @@ async fn request_url_preview(url: &Url) -> AppResult<UrlPreviewData> {
         }
     }
 
+    Ok(response)
+}
+
+async fn request_url_preview(url: &Url) -> AppResult<UrlPreviewData> {
+    // Fetch and inspect in a single bounded GET so an origin cannot return
+    // one Content-Type on a probe and swap payloads on a follow-up request.
+    let response = fetch_checked_preview_response(url).await?;
+
     let Some(content_type) = response.headers().get(reqwest::header::CONTENT_TYPE) else {
         return Err(MatrixError::unknown("unknown or invalid content-type header").into());
     };
 
-    let content_type = content_type.to_str().map_err(|e| {
-        MatrixError::unknown(format!("unknown or invalid content-type header: {e}"))
-    })?;
+    let content_type = content_type
+        .to_str()
+        .map_err(|e| MatrixError::unknown(format!("unknown or invalid content-type header: {e}")))?
+        .to_owned();
+    let media_type = content_type
+        .split(';')
+        .next()
+        .unwrap_or(&content_type)
+        .trim()
+        .to_ascii_lowercase();
 
-    let data = match content_type {
-        html if html.starts_with("text/html") => download_html(url).await?,
-        img if img.starts_with("image/") => download_image(url).await?,
-        _ => return Err(MatrixError::unknown("unsupported content-type").into()),
+    let data = if media_type.starts_with("text/html") {
+        read_html_preview(url, response).await?
+    } else if media_type.starts_with("image/") {
+        store_image_preview(response, Some(content_type)).await?
+    } else {
+        return Err(MatrixError::unknown("unsupported content-type").into());
     };
     crate::data::media::set_url_preview(&data.clone().into_new_db_url_preview(url.as_str()))
         .await?;
 
     Ok(data)
 }
+
 async fn download_image(url: &Url) -> AppResult<UrlPreviewData> {
+    // The URL here can come from an attacker-controlled OpenGraph `og:image`
+    // tag, so re-apply the boundary and remote-address checks on the single GET.
+    let response = fetch_checked_preview_response(url).await?;
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|ct| ct.to_str().ok())
+        .map(ToOwned::to_owned);
+    store_image_preview(response, content_type).await
+}
+
+async fn store_image_preview(
+    response: reqwest::Response,
+    content_type: Option<String>,
+) -> AppResult<UrlPreviewData> {
     use image::ImageReader;
 
-    // The URL here can come from an attacker-controlled OpenGraph `og:image`
-    // tag, so re-apply the boundary check rather than trusting the caller.
-    url_guard::ensure_safe_outbound_url(url)?;
-
     let conf = crate::config::get();
-    let image = client().get(url.to_owned()).send().await?;
-    let content_type = image.headers().get(reqwest::header::CONTENT_TYPE);
-    let content_type = content_type
-        .and_then(|ct| ct.to_str().ok())
-        .map(|c| c.to_owned());
-    let image = utils::read_response_limited(image, conf.url_preview.max_image_size).await?;
+    let image = utils::read_response_limited(response, conf.url_preview.max_image_size).await?;
     let mxc = Mxc {
         server_name: &conf.server_name,
         media_id: &utils::random_string(crate::MXC_LENGTH),
@@ -459,25 +481,30 @@ async fn download_image(url: &Url) -> AppResult<UrlPreviewData> {
     })
 }
 
-async fn download_html(url: &Url) -> AppResult<UrlPreviewData> {
+async fn read_html_preview(
+    url: &Url,
+    mut response: reqwest::Response,
+) -> AppResult<UrlPreviewData> {
     use webpage::HTML;
 
-    url_guard::ensure_safe_outbound_url(url)?;
-
     let conf = crate::config::get();
-    let client = client();
-    let mut response = client.get(url.to_owned()).send().await?;
+    let max_spider_size = conf.url_preview.max_spider_size;
 
     let mut bytes: Vec<u8> = Vec::new();
     while let Some(chunk) = response.chunk().await? {
-        bytes.extend_from_slice(&chunk);
-        if bytes.len() > conf.url_preview.max_spider_size {
+        let remaining = max_spider_size.saturating_sub(bytes.len());
+        if chunk.len() > remaining {
+            bytes.extend_from_slice(&chunk[..remaining]);
             debug!(
                 "Response body from URL {} exceeds url_preview.max_spider_size ({}), not \
 				 processing the rest of the response body and assuming our necessary data is in \
 				 this range.",
-                url, conf.url_preview.max_spider_size
+                url, max_spider_size
             );
+            break;
+        }
+        bytes.extend_from_slice(&chunk);
+        if bytes.len() >= max_spider_size {
             break;
         }
     }

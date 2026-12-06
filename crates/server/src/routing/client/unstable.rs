@@ -1,8 +1,37 @@
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::Duration;
+
 use salvo::prelude::*;
 
 use crate::core::MatrixError;
 use crate::core::client::discovery::rendezvous::DiscoverRendezvousResBody;
-use crate::{JsonResult, config, hoops, json_ok};
+use crate::{JsonResult, TlsNameMap, config, hoops, json_ok};
+
+const AUTH_METADATA_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const AUTH_METADATA_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const AUTH_METADATA_MAX_REDIRECTS: usize = 2;
+const AUTH_METADATA_MAX_BYTES: usize = 256 * 1024;
+
+fn auth_metadata_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        let tls_name_override = Arc::new(RwLock::new(TlsNameMap::new()));
+        reqwest::Client::builder()
+            .no_proxy()
+            .user_agent("Palpo")
+            .connect_timeout(AUTH_METADATA_CONNECT_TIMEOUT)
+            .timeout(AUTH_METADATA_REQUEST_TIMEOUT)
+            .redirect(crate::utils::url_guard::safe_redirect_policy(
+                AUTH_METADATA_MAX_REDIRECTS,
+            ))
+            .danger_accept_invalid_certs(config::get().allow_invalid_tls_certificates)
+            .dns_resolver(Arc::new(
+                crate::sending::resolver::Resolver::new_with_cidr_denylist(tls_name_override),
+            ))
+            .build()
+            .expect("Failed to create OIDC metadata HTTP client")
+    })
+}
 
 pub(super) fn router() -> Router {
     let authed = Router::new()
@@ -25,7 +54,9 @@ pub(super) fn router() -> Router {
             Router::with_path("org.matrix.msc2965/auth_issuer").get(auth_issuer),
         )
         .push(
-            Router::with_path("org.matrix.msc2965/auth_metadata").get(auth_metadata),
+            Router::with_path("org.matrix.msc2965/auth_metadata")
+                .hoop(hoops::limit_rate)
+                .get(auth_metadata),
         )
         .push(Router::with_path("io.element.msc4388/rendezvous").get(discover_rendezvous))
         .push(super::profile::msc4133_public_router())
@@ -145,16 +176,31 @@ pub(super) async fn auth_metadata(res: &mut Response) -> JsonResult<serde_json::
         }
     };
 
-    let metadata_url = format!(
+    let issuer_url = reqwest::Url::parse(&issuer).map_err(|e| {
+        tracing::error!("Invalid OIDC issuer URL {}: {}", issuer, e);
+        MatrixError::unknown("Invalid OIDC issuer URL configuration.")
+    })?;
+    if issuer_url.query().is_some() || issuer_url.fragment().is_some() {
+        return Err(MatrixError::unknown("Invalid OIDC issuer URL configuration.").into());
+    }
+    let metadata_url = reqwest::Url::parse(&format!(
         "{}/.well-known/openid-configuration",
         issuer.trim_end_matches('/')
-    );
-
-    let client = reqwest::Client::new();
-    let response = client.get(&metadata_url).send().await.map_err(|e| {
-        tracing::error!("Failed to fetch OIDC metadata from {}: {}", metadata_url, e);
-        MatrixError::unknown(format!("Failed to fetch OIDC metadata: {e}"))
+    ))
+    .map_err(|e| {
+        tracing::error!("Invalid OIDC metadata URL for issuer {}: {}", issuer, e);
+        MatrixError::unknown("Invalid OIDC issuer URL configuration.")
     })?;
+    crate::utils::url_guard::ensure_safe_outbound_url(&metadata_url)?;
+
+    let response = auth_metadata_client()
+        .get(metadata_url.clone())
+        .send()
+        .await
+        .map_err(|e| {
+            tracing::error!("Failed to fetch OIDC metadata from {}: {}", metadata_url, e);
+            MatrixError::unknown("Failed to fetch OIDC metadata from issuer.")
+        })?;
 
     if !response.status().is_success() {
         tracing::error!(
@@ -165,9 +211,10 @@ pub(super) async fn auth_metadata(res: &mut Response) -> JsonResult<serde_json::
         return Err(MatrixError::unknown("Failed to fetch OIDC metadata from issuer.").into());
     }
 
-    let metadata: serde_json::Value = response.json().await.map_err(|e| {
+    let body = crate::utils::read_response_limited(response, AUTH_METADATA_MAX_BYTES).await?;
+    let metadata: serde_json::Value = serde_json::from_slice(&body).map_err(|e| {
         tracing::error!("Failed to parse OIDC metadata from {}: {}", metadata_url, e);
-        MatrixError::unknown(format!("Failed to parse OIDC metadata: {e}"))
+        MatrixError::unknown("Failed to parse OIDC metadata from issuer.")
     })?;
 
     json_ok(metadata)
