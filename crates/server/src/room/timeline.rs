@@ -13,6 +13,7 @@ use crate::core::events::{StateEventType, TimelineEventType};
 use crate::core::identifiers::*;
 use crate::core::presence::PresenceState;
 use crate::core::push::{Action, HighlightTweakValue, Tweak};
+use crate::core::room_version_rules::RoomVersionRules;
 use crate::core::serde::{CanonicalJsonObject, CanonicalJsonValue, JsonValue, to_canonical_object};
 use crate::core::state::Event;
 use crate::data::room::{DbEvent, DbEventData, NewDbEventEdge};
@@ -469,8 +470,9 @@ async fn append_pdu_fenced(
 
     match pdu.event_ty {
         TimelineEventType::RoomRedaction => {
-            if let Some(redact_id) = &pdu.redacts {
-                redact_pdu(redact_id, pdu).await?;
+            let room_version = crate::room::get_version(&pdu.room_id).await?;
+            if let Some(redact_id) = pdu.redacts_id(&room_version) {
+                redact_pdu(&redact_id, pdu, &room_version).await?;
             }
         }
         TimelineEventType::SpaceChild => {
@@ -1002,6 +1004,7 @@ pub(crate) async fn build_and_append_pdu_with_transaction(
                 {
                     return Ok((get_pdu(&event_id).await?, false));
                 }
+                let redacts_target = pdu_builder_redacts_id(&pdu_builder, room_version);
                 if let Some(event_id) =
                     data::room::transaction_id::find_published_transaction_event(
                         txn_id,
@@ -1009,7 +1012,7 @@ pub(crate) async fn build_and_append_pdu_with_transaction(
                         device_id,
                         room_id,
                         &pdu_builder.event_type.to_string(),
-                        pdu_builder.redacts.as_deref(),
+                        redacts_target.as_deref(),
                         endpoint,
                     )
                     .await?
@@ -1092,7 +1095,7 @@ pub(crate) async fn deliver_local_pdu(room_id: &RoomId, event_id: &EventId) -> A
 }
 
 async fn build_and_append_pdu_locked(
-    pdu_builder: PduBuilder,
+    mut pdu_builder: PduBuilder,
     sender: &UserId,
     room_id: &RoomId,
     room_version: &RoomVersionId,
@@ -1106,6 +1109,8 @@ async fn build_and_append_pdu_locked(
         pdu_builder.state_key.as_deref(),
         pdu_builder.content.get(),
     )?;
+    let version_rules = crate::room::get_version_rules(room_version)?;
+    validate_local_redaction(&mut pdu_builder, sender, room_id, &version_rules).await?;
     if !force
         && let Some(state_key) = &pdu_builder.state_key
         && let Ok(curr_state) = super::get_state(
@@ -1132,7 +1137,6 @@ async fn build_and_append_pdu_locked(
     // anywhere. A refusal means the policy server considers the event spam, so the client
     // request fails rather than the event being sent out unsigned. `append_pdu` persists
     // the signature we obtained, so it travels with the event over federation.
-    let version_rules = crate::room::get_version_rules(room_version)?;
     crate::room::policy::check_event(&room_id, &mut pdu_json, &version_rules).await?;
 
     // let conf = crate::config::get();
@@ -1165,17 +1169,121 @@ fn state_send_is_deduplicable(
     requested_sticky.is_none() && current_sticky.is_none()
 }
 
+fn pdu_builder_redacts_id(
+    pdu_builder: &PduBuilder,
+    room_version: &RoomVersionId,
+) -> Option<OwnedEventId> {
+    if pdu_builder.event_type != TimelineEventType::RoomRedaction || pdu_builder.state_key.is_some()
+    {
+        return None;
+    }
+    let content_redacts = room_version
+        .rules()
+        .map(|rules| rules.redaction.content_field_redacts)
+        .unwrap_or(!matches!(
+            *room_version,
+            RoomVersionId::V1
+                | RoomVersionId::V2
+                | RoomVersionId::V3
+                | RoomVersionId::V4
+                | RoomVersionId::V5
+                | RoomVersionId::V6
+                | RoomVersionId::V7
+                | RoomVersionId::V8
+                | RoomVersionId::V9
+                | RoomVersionId::V10
+        ));
+    if content_redacts {
+        extract_content_redacts_id(&pdu_builder.content).ok()
+    } else {
+        pdu_builder.redacts.clone()
+    }
+}
+
+fn extract_content_redacts_id(content: &serde_json::value::RawValue) -> AppResult<OwnedEventId> {
+    let object: serde_json::Map<String, JsonValue> = serde_json::from_str(content.get())
+        .map_err(|_| MatrixError::bad_json("Invalid JSON in `m.room.redaction` content."))?;
+    let Some(redacts_val) = object.get("redacts") else {
+        return Err(MatrixError::bad_json(
+            "`m.room.redaction` content is missing `redacts` field.",
+        )
+        .into());
+    };
+    let Some(redacts_str) = redacts_val.as_str() else {
+        return Err(MatrixError::bad_json(
+            "`m.room.redaction` `content.redacts` must be a string.",
+        )
+        .into());
+    };
+    EventId::parse(redacts_str).map_err(|_| {
+        MatrixError::bad_json("`m.room.redaction` `content.redacts` is not a valid event ID.")
+            .into()
+    })
+}
+
+async fn validate_local_redaction(
+    pdu_builder: &mut PduBuilder,
+    sender: &UserId,
+    room_id: &RoomId,
+    version_rules: &RoomVersionRules,
+) -> AppResult<()> {
+    if pdu_builder.event_type != TimelineEventType::RoomRedaction || pdu_builder.state_key.is_some()
+    {
+        return Ok(());
+    }
+    if !super::user::is_joined(sender, room_id).await? {
+        return Err(MatrixError::forbidden("You are not joined to this room.", None).into());
+    }
+    let redact_id = if version_rules.redaction.content_field_redacts {
+        pdu_builder.redacts = None;
+        extract_content_redacts_id(&pdu_builder.content)?
+    } else {
+        match pdu_builder.redacts.clone() {
+            Some(redact_id) => redact_id,
+            None => {
+                return Err(MatrixError::bad_json(
+                    "`m.room.redaction` event is missing top-level `redacts` field.",
+                )
+                .into());
+            }
+        }
+    };
+    if let Ok(target_pdu) = get_pdu(&redact_id).await
+        && target_pdu.room_id != *room_id
+    {
+        return Err(
+            MatrixError::forbidden("Cannot redact an event from another room.", None).into(),
+        );
+    }
+    if !state::user_can_redact(&redact_id, sender, room_id, false).await? {
+        return Err(MatrixError::forbidden(
+            "You don't have permission to redact this event.",
+            None,
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// Replace a PDU with the redacted form.
 #[tracing::instrument(skip(reason))]
-pub async fn redact_pdu(event_id: &EventId, reason: &PduEvent) -> AppResult<()> {
+pub async fn redact_pdu(
+    event_id: &EventId,
+    reason: &PduEvent,
+    room_version: &RoomVersionId,
+) -> AppResult<()> {
     // TODO: Don't reserialize, keep original json
     let mut pdu = match get_pdu(event_id).await {
         Ok(pdu) => pdu,
         Err(e) if e.is_not_found() => return Ok(()),
         Err(e) => return Err(e),
     };
-    pdu.redact(reason)?;
+    if pdu.room_id != reason.room_id {
+        return Ok(());
+    }
+    pdu.redact_for_version(room_version, reason)?;
     let redacted_json = serde_json::to_value(to_canonical_object(&pdu)?)?;
+    let scrubbed_roots = super::thread::prepare_scrubbed_thread_roots(&pdu).await?;
     connect()
         .transaction::<_, AppError, _>(async |conn| {
             diesel::update(event_datas::table.filter(event_datas::event_id.eq(event_id)))
@@ -1194,6 +1302,12 @@ pub async fn redact_pdu(event_id: &EventId, reason: &PduEvent) -> AppResult<()> 
             diesel::delete(event_stickies::table.filter(event_stickies::event_id.eq(event_id)))
                 .execute(conn)
                 .await?;
+            for (root_id, root_json) in &scrubbed_roots {
+                diesel::update(event_datas::table.filter(event_datas::event_id.eq(root_id)))
+                    .set(event_datas::json_data.eq(root_json))
+                    .execute(conn)
+                    .await?;
+            }
 
             Ok(())
         })
