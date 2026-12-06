@@ -79,10 +79,15 @@ pub(super) async fn sync_events_v3(
         // Clients opt in to long polling; omitted timeout means an immediate response.
         let max_wait = Duration::from_secs(30);
         let duration = std::cmp::min(args.timeout.unwrap_or(Duration::ZERO), max_wait);
-        let watcher = crate::watcher::watch_from(sender_id, device_id, false, None, watch_baseline);
-        // Elapsing is the normal end of a long-poll; a watcher failure is not.
-        if let Ok(result) = tokio::time::timeout(duration, watcher).await
-            && result?
+        if crate::watcher::wait_for_updates(
+            duration,
+            sender_id,
+            device_id,
+            false,
+            None,
+            &watch_baseline,
+        )
+        .await?
         {
             body = crate::sync_v3::sync_events(sender_id, device_id, &args).await?;
         }

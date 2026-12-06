@@ -118,16 +118,15 @@ pub(super) async fn sync_events_v5(
             .map(|pos| pos.event_sn);
         #[cfg(not(feature = "unstable-msc4262"))]
         let profile_after_sn = None;
-        let watcher = crate::watcher::watch_from(
+        if crate::watcher::wait_for_updates(
+            duration,
             sender_id,
             device_id,
             profile_updates,
             profile_after_sn,
-            watch_baseline,
-        );
-        // Elapsing is the normal end of a long-poll; a watcher failure is not.
-        if let Ok(result) = tokio::time::timeout(duration, watcher).await
-            && result?
+            &watch_baseline,
+        )
+        .await?
         {
             res_body = crate::sync_v5::sync_events_for_request(
                 sender_id,

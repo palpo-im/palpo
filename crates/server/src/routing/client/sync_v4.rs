@@ -168,13 +168,7 @@ pub(super) async fn sync(
         && prior.counts == next.counts
         && let Some(baseline) = baseline
     {
-        if let Ok(wake) = tokio::time::timeout(
-            timeout,
-            crate::watcher::watch_from(user, device, false, None, baseline),
-        )
-        .await
-            && wake?
-        {
+        if crate::watcher::wait_for_updates(timeout, user, device, false, None, &baseline).await? {
             (result, next) = compute(user, device, &body, &prior).await?;
         }
     }

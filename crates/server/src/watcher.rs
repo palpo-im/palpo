@@ -17,7 +17,15 @@ pub(crate) struct WatchSnapshot {
     #[diesel(sql_type = diesel::sql_types::BigInt)]
     inbox_id: i64,
     #[diesel(sql_type = diesel::sql_types::BigInt)]
-    key_change_id: i64,
+    key_change_sn: i64,
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
+    otk_count: i64,
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
+    otk_max_id: i64,
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
+    fallback_unused_count: i64,
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
+    fallback_max_id: i64,
     #[diesel(sql_type = diesel::sql_types::BigInt)]
     membership_id: i64,
     #[diesel(sql_type = diesel::sql_types::BigInt)]
@@ -34,7 +42,11 @@ impl WatchSnapshot {
             || self.receipt_sn > previous.receipt_sn
             || self.presence_sn > previous.presence_sn
             || self.inbox_id > previous.inbox_id
-            || self.key_change_id > previous.key_change_id
+            || self.key_change_sn > previous.key_change_sn
+            || self.otk_count != previous.otk_count
+            || self.otk_max_id != previous.otk_max_id
+            || self.fallback_unused_count != previous.fallback_unused_count
+            || self.fallback_max_id != previous.fallback_max_id
             || self.membership_id > previous.membership_id
             || self.event_sn > previous.event_sn
             || self.account_data_sn > previous.account_data_sn
@@ -48,7 +60,7 @@ pub(crate) async fn load_watch_snapshot(
     profiles: bool,
 ) -> AppResult<WatchSnapshot> {
     // One statement gives all streams a consistent snapshot instead of issuing
-    // seven sequential round trips for each idle device on every poll.
+    // sequential round trips for each idle device on every poll.
     diesel::sql_query(
         "WITH joined_rooms AS (
             SELECT room_id FROM (
@@ -67,8 +79,12 @@ pub(crate) async fn load_watch_snapshot(
           COALESCE((SELECT MAX(occur_sn) FROM user_presences WHERE user_id = $1 OR user_id IN (SELECT user_id FROM shared_users)), 0) AS presence_sn,
           COALESCE((SELECT MAX(occur_sn) FROM room_typings WHERE room_id IN (SELECT room_id FROM joined_rooms)), 0) AS typing_sn,
           COALESCE((SELECT MAX(id) FROM device_inboxes WHERE user_id = $1 AND device_id = $2), 0) AS inbox_id,
-          COALESCE((SELECT MAX(id) FROM e2e_key_changes WHERE user_id = $1), 0) AS key_change_id,
-          COALESCE((SELECT MAX(id) FROM room_users WHERE user_id = $1), 0) AS membership_id,
+          COALESCE((SELECT MAX(occur_sn) FROM e2e_key_change_history WHERE user_id = $1 OR user_id IN (SELECT user_id FROM shared_users)), 0) AS key_change_sn,
+          (SELECT COUNT(*) FROM e2e_one_time_keys WHERE user_id = $1 AND device_id = $2) AS otk_count,
+          COALESCE((SELECT MAX(id) FROM e2e_one_time_keys WHERE user_id = $1 AND device_id = $2), 0) AS otk_max_id,
+          (SELECT COUNT(*) FROM e2e_fallback_keys WHERE user_id = $1 AND device_id = $2 AND used_at IS NULL) AS fallback_unused_count,
+          COALESCE((SELECT MAX(id) FROM e2e_fallback_keys WHERE user_id = $1 AND device_id = $2), 0) AS fallback_max_id,
+          COALESCE((SELECT MAX(id) FROM room_users WHERE user_id = $1 OR room_id IN (SELECT room_id FROM joined_rooms)), 0) AS membership_id,
           COALESCE((SELECT MAX(live_published_sn) FROM event_points WHERE live_published_sn IS NOT NULL AND room_id IN (SELECT room_id FROM joined_rooms)), 0) AS event_sn,
           COALESCE((SELECT MAX(occur_sn) FROM user_datas WHERE user_id = $1), 0) AS account_data_sn,
           CASE WHEN $3 THEN COALESCE((
@@ -108,6 +124,23 @@ pub(crate) async fn watch_from(
     profile_after_sn: Option<Seqnum>,
     baseline: WatchSnapshot,
 ) -> AppResult<bool> {
+    watch_from_ref(
+        user_id,
+        device_id,
+        profile_updates,
+        profile_after_sn,
+        &baseline,
+    )
+    .await
+}
+
+async fn watch_from_ref(
+    user_id: &UserId,
+    device_id: &DeviceId,
+    profile_updates: bool,
+    profile_after_sn: Option<Seqnum>,
+    baseline: &WatchSnapshot,
+) -> AppResult<bool> {
     if profile_change_is_ready(profile_updates, profile_after_sn, baseline.profile_sn) {
         return Ok(true);
     }
@@ -115,13 +148,50 @@ pub(crate) async fn watch_from(
         _ = crate::ROTATE.watch() => Ok(false),
         result = async {
             for _ in 0..10 {
-                if load_watch_snapshot(user_id, device_id, profile_updates).await?.has_updates_since(&baseline) {
+                if load_watch_snapshot(user_id, device_id, profile_updates).await?.has_updates_since(baseline) {
                     return Ok(true);
                 }
                 tokio::time::sleep(Duration::from_secs(3)).await;
             }
-            Ok(false)
+            load_watch_snapshot(user_id, device_id, profile_updates)
+                .await
+                .map(|snap| snap.has_updates_since(baseline))
         } => result,
+    }
+}
+
+/// Wait up to `duration` for any sync stream update since `baseline`.
+/// Performs a final lightweight snapshot probe if `duration` expires mid-sleep
+/// (unless shutting down), so updates arriving in the last poll interval are
+/// never missed while genuinely idle timeouts skip re-running the sync pipeline.
+pub(crate) async fn wait_for_updates(
+    duration: Duration,
+    user_id: &UserId,
+    device_id: &DeviceId,
+    profile_updates: bool,
+    profile_after_sn: Option<Seqnum>,
+    baseline: &WatchSnapshot,
+) -> AppResult<bool> {
+    if duration.is_zero() {
+        return Ok(false);
+    }
+    match tokio::time::timeout(
+        duration,
+        watch_from_ref(
+            user_id,
+            device_id,
+            profile_updates,
+            profile_after_sn,
+            baseline,
+        ),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(_) if crate::SHUTDOWN.load(std::sync::atomic::Ordering::Acquire) => Ok(false),
+        Err(_) => load_watch_snapshot(user_id, device_id, profile_updates)
+            .await
+            .map(|snap| snap.has_updates_since(baseline)),
     }
 }
 
@@ -545,14 +615,111 @@ mod shutdown_and_index_review_tests {
         let otk_queries = spy
             .snapshot()
             .iter()
-            .filter(|q| q.contains("e2e_one_time_keys"))
+            .filter(|q| q.contains("\"e2e_one_time_keys\".\"algorithm\""))
             .count();
         assert_eq!(
             otk_queries, 1,
-            "idle long-poll timeout must not re-run sync_events (expected 1 OTK count query, got {otk_queries})"
+            "idle long-poll timeout must not re-run sync_events (expected 1 OTK algorithm query, got {otk_queries})"
         );
         spy.assert_coverage().await;
         spy.uninstall().await;
+
+        // 4b. Verify peer key changes and OTK/fallback claims during a long-poll DO wake/refresh
+        //     sync instead of returning a stale pre-wait response.
+        authed_json(
+            TestClient::put(format!(
+                "http://localhost/_matrix/client/v3/rooms/{room}/state/m.room.encryption/"
+            ))
+            .add_header("Authorization", "Bearer alice", true)
+            .json(&json!({ "algorithm": "m.megolm.v1.aes-sha2" })),
+            &service,
+        )
+        .await;
+        authed_json(
+            TestClient::post("http://localhost/_matrix/client/v3/keys/upload")
+                .add_header("Authorization", "Bearer alice", true)
+                .json(&json!({
+                    "one_time_keys": { "signed_curve25519:otk1": { "key": "b3RrMQ", "signatures": {} } },
+                    "fallback_keys": { "signed_curve25519:fb1": { "key": "ZmIx", "fallback": true, "signatures": {} } }
+                })),
+            &service,
+        )
+        .await;
+        let seeded_sync = authed_json(
+            TestClient::get("http://localhost/_matrix/client/v3/sync")
+                .query("since", &idle_since)
+                .add_header("Authorization", "Bearer alice", true),
+            &service,
+        )
+        .await;
+        assert_eq!(
+            seeded_sync["device_one_time_keys_count"]["signed_curve25519"],
+            1
+        );
+        assert_eq!(
+            seeded_sync["device_unused_fallback_key_types"],
+            json!(["signed_curve25519"])
+        );
+        let key_since = seeded_sync["next_batch"].as_str().unwrap().to_owned();
+
+        let service_claim = Service::new(crate::routing::root());
+        let claim_during_poll = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            // Claim both the OTK and then the fallback key while alice's long-poll is sleeping.
+            for _ in 0..2 {
+                authed_json(
+                    TestClient::post("http://localhost/_matrix/client/v3/keys/claim")
+                        .add_header("Authorization", "Bearer bob", true)
+                        .json(&json!({
+                            "one_time_keys": { "@alice:pr4.example": { "D": "signed_curve25519" } }
+                        })),
+                    &service_claim,
+                )
+                .await;
+            }
+            // Also trigger a peer device key update for @bob:pr4.example.
+            authed_json(
+                TestClient::post("http://localhost/_matrix/client/v3/keys/upload")
+                    .add_header("Authorization", "Bearer bob", true)
+                    .json(&json!({
+                        "device_keys": {
+                            "user_id": "@bob:pr4.example",
+                            "device_id": "D",
+                            "algorithms": ["m.olm.v1.curve25519-aes-sha2"],
+                            "keys": {},
+                            "signatures": {}
+                        }
+                    })),
+                &service_claim,
+            )
+            .await;
+        });
+        let refreshed_sync = authed_json(
+            TestClient::get("http://localhost/_matrix/client/v3/sync")
+                .query("since", &key_since)
+                .query("timeout", "150")
+                .add_header("Authorization", "Bearer alice", true),
+            &service,
+        )
+        .await;
+        claim_during_poll.await.unwrap();
+        assert!(
+            refreshed_sync["device_one_time_keys_count"]
+                .as_object()
+                .is_none_or(|m| m.is_empty()),
+            "claimed OTK during long-poll must refresh sync response: {refreshed_sync}"
+        );
+        assert_eq!(
+            refreshed_sync["device_unused_fallback_key_types"],
+            json!([]),
+            "claimed fallback key during long-poll must refresh sync response: {refreshed_sync}"
+        );
+        assert!(
+            refreshed_sync["device_lists"]["changed"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|u| u == "@bob:pr4.example")),
+            "peer device key change during long-poll must refresh sync response: {refreshed_sync}"
+        );
 
         // 5. Verify graceful shutdown: /ready -> 200 before shutdown, then
         //    trigger_graceful_shutdown
