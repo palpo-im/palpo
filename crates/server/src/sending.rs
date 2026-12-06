@@ -185,41 +185,66 @@ pub fn default_client() -> reqwest::Client {
         .clone()
 }
 
+fn parse_denied_cidrs(config: &ServerConfig) -> AppResult<Arc<[ipaddress::IPAddress]>> {
+    crate::config::parse_cidr_range_denylist(&config.ip_range_denylist)
+        .map(Into::into)
+        .map_err(|e| AppError::internal(format!("invalid CIDR range in config: {e}")))
+}
+
 /// A transport for destinations influenced by untrusted remote servers.
 /// Proxies cannot enforce this resolver's destination policy, so these requests
 /// connect directly and validate both DNS answers and redirect IP literals.
+fn restricted_client_builder_with_denied(
+    config: &ServerConfig,
+    max_redirects: usize,
+    use_scoped_srv: bool,
+    denied: Arc<[ipaddress::IPAddress]>,
+) -> AppResult<reqwest::ClientBuilder> {
+    crate::config::validate_restricted_outbound_proxy(config.proxy.as_ref())?;
+    let (dns_resolver, redirect_policy) = if use_scoped_srv {
+        (
+            Arc::new(resolver::Resolver::new_scoped_srv_with_denied_cidrs(
+                denied.clone(),
+            )),
+            crate::utils::url_guard::safe_same_authority_redirect_policy_with(
+                max_redirects,
+                denied,
+            ),
+        )
+    } else {
+        (
+            Arc::new(resolver::Resolver::new_with_denied_cidrs(
+                Arc::new(RwLock::new(TlsNameMap::new())),
+                denied.clone(),
+            )),
+            crate::utils::url_guard::safe_redirect_policy_with(max_redirects, denied),
+        )
+    };
+    Ok(reqwest_client_builder(config)?
+        .no_proxy()
+        .redirect(redirect_policy)
+        .dns_resolver(dns_resolver))
+}
+
 fn restricted_client_builder(
     config: &ServerConfig,
     max_redirects: usize,
     use_scoped_srv: bool,
 ) -> AppResult<reqwest::ClientBuilder> {
-    crate::config::validate_restricted_outbound_proxy(config.proxy.as_ref())?;
-    let denied: Arc<[ipaddress::IPAddress]> =
-        crate::config::parse_cidr_range_denylist(&config.ip_range_denylist)
-            .map_err(|e| AppError::internal(format!("invalid CIDR range in config: {e}")))?
-            .into();
-    let dns_resolver = if use_scoped_srv {
-        Arc::new(resolver::Resolver::new_scoped_srv_with_denied_cidrs(
-            denied.clone(),
-        ))
-    } else {
-        Arc::new(resolver::Resolver::new_with_denied_cidrs(
-            Arc::new(RwLock::new(TlsNameMap::new())),
-            denied.clone(),
-        ))
-    };
-    Ok(reqwest_client_builder(config)?
-        .no_proxy()
-        .redirect(crate::utils::url_guard::safe_redirect_policy_with(
-            max_redirects,
-            denied,
-        ))
-        .dns_resolver(dns_resolver))
+    let denied = parse_denied_cidrs(config)?;
+    restricted_client_builder_with_denied(config, max_redirects, use_scoped_srv, denied)
+}
+
+#[derive(Clone)]
+pub(crate) struct FederationSrvClient {
+    client: ClientWithMiddleware,
+    denied_cidrs: Arc<[ipaddress::IPAddress]>,
 }
 
 fn build_federation_client_inner(
     conf: &ServerConfig,
     use_scoped_srv: bool,
+    denied: Arc<[ipaddress::IPAddress]>,
 ) -> ClientWithMiddleware {
     let retry_policy = ExponentialBackoff::builder()
         .retry_bounds(
@@ -228,7 +253,7 @@ fn build_federation_client_inner(
         )
         .build_with_max_retries(conf.http_client.federation_retries);
 
-    let client = restricted_client_builder(conf, 10, use_scoped_srv)
+    let client = restricted_client_builder_with_denied(conf, 10, use_scoped_srv, denied)
         .expect("build reqwest client failed")
         .timeout(Duration::from_secs(2 * 60))
         .build()
@@ -239,11 +264,16 @@ fn build_federation_client_inner(
 }
 
 pub(crate) fn build_federation_client(conf: &ServerConfig) -> ClientWithMiddleware {
-    build_federation_client_inner(conf, false)
+    let denied = parse_denied_cidrs(conf).expect("invalid CIDR range in config");
+    build_federation_client_inner(conf, false, denied)
 }
 
-pub(crate) fn build_federation_srv_client(conf: &ServerConfig) -> ClientWithMiddleware {
-    build_federation_client_inner(conf, true)
+pub(crate) fn build_federation_srv_client(conf: &ServerConfig) -> FederationSrvClient {
+    let denied = parse_denied_cidrs(conf).expect("invalid CIDR range in config");
+    FederationSrvClient {
+        client: build_federation_client_inner(conf, true, denied.clone()),
+        denied_cidrs: denied,
+    }
 }
 
 pub(crate) fn build_well_known_client(conf: &ServerConfig) -> reqwest::Client {
@@ -269,24 +299,95 @@ pub fn federation_client() -> ClientWithMiddleware {
         .clone()
 }
 
-pub(crate) fn federation_srv_client() -> ClientWithMiddleware {
-    static FEDERATION_SRV_CLIENT: OnceLock<ClientWithMiddleware> = OnceLock::new();
+pub(crate) fn federation_srv_client() -> FederationSrvClient {
+    static FEDERATION_SRV_CLIENT: OnceLock<FederationSrvClient> = OnceLock::new();
     FEDERATION_SRV_CLIENT
         .get_or_init(|| build_federation_srv_client(crate::config::get()))
         .clone()
+}
+
+fn build_cross_authority_redirect_handoff(
+    mut next_req: reqwest::Request,
+    response: &reqwest::Response,
+    denied_cidrs: &[ipaddress::IPAddress],
+) -> Option<reqwest::Request> {
+    let status = response.status();
+    if !matches!(
+        status,
+        reqwest::StatusCode::MOVED_PERMANENTLY
+            | reqwest::StatusCode::FOUND
+            | reqwest::StatusCode::SEE_OTHER
+            | reqwest::StatusCode::TEMPORARY_REDIRECT
+            | reqwest::StatusCode::PERMANENT_REDIRECT
+    ) {
+        return None;
+    }
+    let loc_str = response
+        .headers()
+        .get(reqwest::header::LOCATION)?
+        .to_str()
+        .ok()?;
+    let next_url = response.url().join(loc_str).ok()?;
+    if crate::utils::url_guard::same_url_authority(response.url(), &next_url) {
+        return None;
+    }
+    if crate::utils::url_guard::ensure_safe_outbound_url_with(&next_url, denied_cidrs).is_err() {
+        return None;
+    }
+
+    let switch_to_get = (status == reqwest::StatusCode::SEE_OTHER
+        && next_req.method() != reqwest::Method::HEAD)
+        || (matches!(
+            status,
+            reqwest::StatusCode::MOVED_PERMANENTLY | reqwest::StatusCode::FOUND
+        ) && next_req.method() == reqwest::Method::POST);
+    if switch_to_get {
+        *next_req.method_mut() = reqwest::Method::GET;
+        *next_req.body_mut() = None;
+        for header in [
+            reqwest::header::CONTENT_TYPE,
+            reqwest::header::CONTENT_LENGTH,
+            reqwest::header::CONTENT_ENCODING,
+            reqwest::header::TRANSFER_ENCODING,
+        ] {
+            next_req.headers_mut().remove(header);
+        }
+    }
+
+    for sensitive in [
+        reqwest::header::AUTHORIZATION,
+        reqwest::header::COOKIE,
+        reqwest::header::PROXY_AUTHORIZATION,
+        reqwest::header::HOST,
+    ] {
+        next_req.headers_mut().remove(sensitive);
+    }
+    *next_req.url_mut() = next_url;
+    Some(next_req)
 }
 
 pub(crate) async fn execute_federation_request_with(
     destination: &ServerName,
     request: reqwest::Request,
     standard_client: &ClientWithMiddleware,
-    srv_client: &ClientWithMiddleware,
+    srv_client: &FederationSrvClient,
 ) -> reqwest_middleware::Result<reqwest::Response> {
     if let Some(srv) = crate::srv_override_for_federation_request(destination, request.url()) {
-        resolver::with_scoped_srv_override(srv.host, srv.port, srv.ips, async {
-            srv_client.execute(request).await
-        })
-        .await
+        let redirect_seed = request.try_clone();
+        let (result, cross_authority_handoff) =
+            resolver::with_scoped_srv_override(srv.host, srv.port, srv.ips, async {
+                srv_client.client.execute(request).await
+            })
+            .await;
+        let response = result?;
+        if cross_authority_handoff
+            && let Some(seed) = redirect_seed
+            && let Some(handoff_req) =
+                build_cross_authority_redirect_handoff(seed, &response, &srv_client.denied_cidrs)
+        {
+            return standard_client.execute(handoff_req).await;
+        }
+        Ok(response)
     } else {
         standard_client.execute(request).await
     }

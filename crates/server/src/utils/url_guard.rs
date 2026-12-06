@@ -65,6 +65,12 @@ pub(crate) fn ensure_ip_literal_host_allowed_with(
     Ok(())
 }
 
+pub(crate) fn same_url_authority(a: &Url, b: &Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host() == b.host()
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
 /// Validate every redirect, including IP literals which bypass the DNS resolver.
 /// Callers must also validate the initial URL and install the filtering resolver.
 pub fn safe_redirect_policy(max_hops: usize) -> reqwest::redirect::Policy {
@@ -75,7 +81,6 @@ pub fn safe_redirect_policy(max_hops: usize) -> reqwest::redirect::Policy {
             max_hops,
             crate::config::cidr_range_denylist(),
         ) {
-            crate::sending::resolver::sync_scoped_srv_override_with_url(attempt.url());
             attempt.follow()
         } else {
             attempt.stop()
@@ -90,9 +95,38 @@ pub(crate) fn safe_redirect_policy_with(
     reqwest::redirect::Policy::custom(move |attempt| {
         if redirect_destination_allowed(attempt.url(), attempt.previous().len(), max_hops, &denied)
         {
-            crate::sending::resolver::sync_scoped_srv_override_with_url(attempt.url());
             attempt.follow()
         } else {
+            attempt.stop()
+        }
+    })
+}
+
+/// Follow redirects on the SRV transport only while `(scheme, host, port)` stays identical to the
+/// original SRV-discovered destination. Any authority-changing redirect stops on `srv_client` and
+/// is handed off to the standard non-SRV federation client so SRV and non-SRV connection pools
+/// never cross-pollinate.
+pub(crate) fn safe_same_authority_redirect_policy_with(
+    max_hops: usize,
+    denied: Arc<[IPAddress]>,
+) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
+        let previous = attempt.previous().len();
+        let within_hops = previous <= max_hops;
+        let same_authority = attempt
+            .previous()
+            .first()
+            .is_some_and(|origin| same_url_authority(origin, attempt.url()));
+        if within_hops
+            && same_authority
+            && redirect_destination_allowed(attempt.url(), previous, max_hops, &denied)
+        {
+            crate::sending::resolver::set_scoped_srv_cross_authority_handoff(false);
+            attempt.follow()
+        } else {
+            crate::sending::resolver::set_scoped_srv_cross_authority_handoff(
+                within_hops && !same_authority,
+            );
             attempt.stop()
         }
     })
@@ -109,13 +143,17 @@ fn redirect_destination_allowed(
         && ensure_ip_literal_host_allowed_with(url, denied).is_ok()
 }
 
+pub(crate) fn ensure_safe_outbound_url_with(url: &Url, denied: &[IPAddress]) -> AppResult<()> {
+    ensure_http_scheme(url)?;
+    ensure_ip_literal_host_allowed_with(url, denied)?;
+    Ok(())
+}
+
 /// Pre-flight boundary check for an outbound URL supplied by a client:
 /// scheme allowlist + IP-literal denylist. Hostnames that need DNS
 /// resolution are validated at connect time by the safe resolver.
 pub fn ensure_safe_outbound_url(url: &Url) -> AppResult<()> {
-    ensure_http_scheme(url)?;
-    ensure_ip_literal_host_allowed(url)?;
-    Ok(())
+    ensure_safe_outbound_url_with(url, crate::config::cidr_range_denylist())
 }
 
 #[cfg(test)]

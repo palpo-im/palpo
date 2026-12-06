@@ -36,7 +36,7 @@ struct ScopedSrvOverride {
     host: String,
     port: u16,
     ips: Arc<[IpAddr]>,
-    active: Arc<AtomicBool>,
+    cross_authority_handoff: Arc<AtomicBool>,
 }
 
 tokio::task_local! {
@@ -48,21 +48,23 @@ pub(crate) async fn with_scoped_srv_override<F: Future>(
     port: u16,
     ips: Arc<[IpAddr]>,
     fut: F,
-) -> F::Output {
+) -> (F::Output, bool) {
+    let cross_authority_handoff = Arc::new(AtomicBool::new(false));
     let state = ScopedSrvOverride {
         host,
         port,
         ips,
-        active: Arc::new(AtomicBool::new(true)),
+        cross_authority_handoff: cross_authority_handoff.clone(),
     };
-    SCOPED_SRV_OVERRIDE.scope(state, fut).await
+    let output = SCOPED_SRV_OVERRIDE.scope(state, fut).await;
+    (output, cross_authority_handoff.load(Ordering::Acquire))
 }
 
-pub(crate) fn sync_scoped_srv_override_with_url(url: &url::Url) {
+pub(crate) fn set_scoped_srv_cross_authority_handoff(handoff: bool) {
     let _ = SCOPED_SRV_OVERRIDE.try_with(|scoped| {
-        let matches = url.host_str() == Some(scoped.host.as_str())
-            && url.port_or_known_default() == Some(scoped.port);
-        scoped.active.store(matches, Ordering::Release);
+        scoped
+            .cross_authority_handoff
+            .store(handoff, Ordering::Release);
     });
 }
 
@@ -151,7 +153,7 @@ impl Resolve for Resolver {
                 }),
             OverrideSource::ScopedTaskLocal => SCOPED_SRV_OVERRIDE
                 .try_with(|scoped| {
-                    if scoped.active.load(Ordering::Acquire) && name.as_str() == scoped.host {
+                    if name.as_str() == scoped.host {
                         let addrs: Vec<SocketAddr> = scoped
                             .ips
                             .iter()
@@ -436,6 +438,9 @@ mod tests {
         const LIVE_HTTP_HOST: &str = "srv-live-http.review-outbound.invalid";
         const LIVE_SNI_HOST: &str = "srv-live-sni.review-outbound.invalid";
         const REDIRECT_HOST: &str = "srv-redirect.review-outbound.invalid";
+        const PEER_REDIRECT_HOST: &str = "srv-peer-redirect.review-outbound.invalid";
+        const HANDOFF_SRV_HOST: &str = "srv-handoff.review-outbound.invalid";
+        const DENIED_REDIRECT_SRV_HOST: &str = "srv-denied-redirect.review-outbound.invalid";
         const DELEGATOR_PORT_SERVER: &str = "delegator-port.review-outbound.invalid";
         let mut cleanup = OverrideCleanup {
             hosts: &[
@@ -444,6 +449,9 @@ mod tests {
                 LIVE_HTTP_HOST,
                 LIVE_SNI_HOST,
                 REDIRECT_HOST,
+                PEER_REDIRECT_HOST,
+                HANDOFF_SRV_HOST,
+                DENIED_REDIRECT_SRV_HOST,
             ],
             servers: vec![
                 BLOCKED_V4_HOST.try_into().unwrap(),
@@ -451,6 +459,9 @@ mod tests {
                 LIVE_HTTP_HOST.try_into().unwrap(),
                 LIVE_SNI_HOST.try_into().unwrap(),
                 REDIRECT_HOST.try_into().unwrap(),
+                PEER_REDIRECT_HOST.try_into().unwrap(),
+                HANDOFF_SRV_HOST.try_into().unwrap(),
+                DENIED_REDIRECT_SRV_HOST.try_into().unwrap(),
                 DELEGATOR_PORT_SERVER.try_into().unwrap(),
                 format!("{LIVE_HTTP_HOST}:443").try_into().unwrap(),
             ],
@@ -577,27 +588,45 @@ mod tests {
 
         let srv_accept_hits = Arc::new(AtomicUsize::new(0));
         let srv_accept_hits_bg = srv_accept_hits.clone();
+        let srv_request_hits = Arc::new(AtomicUsize::new(0));
+        let srv_request_hits_bg = srv_request_hits.clone();
         let http_server = tokio::spawn(async move {
             while let Ok((mut socket, _)) = http_listener.accept().await {
                 srv_accept_hits_bg.fetch_add(1, Ordering::SeqCst);
-                let mut req = Vec::new();
-                let mut byte = [0_u8; 1];
-                while !req.ends_with(b"\r\n\r\n") {
-                    if socket.read_exact(&mut byte).await.is_err() {
-                        break;
+                let req_hits = srv_request_hits_bg.clone();
+                tokio::spawn(async move {
+                    loop {
+                        let mut req = Vec::new();
+                        let mut byte = [0_u8; 1];
+                        let mut closed = false;
+                        while !req.ends_with(b"\r\n\r\n") {
+                            if socket.read_exact(&mut byte).await.is_err() {
+                                closed = true;
+                                break;
+                            }
+                            req.push(byte[0]);
+                        }
+                        if closed || req.is_empty() {
+                            break;
+                        }
+                        req_hits.fetch_add(1, Ordering::SeqCst);
+                        let req_text = String::from_utf8_lossy(&req).to_ascii_lowercase();
+                        assert!(
+                            req_text
+                                .contains(&format!("host: {LIVE_HTTP_HOST}:{}", http_addr.port())),
+                            "request Host header must preserve delegated hostname: {req_text}"
+                        );
+                        if socket
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\r\n{\"srv\":\"wired\"}",
+                            )
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
-                    req.push(byte[0]);
-                }
-                let req_text = String::from_utf8_lossy(&req).to_ascii_lowercase();
-                assert!(
-                    req_text.contains(&format!("host: {LIVE_HTTP_HOST}:{}", http_addr.port())),
-                    "request Host header must preserve delegated hostname: {req_text}"
-                );
-                let _ = socket
-                    .write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\r\n{\"srv\":\"wired\"}",
-                    )
-                    .await;
+                });
             }
         });
 
@@ -688,6 +717,95 @@ mod tests {
         .expect("SRV override HTTP request must succeed when denylist is empty");
         assert_eq!(response.text().await.unwrap(), "{\"srv\":\"wired\"}");
         assert_eq!(srv_accept_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(srv_request_hits.load(Ordering::SeqCst), 1);
+
+        // Second SRV request to the same destination reuses the keep-alive SRV socket in
+        // `complement_srv_client`'s pool (`srv_accept_hits` stays 1, `srv_request_hits` becomes 2),
+        // confirming an idle pooled SRV connection is live before testing cross-authority
+        // redirects.
+        let srv_req_reuse = reqwest::Request::new(
+            reqwest::Method::GET,
+            Url::parse(&format!(
+                "http://{LIVE_HTTP_HOST}:{}/_matrix/federation/v1/version",
+                http_addr.port()
+            ))
+            .unwrap(),
+        );
+        let reuse_resp = crate::sending::execute_federation_request_with(
+            &live_srv_server,
+            srv_req_reuse,
+            &complement_fed_client,
+            &complement_srv_client,
+        )
+        .await
+        .expect("second SRV request must succeed");
+        assert_eq!(reuse_resp.text().await.unwrap(), "{\"srv\":\"wired\"}");
+        assert_eq!(srv_accept_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(srv_request_hits.load(Ordering::SeqCst), 2);
+
+        // Cross-authority redirect from another SRV peer (`PEER_REDIRECT_HOST`) to
+        // `http://{LIVE_HTTP_HOST}:{http_addr.port()}/...` MUST hand off to `standard_client` and
+        // MUST NOT reuse `complement_srv_client`'s pooled keep-alive SRV socket for
+        // `LIVE_HTTP_HOST`.
+        let peer_redirect_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_redirect_port = peer_redirect_listener.local_addr().unwrap().port();
+        let live_port = http_addr.port();
+        let peer_redirect_task = tokio::spawn(async move {
+            let (mut socket, _) = peer_redirect_listener.accept().await.unwrap();
+            let mut req = Vec::new();
+            let mut byte = [0_u8; 1];
+            while !req.ends_with(b"\r\n\r\n") {
+                socket.read_exact(&mut byte).await.unwrap();
+                req.push(byte[0]);
+            }
+            let resp = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{LIVE_HTTP_HOST}:{live_port}/_matrix/federation/v1/version\r\nContent-Length: 0\r\n\r\n"
+            );
+            socket.write_all(resp.as_bytes()).await.unwrap();
+        });
+        {
+            let mut cache = crate::ACTUAL_DESTINATION_CACHE.write().unwrap();
+            cache.insert(
+                PEER_REDIRECT_HOST.try_into().unwrap(),
+                DestinationResponse {
+                    actual_destination: FedDest::Named(
+                        PEER_REDIRECT_HOST.to_owned(),
+                        format!(":{peer_redirect_port}"),
+                    ),
+                    dest_type: DestType::Srv {
+                        srv_expires: now + Duration::from_secs(60),
+                        well_known_retry: now + Duration::from_secs(60),
+                        well_known_backoff_mins: 1,
+                        srv_ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)].into(),
+                    },
+                },
+            );
+        }
+        let peer_redirect_server: OwnedServerName = PEER_REDIRECT_HOST.try_into().unwrap();
+        let peer_redirect_req = reqwest::Request::new(
+            reqwest::Method::GET,
+            Url::parse(&format!(
+                "http://{PEER_REDIRECT_HOST}:{peer_redirect_port}/_matrix/federation/v1/media/download/peer"
+            ))
+            .unwrap(),
+        );
+        assert!(
+            crate::sending::execute_federation_request_with(
+                &peer_redirect_server,
+                peer_redirect_req,
+                &complement_fed_client,
+                &complement_srv_client,
+            )
+            .await
+            .is_err(),
+            "cross-authority redirect to LIVE_HTTP_HOST must use standard_client DNS, not pooled SRV socket"
+        );
+        peer_redirect_task.await.unwrap();
+        assert_eq!(
+            srv_request_hits.load(Ordering::SeqCst),
+            2,
+            "cross-authority redirect must never reuse pooled SRV socket for LIVE_HTTP_HOST"
+        );
 
         // Explicit-port server names (`host:443` and `host:{srv_port}`) and `.well-known`
         // host-with-port delegations bypass SRV discovery per Matrix S2S spec §1.4 and must NOT
@@ -759,6 +877,11 @@ mod tests {
             srv_accept_hits.load(Ordering::SeqCst),
             1,
             "only the SRV-discovered destination may open or reuse SRV target sockets"
+        );
+        assert_eq!(
+            srv_request_hits.load(Ordering::SeqCst),
+            2,
+            "non-SRV requests must never reuse pooled SRV target sockets"
         );
         http_server.abort();
 
@@ -832,6 +955,152 @@ mod tests {
             "redirected port must not connect to SRV target IP"
         );
         wrong_port_task.abort();
+
+        // Valid cross-authority redirect from SRV hands off cleanly to `standard_client`, strips
+        // cross-origin `Authorization`, and never pools the destination on `srv_client`; meanwhile
+        // cross-authority redirects to denied IP literals (including IPv4-mapped IPv6) stop before
+        // `standard_client` opens any socket.
+        let handoff_srv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let handoff_srv_port = handoff_srv_listener.local_addr().unwrap().port();
+        let handoff_dest_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let handoff_dest_port = handoff_dest_listener.local_addr().unwrap().port();
+        let handoff_srv_task = tokio::spawn(async move {
+            let (mut socket, _) = handoff_srv_listener.accept().await.unwrap();
+            let mut req = Vec::new();
+            let mut byte = [0_u8; 1];
+            while !req.ends_with(b"\r\n\r\n") {
+                socket.read_exact(&mut byte).await.unwrap();
+                req.push(byte[0]);
+            }
+            let resp = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:{handoff_dest_port}/cdn/media\r\nContent-Length: 0\r\n\r\n"
+            );
+            socket.write_all(resp.as_bytes()).await.unwrap();
+        });
+        let handoff_dest_task = tokio::spawn(async move {
+            let (mut socket, _) = handoff_dest_listener.accept().await.unwrap();
+            let mut req = Vec::new();
+            let mut byte = [0_u8; 1];
+            while !req.ends_with(b"\r\n\r\n") {
+                socket.read_exact(&mut byte).await.unwrap();
+                req.push(byte[0]);
+            }
+            let req_text = String::from_utf8_lossy(&req).to_ascii_lowercase();
+            assert!(
+                !req_text.contains("authorization:"),
+                "cross-authority redirect handoff must strip Authorization header: {req_text}"
+            );
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 22\r\n\r\n{\"handoff\":\"isolated\"}",
+                )
+                .await
+                .unwrap();
+        });
+        {
+            let mut cache = crate::ACTUAL_DESTINATION_CACHE.write().unwrap();
+            cache.insert(
+                HANDOFF_SRV_HOST.try_into().unwrap(),
+                DestinationResponse {
+                    actual_destination: FedDest::Named(
+                        HANDOFF_SRV_HOST.to_owned(),
+                        format!(":{handoff_srv_port}"),
+                    ),
+                    dest_type: DestType::Srv {
+                        srv_expires: now + Duration::from_secs(60),
+                        well_known_retry: now + Duration::from_secs(60),
+                        well_known_backoff_mins: 1,
+                        srv_ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)].into(),
+                    },
+                },
+            );
+        }
+        let handoff_server: OwnedServerName = HANDOFF_SRV_HOST.try_into().unwrap();
+        let mut handoff_req = reqwest::Request::new(
+            reqwest::Method::GET,
+            Url::parse(&format!(
+                "http://{HANDOFF_SRV_HOST}:{handoff_srv_port}/_matrix/federation/v1/media/download/ok"
+            ))
+            .unwrap(),
+        );
+        handoff_req.headers_mut().insert(
+            reqwest::header::AUTHORIZATION,
+            reqwest::header::HeaderValue::from_static("X-Matrix origin=\"a.example\",sig=\"s\""),
+        );
+        let handoff_resp = crate::sending::execute_federation_request_with(
+            &handoff_server,
+            handoff_req,
+            &complement_fed_client,
+            &complement_srv_client,
+        )
+        .await
+        .expect("allowed cross-authority redirect handoff must succeed on standard_client");
+        assert_eq!(
+            handoff_resp.text().await.unwrap(),
+            "{\"handoff\":\"isolated\"}"
+        );
+        handoff_srv_task.await.unwrap();
+        handoff_dest_task.await.unwrap();
+
+        let ten_deny_cfg = config_with_denylist(vec!["10.0.0.0/8".to_owned()]);
+        let ten_fed_client = crate::sending::build_federation_client(&ten_deny_cfg);
+        let ten_srv_client = crate::sending::build_federation_srv_client(&ten_deny_cfg);
+        let denied_redir_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let denied_redir_port = denied_redir_listener.local_addr().unwrap().port();
+        let denied_redir_task = tokio::spawn(async move {
+            let (mut socket, _) = denied_redir_listener.accept().await.unwrap();
+            let mut req = Vec::new();
+            let mut byte = [0_u8; 1];
+            while !req.ends_with(b"\r\n\r\n") {
+                socket.read_exact(&mut byte).await.unwrap();
+                req.push(byte[0]);
+            }
+            socket
+                .write_all(
+                    b"HTTP/1.1 307 Temporary Redirect\r\nLocation: http://[::ffff:10.0.0.1]:8448/internal\r\nContent-Length: 0\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        });
+        {
+            let mut cache = crate::ACTUAL_DESTINATION_CACHE.write().unwrap();
+            cache.insert(
+                DENIED_REDIRECT_SRV_HOST.try_into().unwrap(),
+                DestinationResponse {
+                    actual_destination: FedDest::Named(
+                        DENIED_REDIRECT_SRV_HOST.to_owned(),
+                        format!(":{denied_redir_port}"),
+                    ),
+                    dest_type: DestType::Srv {
+                        srv_expires: now + Duration::from_secs(60),
+                        well_known_retry: now + Duration::from_secs(60),
+                        well_known_backoff_mins: 1,
+                        srv_ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)].into(),
+                    },
+                },
+            );
+        }
+        let denied_redir_server: OwnedServerName = DENIED_REDIRECT_SRV_HOST.try_into().unwrap();
+        let denied_redir_req = reqwest::Request::new(
+            reqwest::Method::GET,
+            Url::parse(&format!(
+                "http://{DENIED_REDIRECT_SRV_HOST}:{denied_redir_port}/_matrix/federation/v1/media/download/deny"
+            ))
+            .unwrap(),
+        );
+        let stopped_resp = crate::sending::execute_federation_request_with(
+            &denied_redir_server,
+            denied_redir_req,
+            &ten_fed_client,
+            &ten_srv_client,
+        )
+        .await
+        .expect("denied redirect handoff must return stopped 3xx response without connecting");
+        assert_eq!(
+            stopped_resp.status(),
+            reqwest::StatusCode::TEMPORARY_REDIRECT
+        );
+        denied_redir_task.await.unwrap();
 
         // Verify TLS ClientHello carries SNI == LIVE_SNI_HOST when connecting to overridden IP.
         let tls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
