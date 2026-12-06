@@ -10,6 +10,8 @@ mod oidc;
 mod presence;
 mod profile;
 mod profile_query;
+#[cfg(test)]
+mod protocol_gaps_review_tests;
 mod push_rule;
 mod pusher;
 mod register;
@@ -32,10 +34,14 @@ mod voip;
 
 pub(crate) mod media;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use diesel::prelude::*;
+use horme::RunQueryDsl;
+use salvo::oapi::ToParameters;
 use salvo::oapi::extract::*;
 use salvo::prelude::*;
+use serde::Deserialize;
 use serde_json::json;
 
 use crate::config;
@@ -45,7 +51,10 @@ use crate::core::client::discovery::capabilities::{
     ThirdPartyIdChangesCapability,
 };
 use crate::core::client::discovery::versions::{Server, VersionsResBody};
+use crate::core::client::push::{Notification, NotificationsResBody};
 use crate::core::client::search::{ResultCategories, SearchReqArgs, SearchReqBody, SearchResBody};
+use crate::core::push::{Action, HighlightTweakValue, Tweak};
+use crate::data::schema::{event_push_actions, events};
 use crate::routing::prelude::*;
 
 pub fn router() -> Router {
@@ -562,9 +571,228 @@ mod router_tests {
     }
 }
 
+#[derive(ToParameters, Deserialize, Debug)]
+struct NotificationsReqArgs {
+    /// Pagination token given to retrieve the next set of events.
+    #[salvo(parameter(parameter_in = Query))]
+    #[serde(default)]
+    from: Option<String>,
+
+    /// Limit on the number of events to return in this request.
+    #[salvo(parameter(parameter_in = Query))]
+    #[serde(default)]
+    limit: Option<usize>,
+
+    /// Supply `"highlight"` to return only events with the highlight tweak set.
+    #[salvo(parameter(parameter_in = Query))]
+    #[serde(default)]
+    only: Option<String>,
+}
+
+/// #GET /_matrix/client/v3/notifications
+/// Paginate through the list of events that the user has been notified about.
 #[endpoint]
-fn get_notifications(_aa: AuthArgs, depot: &mut Depot) -> EmptyResult {
-    // TODO: get_notifications
-    let _authed = depot.authed_info()?;
-    empty_ok()
+async fn get_notifications(
+    _aa: AuthArgs,
+    args: NotificationsReqArgs,
+    depot: &mut Depot,
+) -> JsonResult<NotificationsResBody> {
+    let authed = depot.authed_info()?;
+    let user_id = authed.user_id();
+    let device_id = authed.device_id();
+
+    let from_sn = match args.from.as_deref() {
+        Some(token) => {
+            let sn = token
+                .parse::<i64>()
+                .map_err(|_| MatrixError::invalid_param("Invalid pagination token."))?;
+            if sn < 0 {
+                return Err(MatrixError::invalid_param("Invalid pagination token.").into());
+            }
+            Some(sn)
+        }
+        None => None,
+    };
+
+    let limit = args.limit.unwrap_or(20).min(100);
+    if limit == 0 {
+        return json_ok(NotificationsResBody::new(Vec::new()));
+    }
+    let only_highlight = args.only.as_deref() == Some("highlight");
+
+    let batch_size = (limit + 1).clamp(32, 200);
+    let mut scan_sn = from_sn;
+    let mut seen_events = BTreeSet::new();
+    let mut ruleset = None;
+    let mut room_ctx_cache: BTreeMap<
+        OwnedRoomId,
+        (
+            Option<crate::core::events::room::power_levels::RoomPowerLevels>,
+            u64,
+        ),
+    > = BTreeMap::new();
+    let mut collected: Vec<(i64, Notification)> = Vec::with_capacity(limit + 1);
+
+    #[derive(diesel::QueryableByName)]
+    struct SeenReceipt {
+        #[diesel(sql_type = diesel::sql_types::Bool)]
+        seen: bool,
+    }
+
+    while collected.len() <= limit {
+        let visible_events = events::table
+            .filter(events::is_redacted.eq(false))
+            .filter(events::is_rejected.eq(false))
+            .filter(events::is_outlier.eq(false))
+            .filter(events::soft_failed.eq(false))
+            .select(events::id);
+        let mut query = event_push_actions::table
+            .filter(event_push_actions::user_id.eq(user_id))
+            .filter(event_push_actions::event_id.eq_any(visible_events))
+            .into_boxed();
+        if only_highlight {
+            query = query.filter(event_push_actions::highlight.eq(true));
+        } else {
+            query = query.filter(
+                event_push_actions::notify
+                    .eq(true)
+                    .or(event_push_actions::highlight.eq(true)),
+            );
+        }
+        if let Some(sn) = scan_sn {
+            query = query.filter(event_push_actions::event_sn.lt(sn));
+        }
+        let rows = query
+            .order_by((
+                event_push_actions::event_sn.desc(),
+                event_push_actions::id.desc(),
+            ))
+            .select((
+                event_push_actions::event_sn,
+                event_push_actions::room_id,
+                event_push_actions::event_id,
+                event_push_actions::profile_tag,
+                event_push_actions::actions,
+                event_push_actions::highlight,
+                event_push_actions::thread_id,
+            ))
+            .limit(batch_size as i64)
+            .load::<(
+                i64,
+                OwnedRoomId,
+                OwnedEventId,
+                String,
+                serde_json::Value,
+                bool,
+                Option<OwnedEventId>,
+            )>(&mut crate::data::db())
+            .await?;
+
+        if rows.is_empty() {
+            break;
+        }
+        let exhausted = rows.len() < batch_size;
+        if let Some(last) = rows.last() {
+            scan_sn = Some(last.0);
+        }
+
+        for (event_sn, room_id, event_id, profile_tag, raw_actions, highlight, thread_id) in rows {
+            if !seen_events.insert(event_id.clone()) {
+                continue;
+            }
+            let Ok(mut pdu) = crate::room::timeline::get_pdu(&event_id).await else {
+                continue;
+            };
+            if pdu.room_id != room_id || pdu.is_outlier || pdu.soft_failed {
+                continue;
+            }
+            if !pdu.user_can_see(user_id).await.unwrap_or(false) {
+                continue;
+            }
+            let _ = pdu.load_client_metadata().await;
+            pdu.load_thread_summary_for(user_id).await;
+            let event = pdu.to_sync_room_event_for(user_id, device_id);
+
+            let mut actions = serde_json::from_value::<Vec<Action>>(raw_actions)
+                .ok()
+                .unwrap_or_default();
+            if actions.is_empty() {
+                if ruleset.is_none() {
+                    ruleset = Some(crate::user::get_push_rules(user_id).await?.global);
+                }
+                if !room_ctx_cache.contains_key(&room_id) {
+                    let pls = crate::room::get_power_levels(&room_id).await.ok();
+                    let members = crate::room::joined_member_count(&room_id)
+                        .await
+                        .unwrap_or(0);
+                    room_ctx_cache.insert(room_id.clone(), (pls, members));
+                }
+                if let (Some(rules), Some((Some(pls), members))) =
+                    (ruleset.as_ref(), room_ctx_cache.get(&room_id))
+                    && let Ok(evaluated) = crate::data::user::pusher::get_actions(
+                        user_id, rules, pls, &event, &room_id, *members,
+                    )
+                    .await
+                    && !evaluated.is_empty()
+                {
+                    actions = evaluated.to_vec();
+                }
+                if actions.is_empty() {
+                    actions.push(Action::Notify);
+                    if highlight {
+                        actions.push(Action::SetTweak(Tweak::Highlight(HighlightTweakValue::Yes)));
+                    }
+                }
+            }
+
+            let scope = thread_id.as_deref().map_or("main", EventId::as_str);
+            let read = diesel::sql_query(
+                "SELECT EXISTS (SELECT 1 FROM event_receipts \
+                 WHERE user_id = $1 AND room_id = $2 AND event_sn >= $3 \
+                 AND ty IN ('m.read', 'm.read.private') \
+                 AND COALESCE(json_data->>'thread_id', '') IN ('', $4)) AS seen",
+            )
+            .bind::<diesel::sql_types::Text, _>(user_id.as_str())
+            .bind::<diesel::sql_types::Text, _>(room_id.as_str())
+            .bind::<diesel::sql_types::BigInt, _>(event_sn)
+            .bind::<diesel::sql_types::Text, _>(scope)
+            .get_result::<SeenReceipt>(&mut crate::data::db())
+            .await
+            .map(|r| r.seen)
+            .unwrap_or(false);
+
+            collected.push((
+                event_sn,
+                Notification {
+                    actions,
+                    event,
+                    profile_tag: (!profile_tag.is_empty()).then_some(profile_tag),
+                    read,
+                    room_id,
+                    ts: pdu.origin_server_ts,
+                },
+            ));
+            if collected.len() > limit {
+                break;
+            }
+        }
+        if exhausted {
+            break;
+        }
+    }
+
+    let has_more = collected.len() > limit;
+    if has_more {
+        collected.truncate(limit);
+    }
+    let next_token = if has_more {
+        collected.last().map(|(sn, _)| sn.to_string())
+    } else {
+        None
+    };
+    let notifications = collected.into_iter().map(|(_, n)| n).collect();
+    json_ok(NotificationsResBody {
+        next_token,
+        notifications,
+    })
 }

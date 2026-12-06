@@ -11,6 +11,9 @@ use crate::core::client::search::{
     Criteria, EventContext, EventContextResult, GroupingKey, Groupings, OrderBy,
     OwnedRoomIdOrUserId, ResultGroup, ResultRoomEvents, SearchKeys, SearchResult, UserProfile,
 };
+use crate::core::events::room::history_visibility::{
+    HistoryVisibility, RoomHistoryVisibilityEventContent,
+};
 use crate::core::events::room::member::RoomMemberEventContent;
 use crate::core::events::{StateEventType, TimelineEventType};
 use crate::core::identifiers::*;
@@ -34,6 +37,10 @@ const INDEXED_EVENT_TYPES: [(&str, &str); 3] = [
 
 /// The largest number of context events returned on either side of a result.
 const MAX_CONTEXT_LIMIT: u64 = 100;
+
+/// PostgreSQL full-text search configuration shared by indexing and querying.
+const FTS_CONFIG: configuration::TsConfigurationByName =
+    configuration::TsConfigurationByName("english");
 
 /// A search hit in result order: the event, its room and its sender.
 type Hit = (OwnedEventId, OwnedRoomId, OwnedUserId);
@@ -195,7 +202,12 @@ fn searchable_events<'a>(
         .filter(event_searches::room_id.eq_any(room_ids))
         .filter(event_searches::key.eq_any(keys))
         .filter(event_searches::event_id.eq_any(visible_events.select(events::id)))
-        .filter(event_searches::vector.matches(websearch_to_tsquery(&criteria.search_term)))
+        .filter(
+            event_searches::vector.matches(websearch_to_tsquery_with_search_config(
+                FTS_CONFIG,
+                &criteria.search_term,
+            )),
+        )
         .into_boxed();
     if let Some(senders) = &filter.senders {
         query = query.filter(event_searches::sender_id.eq_any(senders));
@@ -214,7 +226,7 @@ fn search_page<'a>(
 ) -> event_searches::BoxedQuery<'a, diesel::pg::Pg> {
     let rank = ts_rank_cd(
         event_searches::vector,
-        websearch_to_tsquery(&criteria.search_term),
+        websearch_to_tsquery_with_search_config(FTS_CONFIG, &criteria.search_term),
     );
     let mut query = searchable_events(room_ids, criteria, keys);
     if let Some(cursor) = cursor {
@@ -306,31 +318,99 @@ pub async fn search_pdus(
         });
     }
 
-    let data_query = search_page(&room_ids, criteria, &keys, cursor.as_ref());
-    #[cfg(feature = "unstable-msc1763")]
-    let data_query = crate::retention::filter_search(data_query, &room_ids).await?;
-    let data_query = data_query
-        .select((
-            ts_rank_cd(
-                event_searches::vector,
-                websearch_to_tsquery(&criteria.search_term),
-            ),
-            event_searches::event_id,
-            event_searches::event_sn,
-            event_searches::origin_server_ts,
-        ))
-        .limit(limit as i64);
-    let items = data_query
-        .load::<(f32, OwnedEventId, i64, i64)>(&mut crate::data::db())
-        .await?;
-    let count_query = searchable_events(&room_ids, criteria, &keys);
-    #[cfg(feature = "unstable-msc1763")]
-    let count_query = crate::retention::filter_search(count_query, &room_ids).await?;
-    let count: i64 = count_query.count().first(&mut crate::data::db()).await?;
-    let next_batch = if items.len() < limit {
-        None
-    } else {
-        items.last().map(|last| {
+    let mut fast_rooms = Vec::new();
+    let mut checked_rooms = Vec::new();
+    for room_id in &room_ids {
+        if room_uses_unrestricted_joined_visibility(user_id, room_id).await? {
+            fast_rooms.push(room_id.clone());
+        } else {
+            checked_rooms.push(room_id.clone());
+        }
+    }
+
+    let mut count: u64 = 0;
+    if !fast_rooms.is_empty() {
+        let count_query = searchable_events(&fast_rooms, criteria, &keys);
+        #[cfg(feature = "unstable-msc1763")]
+        let count_query = crate::retention::filter_search(count_query, &fast_rooms).await?;
+        let fast_count: i64 = count_query.count().first(&mut crate::data::db()).await?;
+        count = count.saturating_add(fast_count.max(0) as u64);
+    }
+    if !checked_rooms.is_empty() {
+        let candidate_query = searchable_events(&checked_rooms, criteria, &keys);
+        #[cfg(feature = "unstable-msc1763")]
+        let candidate_query =
+            crate::retention::filter_search(candidate_query, &checked_rooms).await?;
+        let candidate_ids = candidate_query
+            .select(event_searches::event_id)
+            .load::<OwnedEventId>(&mut crate::data::db())
+            .await?;
+        for event_id in candidate_ids {
+            if state::user_can_see_event(user_id, &event_id)
+                .await
+                .unwrap_or(false)
+            {
+                count = count.saturating_add(1);
+            }
+        }
+    }
+
+    let batch_size = (limit + 1).clamp(32, 200);
+    let mut scan_cursor = cursor.clone();
+    let mut visible_items: Vec<(f32, SnPduEvent, i64, i64)> = Vec::with_capacity(limit + 1);
+    while visible_items.len() <= limit {
+        let data_query = search_page(&room_ids, criteria, &keys, scan_cursor.as_ref());
+        #[cfg(feature = "unstable-msc1763")]
+        let data_query = crate::retention::filter_search(data_query, &room_ids).await?;
+        let batch = data_query
+            .select((
+                ts_rank_cd(
+                    event_searches::vector,
+                    websearch_to_tsquery_with_search_config(FTS_CONFIG, &criteria.search_term),
+                ),
+                event_searches::event_id,
+                event_searches::event_sn,
+                event_searches::origin_server_ts,
+            ))
+            .limit(batch_size as i64)
+            .load::<(f32, OwnedEventId, i64, i64)>(&mut crate::data::db())
+            .await?;
+        if batch.is_empty() {
+            break;
+        }
+        let exhausted = batch.len() < batch_size;
+        if let Some(last) = batch.last() {
+            scan_cursor = Some(SearchCursor {
+                rank: ranked.then_some(last.0),
+                timestamp: last.3,
+                event_sn: last.2,
+                room_id: cursor.as_ref().and_then(|c| c.room_id.clone()),
+                sender: cursor.as_ref().and_then(|c| c.sender.clone()),
+            });
+        }
+        for (rank, event_id, event_sn, origin_server_ts) in batch {
+            let Ok(pdu) = timeline::get_pdu(&event_id).await else {
+                continue;
+            };
+            if !pdu.user_can_see(user_id).await.unwrap_or(false) {
+                continue;
+            }
+            visible_items.push((rank, pdu, event_sn, origin_server_ts));
+            if visible_items.len() > limit {
+                break;
+            }
+        }
+        if exhausted {
+            break;
+        }
+    }
+
+    let has_more = visible_items.len() > limit;
+    if has_more {
+        visible_items.truncate(limit);
+    }
+    let next_batch = if has_more {
+        visible_items.last().map(|last| {
             SearchCursor {
                 rank: ranked.then_some(last.0),
                 timestamp: last.3,
@@ -340,20 +420,13 @@ pub async fn search_pdus(
             }
             .encode()
         })
+    } else {
+        None
     };
 
-    let mut results = Vec::new();
-    let mut hits: Vec<Hit> = Vec::new();
-    for (rank, event_id, ..) in items {
-        let Ok(mut pdu) = timeline::get_pdu(&event_id).await else {
-            continue;
-        };
-        if !state::user_can_see_event(user_id, &pdu.event_id)
-            .await
-            .unwrap_or(false)
-        {
-            continue;
-        }
+    let mut results = Vec::with_capacity(visible_items.len());
+    let mut hits: Vec<Hit> = Vec::with_capacity(visible_items.len());
+    for (rank, mut pdu, ..) in visible_items {
         pdu.load_thread_summary_for(user_id).await;
         hits.push((
             pdu.event_id.clone(),
@@ -386,13 +459,49 @@ pub async fn search_pdus(
     }
 
     Ok(ResultRoomEvents {
-        count: Some(count as u64),
+        count: Some(count),
         groups: group_hits(&criteria.groupings, &hits, next_batch.as_deref()),
         next_batch,
         results,
         state: room_state,
         highlights: highlights(criteria),
     })
+}
+
+/// Returns `true` only when `user_id` is currently joined to `room_id` and the room
+/// has never recorded a `joined` or `invited` history visibility state, allowing all
+/// room hits to be counted in SQL without leaking pre-join events.
+async fn room_uses_unrestricted_joined_visibility(
+    user_id: &UserId,
+    room_id: &RoomId,
+) -> AppResult<bool> {
+    if !room::user::is_joined(user_id, room_id).await? {
+        return Ok(false);
+    }
+    let visibility_event_ids = events::table
+        .filter(events::room_id.eq(room_id))
+        .filter(events::ty.eq("m.room.history_visibility"))
+        .filter(events::is_rejected.eq(false))
+        .filter(events::is_outlier.eq(false))
+        .filter(events::soft_failed.eq(false))
+        .select(events::id)
+        .load::<OwnedEventId>(&mut crate::data::db())
+        .await?;
+    for event_id in visibility_event_ids {
+        let Ok(pdu) = timeline::get_pdu(&event_id).await else {
+            return Ok(false);
+        };
+        let visibility = pdu
+            .get_content::<RoomHistoryVisibilityEventContent>()
+            .map(|c| c.history_visibility)
+            .unwrap_or(HistoryVisibility::Shared);
+        if visibility != HistoryVisibility::WorldReadable
+            && !state::uses_shared_history_visibility(&visibility)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Partitions the hits by each requested grouping key.
@@ -555,10 +664,71 @@ fn context_boundaries(event_sn: Seqnum) -> (BatchToken, BatchToken) {
     )
 }
 
+fn is_replacement_pdu(pdu: &SnPduEvent) -> bool {
+    serde_json::from_str::<serde_json::Value>(pdu.content.get())
+        .ok()
+        .and_then(|v| {
+            v.get("m.relates_to")?
+                .get("rel_type")?
+                .as_str()
+                .map(|r| r == "m.replace")
+        })
+        .unwrap_or(false)
+}
+
 pub async fn save_pdu(pdu: &SnPduEvent, pdu_json: &CanonicalJsonObject) -> AppResult<()> {
     let Some(CanonicalJsonValue::Object(content)) = pdu_json.get("content") else {
         return Ok(());
     };
+    if pdu.event_ty == TimelineEventType::RoomMessage
+        && pdu.state_key.is_none()
+        && let Some(CanonicalJsonValue::Object(relates_to)) = content.get("m.relates_to")
+        && relates_to.get("rel_type").and_then(|v| v.as_str()) == Some("m.replace")
+    {
+        let Some(target_id_str) = relates_to.get("event_id").and_then(|v| v.as_str()) else {
+            return Ok(());
+        };
+        let Ok(target_id) = EventId::parse(target_id_str) else {
+            return Ok(());
+        };
+        let Some(CanonicalJsonValue::Object(new_content)) = content.get("m.new_content") else {
+            return Ok(());
+        };
+        let Some(new_body) = new_content.get("body").and_then(|v| v.as_str()) else {
+            return Ok(());
+        };
+        let Ok(orig_pdu) = timeline::get_pdu(&target_id).await else {
+            return Ok(());
+        };
+        if orig_pdu.room_id != pdu.room_id
+            || orig_pdu.sender != pdu.sender
+            || orig_pdu.event_ty != TimelineEventType::RoomMessage
+            || orig_pdu.state_key.is_some()
+            || is_replacement_pdu(&orig_pdu)
+        {
+            return Ok(());
+        }
+        let is_redacted = events::table
+            .find(&target_id)
+            .select(events::is_redacted)
+            .first::<bool>(&mut crate::data::db())
+            .await
+            .unwrap_or(true);
+        if is_redacted {
+            return Ok(());
+        }
+        diesel::sql_query(
+            "UPDATE event_searches SET vector = to_tsvector('english', $1) \
+             WHERE event_id = $2 AND room_id = $3 AND sender_id = $4 AND key = 'content.message'",
+        )
+        .bind::<diesel::sql_types::Text, _>(new_body)
+        .bind::<diesel::sql_types::Text, _>(target_id.as_str())
+        .bind::<diesel::sql_types::Text, _>(pdu.room_id.as_str())
+        .bind::<diesel::sql_types::Text, _>(pdu.sender.as_str())
+        .execute(&mut crate::data::db())
+        .await?;
+        return Ok(());
+    }
     let Some((key, vector)) = (match pdu.event_ty {
         TimelineEventType::RoomName => content
             .get("name")
@@ -624,6 +794,10 @@ mod tests {
         assert!(
             sql.contains("\"event_searches\".\"event_id\" = ANY(SELECT \"events\".\"id\""),
             "{sql}"
+        );
+        assert!(
+            sql.contains("websearch_to_tsquery('english',"),
+            "search query must use the same FTS config as indexing: {sql}"
         );
         assert!(!sql.contains("contains_url"), "{sql}");
         assert!(!sql.contains("\"sender_id\" ="), "{sql}");
@@ -838,7 +1012,10 @@ mod tests {
                     .select((
                         ts_rank_cd(
                             event_searches::vector,
-                            websearch_to_tsquery(&criteria.search_term),
+                            websearch_to_tsquery_with_search_config(
+                                FTS_CONFIG,
+                                &criteria.search_term,
+                            ),
                         ),
                         event_searches::event_id,
                         event_searches::event_sn,

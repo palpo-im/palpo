@@ -318,14 +318,18 @@ pub(crate) async fn send_request(
 
     let hs_token = registration.hs_token.as_str();
 
-    // let mut http_request = request
-    //     .try_into_http_request::<BytesMut>(
-    //         &destination,
-    //         SendAccessToken::IfRequired(hs_token),
-    //         &[MatrixVersion::V1_0],
-    //     )
-    //     .unwrap()
-    //     .map(|body| body.freeze());
+    if !request
+        .headers()
+        .contains_key(reqwest::header::AUTHORIZATION)
+    {
+        let mut authorization =
+            reqwest::header::HeaderValue::from_str(&format!("Bearer {hs_token}"))
+                .map_err(|_| AppError::public("Invalid application-service credential"))?;
+        authorization.set_sensitive(true);
+        request
+            .headers_mut()
+            .insert(reqwest::header::AUTHORIZATION, authorization);
+    }
 
     request
         .url_mut()

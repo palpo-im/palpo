@@ -2,7 +2,6 @@ use rand::seq::SliceRandom;
 use serde_json::value::to_raw_value;
 
 use crate::core::UnixMillis;
-use crate::core::appservice::query::{QueryRoomAliasReqArgs, query_room_alias_request};
 use crate::core::client::room::AliasResBody;
 use crate::core::events::TimelineEventType;
 use crate::core::federation::query::directory_request;
@@ -70,41 +69,76 @@ pub async fn resolve_local_alias(alias_id: &RoomAliasId) -> AppResult<OwnedRoomI
         .ok_or_else(|| MatrixError::not_found("Room alias not found.").into())
 }
 
-async fn resolve_appservice_alias(room_alias: &RoomAliasId) -> AppResult<OwnedRoomId> {
+fn build_appservice_room_alias_request(
+    base_url: &str,
+    room_alias: &RoomAliasId,
+) -> AppResult<reqwest::Request> {
+    let mut url = url::Url::parse(base_url)
+        .map_err(|e| AppError::public(format!("Invalid appservice URL: {e}")))?;
+    url.path_segments_mut()
+        .map_err(|()| AppError::public("Appservice URL cannot be used as a base URL"))?
+        .pop_if_empty()
+        .extend(["_matrix", "app", "v1", "rooms", room_alias.as_str()]);
+    Ok(reqwest::Request::new(reqwest::Method::GET, url))
+}
+
+pub(crate) async fn resolve_appservice_alias(room_alias: &RoomAliasId) -> AppResult<OwnedRoomId> {
     for appservice in crate::appservice::all().await?.values() {
         if appservice.aliases.is_match(room_alias.as_str())
-            && let Some(url) = &appservice.registration.url
+            && let Some(url) = appservice
+                .registration
+                .url
+                .as_deref()
+                .filter(|url| !url.is_empty() && *url != "null")
         {
-            let request = query_room_alias_request(
-                url,
-                QueryRoomAliasReqArgs {
-                    room_alias: room_alias.to_owned(),
-                },
-            )?
-            .into_inner();
+            let request = match build_appservice_room_alias_request(url, room_alias) {
+                Ok(request) => request,
+                Err(e) => {
+                    warn!(
+                        "Failed to build alias query request for appservice {}: {}",
+                        appservice.registration.id, e
+                    );
+                    continue;
+                }
+            };
 
-            match crate::sending::send_appservice_request::<Option<()>>(
-                appservice.registration.clone(),
-                request,
-            )
-            .await
-            {
-                Ok(Some(_)) => {
-                    // Appservice acknowledged the alias, try resolving locally now
-                    match resolve_local_alias(room_alias).await {
-                        Ok(room_id) => return Ok(room_id),
+            match crate::appservice::send_request(appservice.registration.clone(), request).await {
+                Ok(response) if response.status() == reqwest::StatusCode::OK => {
+                    match response
+                        .json::<serde_json::Map<String, serde_json::Value>>()
+                        .await
+                    {
+                        Ok(_) => match resolve_local_alias(room_alias).await {
+                            Ok(room_id) => return Ok(room_id),
+                            Err(e) => {
+                                warn!(
+                                    "Appservice {} claimed alias {} but it wasn't created locally: {}",
+                                    appservice.registration.id, room_alias, e
+                                );
+                            }
+                        },
                         Err(e) => {
                             warn!(
-                                "Appservice {} claimed alias {} but it wasn't created locally: {}",
-                                appservice.registration.id, room_alias, e
+                                "Appservice {} returned invalid JSON object for alias {}: {}",
+                                appservice.registration.id,
+                                room_alias,
+                                e.without_url()
                             );
                         }
                     }
                 }
-                Ok(None) => {
+                Ok(response) if response.status() == reqwest::StatusCode::NOT_FOUND => {
                     debug!(
                         "Appservice {} did not claim alias {}",
                         appservice.registration.id, room_alias
+                    );
+                }
+                Ok(response) => {
+                    warn!(
+                        "Appservice {} returned unexpected status {} for alias {}",
+                        appservice.registration.id,
+                        response.status(),
+                        room_alias
                     );
                 }
                 Err(e) => {
@@ -117,7 +151,7 @@ async fn resolve_appservice_alias(room_alias: &RoomAliasId) -> AppResult<OwnedRo
         }
     }
 
-    Err(MatrixError::not_found("resolve appservice alias not found").into())
+    Err(MatrixError::not_found("Room alias not found.").into())
 }
 
 pub async fn local_aliases_for_room(room_id: &RoomId) -> AppResult<Vec<OwnedRoomAliasId>> {
@@ -271,32 +305,9 @@ pub async fn get_alias_response(room_alias: OwnedRoomAliasId) -> AppResult<Alias
         return Ok(body);
     }
 
-    let mut room_id = None;
-    match resolve_local_alias(&room_alias).await {
-        Ok(r) => room_id = Some(r),
-        Err(_) => {
-            for appservice in crate::appservice::all().await?.values() {
-                let url = appservice
-                    .registration
-                    .build_url(&format!("app/v1/rooms/{room_alias}"))?;
-                if appservice.aliases.is_match(room_alias.as_str())
-                    && matches!(
-                        crate::sending::post(url).send::<Option<()>>().await,
-                        Ok(Some(_opt_result))
-                    )
-                {
-                    room_id = Some(resolve_local_alias(&room_alias).await.map_err(|_| {
-                        AppError::public("Appservice lied to us. Room does not exist.")
-                    })?);
-                    break;
-                }
-            }
-        }
-    };
-
-    let room_id = match room_id {
-        Some(room_id) => room_id,
-        None => return Err(MatrixError::not_found("Room with alias not found.").into()),
+    let room_id = match resolve_local_alias(&room_alias).await {
+        Ok(r) => r,
+        Err(_) => resolve_appservice_alias(&room_alias).await?,
     };
 
     Ok(AliasResBody::new(
@@ -468,7 +479,7 @@ async fn user_can_remove_alias(
 mod advertised_alias_tests {
     use serde_json::json;
 
-    use super::remove_advertised_alias;
+    use super::{RoomAliasId, build_appservice_room_alias_request, remove_advertised_alias};
     #[test]
     fn removal_preserves_other_aliases_and_custom_content() {
         let mut state = json!({"alias":"#main:example","alt_aliases":["#a:example","#b:example"],"org.example.custom":true});
@@ -481,5 +492,25 @@ mod advertised_alias_tests {
         assert!(remove_advertised_alias(&mut state, "#main:example"));
         assert_eq!(state["alt_aliases"], json!(["#b:example"]));
         assert!(state.get("alias").is_none());
+    }
+
+    #[test]
+    fn appservice_alias_query_uses_get_and_percent_encodes_hash() {
+        let alias = RoomAliasId::parse("#irc_general:example.org").unwrap();
+        for (base, expected_path) in [
+            (
+                "http://127.0.0.1:8080",
+                "/_matrix/app/v1/rooms/%23irc_general:example.org",
+            ),
+            (
+                "http://127.0.0.1:8080/bridge/",
+                "/bridge/_matrix/app/v1/rooms/%23irc_general:example.org",
+            ),
+        ] {
+            let request = build_appservice_room_alias_request(base, &alias).unwrap();
+            assert_eq!(request.method(), reqwest::Method::GET);
+            assert_eq!(request.url().path(), expected_path);
+            assert!(request.url().fragment().is_none());
+        }
     }
 }
