@@ -348,10 +348,15 @@ async fn build_local_room_summary(
     }
 }
 
-pub async fn get_room_hierarchy(
-    sender_id: &UserId,
+pub(crate) async fn traverse_room_hierarchy_with<F, Fut>(
     args: &core::client::space::HierarchyReqArgs,
-) -> AppResult<core::client::space::HierarchyResBody> {
+    root_via: Vec<OwnedServerName>,
+    mut fetch_summary: F,
+) -> AppResult<core::client::space::HierarchyResBody>
+where
+    F: FnMut(OwnedRoomId, bool, Vec<OwnedServerName>) -> Fut,
+    Fut: std::future::Future<Output = AppResult<Option<SummaryAccessibility>>>,
+{
     type QueueEntry = (OwnedRoomId, Vec<OwnedServerName>, usize);
 
     if args.limit == Some(0) {
@@ -377,33 +382,21 @@ pub async fn get_room_hierarchy(
         returned_rooms = cursor.returned_rooms;
     }
 
-    let mut root_via = crate::room::participating_servers(room_id, false)
-        .await
-        .unwrap_or_default();
-    if let Ok(sn) = crate::room::server_name(room_id).await
-        && sn != crate::config::server_name()
-        && !root_via.contains(&sn)
-    {
-        root_via.push(sn);
-    }
-
     let mut queue: VecDeque<QueueEntry> = VecDeque::from([(room_id.to_owned(), root_via, 0)]);
     let mut rooms = Vec::with_capacity(limit);
-    let mut visited = BTreeSet::new();
+    let mut resolved = BTreeSet::new();
+    let mut failed_vias: BTreeSet<(OwnedRoomId, BTreeSet<OwnedServerName>)> = BTreeSet::new();
 
     while let Some((current_room, via, depth)) = queue.pop_front() {
-        if !visited.insert(current_room.clone()) {
+        if resolved.contains(&current_room) {
+            continue;
+        }
+        let via_key: BTreeSet<OwnedServerName> = via.iter().cloned().collect();
+        if failed_vias.contains(&(current_room.clone(), via_key.clone())) {
             continue;
         }
 
-        let summary = match crate::room::space::get_summary_and_children_client(
-            &current_room,
-            suggested_only,
-            sender_id,
-            &via,
-        )
-        .await
-        {
+        let summary = match fetch_summary(current_room.clone(), suggested_only, via).await {
             Ok(summary) => summary,
             Err(e) => {
                 error!("failed to get space summary for {}: {}", current_room, e);
@@ -412,8 +405,13 @@ pub async fn get_room_hierarchy(
         };
 
         match (summary, &current_room == room_id) {
-            (None | Some(SummaryAccessibility::Inaccessible), false) => {
-                // Just ignore other unavailable or inaccessible rooms
+            (None, false) => {
+                // Keep `current_room` out of `resolved` so later links with alternate `via`
+                // servers can still fetch its summary and traverse its subtree.
+                failed_vias.insert((current_room, via_key));
+            }
+            (Some(SummaryAccessibility::Inaccessible), false) => {
+                resolved.insert(current_room);
             }
             (None, true) => {
                 return Err(
@@ -426,10 +424,12 @@ pub async fn get_room_hierarchy(
                 );
             }
             (Some(SummaryAccessibility::Accessible(summary)), _) => {
+                resolved.insert(current_room.clone());
+
                 if depth < max_depth && summary.room_type.as_ref() == Some(&RoomType::Space) {
                     let children = get_parent_children_via(&summary, suggested_only);
                     for (child_room, child_via) in children.into_iter().rev() {
-                        if !visited.contains(&child_room) {
+                        if !resolved.contains(&child_room) {
                             queue.push_front((child_room, child_via, depth + 1));
                         }
                     }
@@ -446,7 +446,9 @@ pub async fn get_room_hierarchy(
         }
     }
 
-    while queue.front().is_some_and(|(r, ..)| visited.contains(r)) {
+    while queue.front().is_some_and(|(r, v, _)| {
+        resolved.contains(r) || failed_vias.contains(&(r.clone(), v.iter().cloned().collect()))
+    }) {
         queue.pop_front();
     }
 
@@ -461,6 +463,37 @@ pub async fn get_room_hierarchy(
     });
 
     Ok(core::client::space::HierarchyResBody { next_batch, rooms })
+}
+
+pub async fn get_room_hierarchy(
+    sender_id: &UserId,
+    args: &core::client::space::HierarchyReqArgs,
+) -> AppResult<core::client::space::HierarchyResBody> {
+    let room_id = &args.room_id;
+    let mut root_via = crate::room::participating_servers(room_id, false)
+        .await
+        .unwrap_or_default();
+    if let Ok(sn) = crate::room::server_name(room_id).await
+        && sn != crate::config::server_name()
+        && !root_via.contains(&sn)
+    {
+        root_via.push(sn);
+    }
+
+    traverse_room_hierarchy_with(
+        args,
+        root_via,
+        |current_room, suggested_only, via| async move {
+            crate::room::space::get_summary_and_children_client(
+                &current_room,
+                suggested_only,
+                sender_id,
+                &via,
+            )
+            .await
+        },
+    )
+    .await
 }
 
 /// With the given identifier, checks if a room is accessible
@@ -652,5 +685,167 @@ pub fn summary_to_chunk(summary: SpaceHierarchyParentSummary) -> SpaceHierarchyR
         encryption,
         room_version,
         allowed_room_ids,
+    }
+}
+
+#[cfg(test)]
+mod hierarchy_via_tests {
+    use serde_json::json;
+
+    use super::{SummaryAccessibility, traverse_room_hierarchy_with};
+    use crate::core::client::space::HierarchyReqArgs;
+    use crate::core::events::space::child::HierarchySpaceChildEvent;
+    use crate::core::federation::space::SpaceHierarchyParentSummary;
+    use crate::core::identifiers::*;
+    use crate::core::room::RoomType;
+    use crate::core::serde::RawJson;
+    use crate::core::space::SpaceRoomJoinRule;
+
+    fn child_event(child: &RoomId, via: &[&str], order: &str) -> RawJson<HierarchySpaceChildEvent> {
+        serde_json::from_value(json!({
+            "type": "m.space.child",
+            "state_key": child,
+            "sender": "@bob:local.example",
+            "origin_server_ts": 1_000,
+            "content": {
+                "via": via,
+                "order": order,
+                "suggested": true
+            }
+        }))
+        .unwrap()
+    }
+
+    fn space_summary(
+        room_id: &RoomId,
+        room_type: Option<RoomType>,
+        children_state: Vec<RawJson<HierarchySpaceChildEvent>>,
+    ) -> SpaceHierarchyParentSummary {
+        SpaceHierarchyParentSummary {
+            canonical_alias: None,
+            name: Some(room_id.as_str().to_owned()),
+            num_joined_members: 1,
+            room_id: room_id.to_owned(),
+            topic: None,
+            world_readable: true,
+            guest_can_join: false,
+            avatar_url: None,
+            join_rule: SpaceRoomJoinRule::Public,
+            room_type,
+            children_state,
+            allowed_room_ids: Vec::new(),
+            encryption: None,
+            room_version: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn alternate_via_link_recovers_remote_subspace_after_failed_lookup() {
+        let root: OwnedRoomId = "!root:local.example".try_into().unwrap();
+        let sub_a: OwnedRoomId = "!sub_a:local.example".try_into().unwrap();
+        let sub_b: OwnedRoomId = "!sub_b:local.example".try_into().unwrap();
+        let shared_remote: OwnedRoomId = "!shared:remote.example".try_into().unwrap();
+        let remote_leaf: OwnedRoomId = "!leaf:remote.example".try_into().unwrap();
+        let live_server: OwnedServerName = "live.remote.example".try_into().unwrap();
+
+        let fetch = |room: OwnedRoomId, _suggested: bool, via: Vec<OwnedServerName>| {
+            let root = root.clone();
+            let sub_a = sub_a.clone();
+            let sub_b = sub_b.clone();
+            let shared_remote = shared_remote.clone();
+            let remote_leaf = remote_leaf.clone();
+            let live_server = live_server.clone();
+            async move {
+                let summary = if room == root {
+                    Some(space_summary(
+                        &root,
+                        Some(RoomType::Space),
+                        vec![
+                            child_event(&sub_a, &["local.example"], "01"),
+                            child_event(&sub_b, &["local.example"], "02"),
+                        ],
+                    ))
+                } else if room == sub_a {
+                    Some(space_summary(
+                        &sub_a,
+                        Some(RoomType::Space),
+                        vec![child_event(&shared_remote, &["dead.remote.example"], "01")],
+                    ))
+                } else if room == sub_b {
+                    Some(space_summary(
+                        &sub_b,
+                        Some(RoomType::Space),
+                        vec![child_event(&shared_remote, &["live.remote.example"], "01")],
+                    ))
+                } else if room == shared_remote {
+                    if via.contains(&live_server) {
+                        Some(space_summary(
+                            &shared_remote,
+                            Some(RoomType::Space),
+                            vec![child_event(&remote_leaf, &["live.remote.example"], "01")],
+                        ))
+                    } else {
+                        None
+                    }
+                } else if room == remote_leaf && via.contains(&live_server) {
+                    Some(space_summary(&remote_leaf, None, Vec::new()))
+                } else {
+                    None
+                };
+                Ok(summary.map(SummaryAccessibility::Accessible))
+            }
+        };
+
+        let full = traverse_room_hierarchy_with(
+            &HierarchyReqArgs {
+                room_id: root.clone(),
+                from: None,
+                limit: None,
+                max_depth: None,
+                suggested_only: false,
+            },
+            vec!["local.example".try_into().unwrap()],
+            fetch,
+        )
+        .await
+        .unwrap();
+        let ids: Vec<OwnedRoomId> = full.rooms.iter().map(|r| r.room_id.clone()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                root.clone(),
+                sub_a.clone(),
+                sub_b.clone(),
+                shared_remote.clone(),
+                remote_leaf.clone(),
+            ]
+        );
+        assert!(full.next_batch.is_none());
+
+        // Also verify `limit=1` pagination recovers `shared_remote` and `remote_leaf` via `sub_b`.
+        let mut paged = Vec::new();
+        let mut from = None;
+        loop {
+            let res = traverse_room_hierarchy_with(
+                &HierarchyReqArgs {
+                    room_id: root.clone(),
+                    from: from.clone(),
+                    limit: Some(1),
+                    max_depth: None,
+                    suggested_only: false,
+                },
+                vec!["local.example".try_into().unwrap()],
+                fetch,
+            )
+            .await
+            .unwrap();
+            assert_eq!(res.rooms.len(), 1);
+            paged.push(res.rooms[0].room_id.clone());
+            from = res.next_batch;
+            if from.is_none() {
+                break;
+            }
+        }
+        assert_eq!(paged, ids);
     }
 }

@@ -804,4 +804,202 @@ async fn run() {
     .await;
     assert_eq!(cross_room_status, StatusCode::BAD_REQUEST);
     assert_eq!(cross_room_body["errcode"], "M_INVALID_PARAM");
+
+    // -------------------------------------------------------------------------
+    // 3. Recoverable erasure when storage deletion fails mid-flight (client retry + server retry)
+    // -------------------------------------------------------------------------
+    let dave = provision_user("dave", "dave-pw", "dave-tok").await;
+    let dave_media_ok = upload_media(&service, "dave-tok", "dave-ok-media").await;
+    let dave_media_fail = upload_media(&service, "dave-tok", "dave-fail-media").await;
+    ok_json(
+        &service,
+        "dave-tok",
+        TestClient::put(format!(
+            "http://localhost/_matrix/client/v3/user/{dave}/account_data/org.example.secret"
+        ))
+        .json(&json!({"k": "v"})),
+    )
+    .await;
+
+    // Replace `dave_media_fail`'s file path with a non-empty directory so OpenDAL's non-recursive
+    // `operator.delete(&key)` fails deterministically on both Unix and Windows while
+    // `dave_media_ok` and all independent DB cleanup still complete.
+    let fail_rel = crate::media::media_storage_key(&config::get().server_name, &dave_media_fail);
+    let fail_abs = media_dir.path().join(&fail_rel);
+    let saved_bytes = std::fs::read(&fail_abs).unwrap();
+    std::fs::remove_file(&fail_abs).unwrap();
+    std::fs::create_dir_all(&fail_abs).unwrap();
+    std::fs::write(fail_abs.join("pin"), b"hold").unwrap();
+
+    let (_, dave_uiaa) = send_json(
+        &service,
+        Some("dave-tok"),
+        TestClient::post("http://localhost/_matrix/client/v3/account/deactivate")
+            .json(&json!({"erase": true})),
+    )
+    .await;
+    let (dave_fail_status, _) = send_json(
+        &service,
+        Some("dave-tok"),
+        TestClient::post("http://localhost/_matrix/client/v3/account/deactivate").json(&json!({
+            "erase": true,
+            "auth": {
+                "type": "m.login.password",
+                "identifier": {"type": "m.id.user", "user": "dave"},
+                "password": "dave-pw",
+                "session": dave_uiaa["session"].as_str().unwrap()
+            }
+        })),
+    )
+    .await;
+    assert_ne!(
+        dave_fail_status,
+        StatusCode::OK,
+        "transient media deletion failure must surface an error"
+    );
+
+    // Healthy media and independent account data were still erased immediately:
+    let dave_ok_remaining: i64 = media_metadatas::table
+        .filter(media_metadatas::media_id.eq(&dave_media_ok))
+        .count()
+        .get_result(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(dave_ok_remaining, 0);
+    let dave_secret_remaining: i64 = user_datas::table
+        .filter(user_datas::user_id.eq(dave.as_str()))
+        .filter(user_datas::data_type.eq("org.example.secret"))
+        .count()
+        .get_result(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(dave_secret_remaining, 0);
+    let dave_marker_count: i64 = user_datas::table
+        .filter(user_datas::user_id.eq(dave.as_str()))
+        .filter(user_datas::data_type.eq(crate::user::PENDING_ERASURE_ACCOUNT_DATA_TYPE))
+        .count()
+        .get_result(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(dave_marker_count, 1);
+
+    // Dave's token is still valid so the client can retry once storage recovers:
+    let (dave_whoami_mid, _) = send_json(
+        &service,
+        Some("dave-tok"),
+        TestClient::get("http://localhost/_matrix/client/v3/account/whoami"),
+    )
+    .await;
+    assert_eq!(dave_whoami_mid, StatusCode::OK);
+
+    // Restore file so storage recovery succeeds, then retry client deactivation:
+    std::fs::remove_file(fail_abs.join("pin")).unwrap();
+    std::fs::remove_dir(&fail_abs).unwrap();
+    std::fs::write(&fail_abs, &saved_bytes).unwrap();
+
+    let (_, dave_retry_uiaa) = send_json(
+        &service,
+        Some("dave-tok"),
+        TestClient::post("http://localhost/_matrix/client/v3/account/deactivate")
+            .json(&json!({"erase": true})),
+    )
+    .await;
+    ok_json(
+        &service,
+        "dave-tok",
+        TestClient::post("http://localhost/_matrix/client/v3/account/deactivate").json(&json!({
+            "erase": true,
+            "auth": {
+                "type": "m.login.password",
+                "identifier": {"type": "m.id.user", "user": "dave"},
+                "password": "dave-pw",
+                "session": dave_retry_uiaa["session"].as_str().unwrap()
+            }
+        })),
+    )
+    .await;
+
+    let dave_all_media_after: i64 = media_metadatas::table
+        .filter(media_metadatas::created_by.eq(dave.as_str()))
+        .count()
+        .get_result(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(dave_all_media_after, 0);
+    let dave_all_user_datas_after: i64 = user_datas::table
+        .filter(user_datas::user_id.eq(dave.as_str()))
+        .count()
+        .get_result(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(dave_all_user_datas_after, 0);
+    let (dave_whoami_after, _) = send_json(
+        &service,
+        Some("dave-tok"),
+        TestClient::get("http://localhost/_matrix/client/v3/account/whoami"),
+    )
+    .await;
+    assert_eq!(dave_whoami_after, StatusCode::UNAUTHORIZED);
+
+    // Also verify server-side durable recovery (`retry_pending_account_erasures`) when the client
+    // disconnects after a transient storage failure and never retries itself:
+    let erin = provision_user("erin", "erin-pw", "erin-tok").await;
+    let erin_media = upload_media(&service, "erin-tok", "erin-fail-media").await;
+    let erin_rel = crate::media::media_storage_key(&config::get().server_name, &erin_media);
+    let erin_abs = media_dir.path().join(&erin_rel);
+    let erin_bytes = std::fs::read(&erin_abs).unwrap();
+    std::fs::remove_file(&erin_abs).unwrap();
+    std::fs::create_dir_all(&erin_abs).unwrap();
+    std::fs::write(erin_abs.join("pin"), b"hold").unwrap();
+
+    let (_, erin_uiaa) = send_json(
+        &service,
+        Some("erin-tok"),
+        TestClient::post("http://localhost/_matrix/client/v3/account/deactivate")
+            .json(&json!({"erase": true})),
+    )
+    .await;
+    let (erin_fail_status, _) = send_json(
+        &service,
+        Some("erin-tok"),
+        TestClient::post("http://localhost/_matrix/client/v3/account/deactivate").json(&json!({
+            "erase": true,
+            "auth": {
+                "type": "m.login.password",
+                "identifier": {"type": "m.id.user", "user": "erin"},
+                "password": "erin-pw",
+                "session": erin_uiaa["session"].as_str().unwrap()
+            }
+        })),
+    )
+    .await;
+    assert_ne!(erin_fail_status, StatusCode::OK);
+
+    std::fs::remove_file(erin_abs.join("pin")).unwrap();
+    std::fs::remove_dir(&erin_abs).unwrap();
+    std::fs::write(&erin_abs, &erin_bytes).unwrap();
+
+    let recovered = crate::user::retry_pending_account_erasures().await.unwrap();
+    assert_eq!(recovered, 1);
+    let erin_media_after: i64 = media_metadatas::table
+        .filter(media_metadatas::created_by.eq(erin.as_str()))
+        .count()
+        .get_result(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(erin_media_after, 0);
+    let erin_datas_after: i64 = user_datas::table
+        .filter(user_datas::user_id.eq(erin.as_str()))
+        .count()
+        .get_result(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(erin_datas_after, 0);
+    let (erin_whoami_after, _) = send_json(
+        &service,
+        Some("erin-tok"),
+        TestClient::get("http://localhost/_matrix/client/v3/account/whoami"),
+    )
+    .await;
+    assert_eq!(erin_whoami_after, StatusCode::UNAUTHORIZED);
 }

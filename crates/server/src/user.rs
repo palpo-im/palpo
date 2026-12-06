@@ -12,6 +12,9 @@ pub mod profile;
 pub mod session;
 use std::collections::BTreeSet;
 use std::mem;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use diesel::prelude::*;
 use horme::RunQueryDsl;
@@ -171,17 +174,124 @@ pub async fn full_user_deactivate(
     full_user_deactivate_with_erase(user_id, all_joined_rooms, false).await
 }
 
+pub const PENDING_ERASURE_ACCOUNT_DATA_TYPE: &str = "io.palpo.pending_account_erasure";
+
+static PENDING_ERASURE_SWEEPER_ACTIVE: AtomicBool = AtomicBool::new(false);
+static STARTUP_ERASURE_SWEEP_INIT: OnceLock<()> = OnceLock::new();
+
+pub fn ensure_background_erasure_recovery() {
+    STARTUP_ERASURE_SWEEP_INIT.get_or_init(|| {
+        spawn_pending_erasure_retry_loop();
+    });
+}
+
+fn spawn_pending_erasure_retry_loop() {
+    if PENDING_ERASURE_SWEEPER_ACTIVE
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        PENDING_ERASURE_SWEEPER_ACTIVE.store(false, Ordering::Release);
+        return;
+    };
+    handle.spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            match pending_erasure_users().await {
+                Ok(users) if users.is_empty() => break,
+                Ok(_) => {
+                    if let Err(e) = retry_pending_account_erasures().await {
+                        tracing::warn!("background account erasure retry incomplete: {e}");
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("failed to query pending account erasures: {e}");
+                }
+            }
+        }
+        PENDING_ERASURE_SWEEPER_ACTIVE.store(false, Ordering::Release);
+    });
+}
+
+async fn has_pending_account_erasure(user_id: &UserId) -> bool {
+    use crate::data::schema::user_datas;
+
+    user_datas::table
+        .filter(user_datas::user_id.eq(user_id))
+        .filter(user_datas::room_id.is_null())
+        .filter(user_datas::data_type.eq(PENDING_ERASURE_ACCOUNT_DATA_TYPE))
+        .select(user_datas::id)
+        .first::<i64>(&mut data::db())
+        .await
+        .is_ok()
+}
+
+async fn pending_erasure_users() -> AppResult<Vec<OwnedUserId>> {
+    use crate::data::schema::user_datas;
+
+    Ok(user_datas::table
+        .filter(user_datas::room_id.is_null())
+        .filter(user_datas::data_type.eq(PENDING_ERASURE_ACCOUNT_DATA_TYPE))
+        .select(user_datas::user_id)
+        .distinct()
+        .load::<OwnedUserId>(&mut data::db())
+        .await?)
+}
+
+pub async fn retry_pending_account_erasures() -> AppResult<usize> {
+    let users = pending_erasure_users().await?;
+    let mut completed = 0;
+    let mut first_err: Option<AppError> = None;
+
+    for user_id in users {
+        let joined_rooms = match data::user::joined_rooms(&user_id).await {
+            Ok(rooms) => rooms,
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e.into());
+                }
+                continue;
+            }
+        };
+        match full_user_deactivate_with_erase(&user_id, &joined_rooms, true).await {
+            Ok(()) => completed += 1,
+            Err(e) => {
+                tracing::warn!(%user_id, "retrying pending account erasure failed: {e}");
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+    }
+
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    Ok(completed)
+}
+
 pub async fn full_user_deactivate_with_erase(
     user_id: &UserId,
     all_joined_rooms: &[OwnedRoomId],
     erase: bool,
 ) -> AppResult<()> {
-    data::user::deactivate(user_id).await?;
-    if let Err(e) = remove_all_devices(user_id).await {
-        tracing::warn!(%user_id, "failed to remove devices during deactivation: {e}");
-    }
+    let erase = erase || has_pending_account_erasure(user_id).await;
 
-    if erase {
+    if !erase {
+        data::user::deactivate(user_id).await?;
+        if let Err(e) = remove_all_devices(user_id).await {
+            tracing::warn!(%user_id, "failed to remove devices during deactivation: {e}");
+        }
+    } else {
+        data::user::set_data(
+            user_id,
+            None,
+            PENDING_ERASURE_ACCOUNT_DATA_TYPE,
+            serde_json::json!({ "pending": true }),
+        )
+        .await?;
         if let Err(e) = profile::set_display_name(user_id, None).await {
             tracing::warn!(%user_id, "failed to clear display name during deactivation erase: {e}");
         }
@@ -239,73 +349,225 @@ pub async fn full_user_deactivate_with_erase(
     }
 
     if erase {
-        erase_user_data(user_id, all_joined_rooms).await?;
+        if let Err(e) = erase_user_data_before_auth_revocation(user_id, all_joined_rooms).await {
+            spawn_pending_erasure_retry_loop();
+            return Err(e);
+        }
+        data::user::deactivate(user_id).await?;
+        if let Err(e) = remove_all_devices(user_id).await {
+            tracing::warn!(%user_id, "failed to remove devices after erasure: {e}");
+        }
+        finalize_erased_auth_records(user_id).await?;
     }
 
     Ok(())
 }
 
-async fn erase_user_data(user_id: &UserId, all_joined_rooms: &[OwnedRoomId]) -> AppResult<()> {
+fn record_erasure_err<T, E: Into<AppError>>(
+    first_err: &mut Option<AppError>,
+    user_id: &UserId,
+    step: &str,
+    res: Result<T, E>,
+) {
+    if let Err(e) = res {
+        let err = e.into();
+        tracing::warn!(%user_id, step, "account erasure step failed: {err}");
+        if first_err.is_none() {
+            *first_err = Some(err);
+        }
+    }
+}
+
+async fn erase_user_data_before_auth_revocation(
+    user_id: &UserId,
+    all_joined_rooms: &[OwnedRoomId],
+) -> AppResult<()> {
     use crate::data::schema::*;
 
-    delete_all_media(user_id).await?;
-    data::user::set_ignored_users(user_id, &[]).await?;
-    data::user::remove_presence(user_id).await?;
+    let mut first_err: Option<AppError> = None;
 
-    let had_cross_signing = data::user::key::get_cross_signing_key(user_id, "master")
-        .await?
-        .is_some()
-        || data::user::key::get_cross_signing_key(user_id, "self_signing")
-            .await?
-            .is_some()
-        || data::user::key::get_cross_signing_key(user_id, "user_signing")
-            .await?
-            .is_some();
+    record_erasure_err(
+        &mut first_err,
+        user_id,
+        "delete_all_media",
+        delete_all_media(user_id).await,
+    );
+    record_erasure_err(
+        &mut first_err,
+        user_id,
+        "set_ignored_users",
+        data::user::set_ignored_users(user_id, &[]).await,
+    );
+    record_erasure_err(
+        &mut first_err,
+        user_id,
+        "remove_presence",
+        data::user::remove_presence(user_id).await,
+    );
+
+    let mut had_cross_signing = false;
+    for role in ["master", "self_signing", "user_signing"] {
+        match data::user::key::get_cross_signing_key(user_id, role).await {
+            Ok(Some(_)) => had_cross_signing = true,
+            Ok(None) => {}
+            Err(e) => {
+                record_erasure_err::<(), _>(&mut first_err, user_id, "get_cross_signing", Err(e))
+            }
+        }
+    }
 
     let mut conn = data::db();
-    diesel::delete(user_datas::table.filter(user_datas::user_id.eq(user_id)))
+    record_erasure_err(
+        &mut first_err,
+        user_id,
+        "user_datas",
+        diesel::delete(
+            user_datas::table
+                .filter(user_datas::user_id.eq(user_id))
+                .filter(user_datas::data_type.ne(PENDING_ERASURE_ACCOUNT_DATA_TYPE)),
+        )
         .execute(&mut conn)
-        .await?;
-    diesel::delete(user_filters::table.filter(user_filters::user_id.eq(user_id)))
+        .await,
+    );
+    record_erasure_err(
+        &mut first_err,
+        user_id,
+        "user_filters",
+        diesel::delete(user_filters::table.filter(user_filters::user_id.eq(user_id)))
+            .execute(&mut conn)
+            .await,
+    );
+    record_erasure_err(
+        &mut first_err,
+        user_id,
+        "room_tags",
+        diesel::delete(room_tags::table.filter(room_tags::user_id.eq(user_id)))
+            .execute(&mut conn)
+            .await,
+    );
+    record_erasure_err(
+        &mut first_err,
+        user_id,
+        "e2e_room_keys",
+        diesel::delete(e2e_room_keys::table.filter(e2e_room_keys::user_id.eq(user_id)))
+            .execute(&mut conn)
+            .await,
+    );
+    record_erasure_err(
+        &mut first_err,
+        user_id,
+        "e2e_room_keys_versions",
+        diesel::delete(
+            e2e_room_keys_versions::table.filter(e2e_room_keys_versions::user_id.eq(user_id)),
+        )
         .execute(&mut conn)
-        .await?;
-    diesel::delete(room_tags::table.filter(room_tags::user_id.eq(user_id)))
+        .await,
+    );
+    record_erasure_err(
+        &mut first_err,
+        user_id,
+        "e2e_cross_signing_keys",
+        diesel::delete(
+            e2e_cross_signing_keys::table.filter(e2e_cross_signing_keys::user_id.eq(user_id)),
+        )
         .execute(&mut conn)
-        .await?;
-    diesel::delete(e2e_room_keys::table.filter(e2e_room_keys::user_id.eq(user_id)))
+        .await,
+    );
+    record_erasure_err(
+        &mut first_err,
+        user_id,
+        "e2e_cross_signing_sigs",
+        diesel::delete(
+            e2e_cross_signing_sigs::table.filter(
+                e2e_cross_signing_sigs::target_user_id
+                    .eq(user_id)
+                    .or(e2e_cross_signing_sigs::origin_user_id.eq(user_id)),
+            ),
+        )
         .execute(&mut conn)
-        .await?;
-    diesel::delete(
-        e2e_room_keys_versions::table.filter(e2e_room_keys_versions::user_id.eq(user_id)),
-    )
-    .execute(&mut conn)
-    .await?;
-    diesel::delete(
-        e2e_cross_signing_keys::table.filter(e2e_cross_signing_keys::user_id.eq(user_id)),
-    )
-    .execute(&mut conn)
-    .await?;
-    diesel::delete(
-        e2e_cross_signing_sigs::table.filter(
-            e2e_cross_signing_sigs::target_user_id
-                .eq(user_id)
-                .or(e2e_cross_signing_sigs::origin_user_id.eq(user_id)),
-        ),
-    )
-    .execute(&mut conn)
-    .await?;
-    diesel::delete(
-        e2e_cross_signing_uia_bypass::table
-            .filter(e2e_cross_signing_uia_bypass::user_id.eq(user_id)),
-    )
-    .execute(&mut conn)
-    .await?;
-    diesel::delete(user_openid_tokens::table.filter(user_openid_tokens::user_id.eq(user_id)))
+        .await,
+    );
+    record_erasure_err(
+        &mut first_err,
+        user_id,
+        "e2e_cross_signing_uia_bypass",
+        diesel::delete(
+            e2e_cross_signing_uia_bypass::table
+                .filter(e2e_cross_signing_uia_bypass::user_id.eq(user_id)),
+        )
         .execute(&mut conn)
-        .await?;
-    diesel::delete(user_login_tokens::table.filter(user_login_tokens::user_id.eq(user_id)))
+        .await,
+    );
+    record_erasure_err(
+        &mut first_err,
+        user_id,
+        "user_openid_tokens",
+        diesel::delete(user_openid_tokens::table.filter(user_openid_tokens::user_id.eq(user_id)))
+            .execute(&mut conn)
+            .await,
+    );
+    record_erasure_err(
+        &mut first_err,
+        user_id,
+        "user_login_tokens",
+        diesel::delete(user_login_tokens::table.filter(user_login_tokens::user_id.eq(user_id)))
+            .execute(&mut conn)
+            .await,
+    );
+    record_erasure_err(
+        &mut first_err,
+        user_id,
+        "sliding_sync_connections",
+        diesel::delete(
+            sliding_sync_connections::table.filter(sliding_sync_connections::user_id.eq(user_id)),
+        )
         .execute(&mut conn)
-        .await?;
+        .await,
+    );
+    record_erasure_err(
+        &mut first_err,
+        user_id,
+        "user_presences",
+        diesel::delete(user_presences::table.filter(user_presences::user_id.eq(user_id)))
+            .execute(&mut conn)
+            .await,
+    );
+    record_erasure_err(
+        &mut first_err,
+        user_id,
+        "user_profiles",
+        diesel::delete(user_profiles::table.filter(user_profiles::user_id.eq(user_id)))
+            .execute(&mut conn)
+            .await,
+    );
+    record_erasure_err(
+        &mut first_err,
+        user_id,
+        "room_users_forgotten",
+        diesel::update(
+            room_users::table
+                .filter(room_users::user_id.eq(user_id))
+                .filter(room_users::membership.eq("leave")),
+        )
+        .set(room_users::forgotten.eq(true))
+        .execute(&mut conn)
+        .await,
+    );
+
+    if had_cross_signing {
+        let _ = data::user::key::publish_key_change(user_id, all_joined_rooms, true).await;
+    }
+
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    Ok(())
+}
+
+async fn finalize_erased_auth_records(user_id: &UserId) -> AppResult<()> {
+    use crate::data::schema::*;
+
+    let mut conn = data::db();
     diesel::delete(user_uiaa_datas::table.filter(user_uiaa_datas::user_id.eq(user_id)))
         .execute(&mut conn)
         .await?;
@@ -313,26 +575,12 @@ async fn erase_user_data(user_id: &UserId, all_joined_rooms: &[OwnedRoomId]) -> 
         .execute(&mut conn)
         .await?;
     diesel::delete(
-        sliding_sync_connections::table.filter(sliding_sync_connections::user_id.eq(user_id)),
+        user_datas::table
+            .filter(user_datas::user_id.eq(user_id))
+            .filter(user_datas::data_type.eq(PENDING_ERASURE_ACCOUNT_DATA_TYPE)),
     )
     .execute(&mut conn)
     .await?;
-    diesel::delete(user_profiles::table.filter(user_profiles::user_id.eq(user_id)))
-        .execute(&mut conn)
-        .await?;
-    diesel::update(
-        room_users::table
-            .filter(room_users::user_id.eq(user_id))
-            .filter(room_users::membership.eq("leave")),
-    )
-    .set(room_users::forgotten.eq(true))
-    .execute(&mut conn)
-    .await?;
-
-    if had_cross_signing {
-        let _ = data::user::key::publish_key_change(user_id, all_joined_rooms, true).await;
-    }
-
     Ok(())
 }
 
@@ -776,11 +1024,30 @@ pub async fn get_global_datas(user_id: &UserId) -> DataResult<Vec<DbUserData>> {
 
 pub async fn delete_all_media(user_id: &UserId) -> AppResult<i64> {
     let medias = data::media::list_media_created_by(user_id).await?;
+    let mut deleted = 0_i64;
+    let mut first_err: Option<AppError> = None;
 
     for (origin_server, media_id) in &medias {
-        crate::media::delete_media(origin_server, media_id).await?;
+        match crate::media::delete_media(origin_server, media_id).await {
+            Ok(()) => deleted += 1,
+            Err(e) => {
+                tracing::warn!(
+                    %user_id,
+                    %origin_server,
+                    %media_id,
+                    "failed to delete user media during erasure; retaining metadata for retry: {e}"
+                );
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
     }
-    Ok(medias.len() as i64)
+
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    Ok(deleted)
 }
 
 pub async fn deactivate_account(user_id: &UserId) -> AppResult<()> {
