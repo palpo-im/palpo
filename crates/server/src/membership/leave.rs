@@ -1,5 +1,7 @@
 use std::collections::HashSet;
 
+use diesel::prelude::*;
+use horme::RunQueryDsl;
 use salvo::http::StatusError;
 
 use crate::core::events::room::member::{MembershipState, RoomMemberEventContent};
@@ -9,6 +11,7 @@ use crate::core::identifiers::*;
 use crate::core::serde::{CanonicalJsonObject, CanonicalJsonValue, to_raw_json_value};
 use crate::core::{Seqnum, UnixMillis};
 use crate::data::room::{DbEventData, NewDbEvent};
+use crate::data::schema::room_users;
 use crate::event::{PduBuilder, ensure_event_sn};
 use crate::membership::federation::membership::{SendLeaveReqArgsV2, send_leave_request_v2};
 use crate::room::{self, state, timeline};
@@ -16,20 +19,25 @@ use crate::{
     AppError, AppResult, GetUrlOrigin, MatrixError, PduEvent, SnPduEvent, config, data, membership,
 };
 
-// Make a user leave all their joined rooms
+// Make a user leave all their joined, invited, and knocked rooms
 pub async fn leave_all_rooms(user_id: &UserId) -> AppResult<()> {
-    let all_room_ids = data::user::joined_rooms(user_id)
-        .await?
+    let room_memberships = room_users::table
+        .filter(room_users::user_id.eq(user_id))
+        .distinct_on(room_users::room_id)
+        .select((room_users::room_id, room_users::membership))
+        .order_by((room_users::room_id.desc(), room_users::id.desc()))
+        .load::<(OwnedRoomId, String)>(&mut data::db())
+        .await?;
+    let all_room_ids = room_memberships
         .into_iter()
-        .chain(
-            data::user::invited_rooms(user_id, 0)
-                .await?
-                .into_iter()
-                .map(|t| t.0),
-        )
+        .filter_map(|(room_id, membership)| {
+            matches!(membership.as_str(), "join" | "invite" | "knock").then_some(room_id)
+        })
         .collect::<Vec<_>>();
     for room_id in all_room_ids {
-        leave_room(user_id, &room_id, None).await.ok();
+        if let Err(e) = leave_room(user_id, &room_id, None).await {
+            warn!(%user_id, %room_id, "failed to leave room during leave_all_rooms: {e}");
+        }
     }
     Ok(())
 }
@@ -134,7 +142,7 @@ async fn leave_room_remote(
         .await?
         .ok_or(MatrixError::bad_state("user is not invited"))?;
 
-    let servers: HashSet<_> = invite_state
+    let mut servers: HashSet<_> = invite_state
         .iter()
         .filter_map(|event| serde_json::from_str(event.as_str()).ok())
         .filter_map(|event: serde_json::Value| event.get("sender").cloned())
@@ -143,6 +151,11 @@ async fn leave_room_remote(
         .map(|user| user.server_name().to_owned())
         .filter(|server| server != config::server_name())
         .collect();
+    if let Ok(room_server) = room_id.server_name()
+        && room_server != config::server_name()
+    {
+        servers.insert(room_server.to_owned());
+    }
 
     for remote_server in servers {
         let request =

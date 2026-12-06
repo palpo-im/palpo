@@ -13,6 +13,8 @@ pub mod session;
 use std::collections::BTreeSet;
 use std::mem;
 
+use diesel::prelude::*;
+use horme::RunQueryDsl;
 use indexmap::IndexSet;
 pub use presence::*;
 use serde::de::DeserializeOwned;
@@ -166,16 +168,28 @@ pub async fn full_user_deactivate(
     user_id: &UserId,
     all_joined_rooms: &[OwnedRoomId],
 ) -> AppResult<()> {
+    full_user_deactivate_with_erase(user_id, all_joined_rooms, false).await
+}
+
+pub async fn full_user_deactivate_with_erase(
+    user_id: &UserId,
+    all_joined_rooms: &[OwnedRoomId],
+    erase: bool,
+) -> AppResult<()> {
     data::user::deactivate(user_id).await?;
     if let Err(e) = remove_all_devices(user_id).await {
         tracing::warn!(%user_id, "failed to remove devices during deactivation: {e}");
     }
-    data::user::delete_profile(user_id).await.ok();
 
-    // TODO: remove all user data
-    // for profile_key in data::user::all_profile_keys(user_id) {
-    //     data::user::set_profile_key(user_id, &profile_key, None);
-    // }
+    if erase {
+        if let Err(e) = profile::set_display_name(user_id, None).await {
+            tracing::warn!(%user_id, "failed to clear display name during deactivation erase: {e}");
+        }
+        if let Err(e) = profile::set_avatar(user_id, None, None).await {
+            tracing::warn!(%user_id, "failed to clear avatar during deactivation erase: {e}");
+        }
+    }
+    data::user::delete_profile(user_id).await.ok();
 
     for room_id in all_joined_rooms {
         let state_lock = room::lock_state(room_id).await;
@@ -222,6 +236,101 @@ pub async fn full_user_deactivate(
 
     if let Err(e) = crate::membership::leave_all_rooms(user_id).await {
         tracing::warn!(%user_id, "failed to leave all rooms during deactivation: {e}");
+    }
+
+    if erase {
+        erase_user_data(user_id, all_joined_rooms).await?;
+    }
+
+    Ok(())
+}
+
+async fn erase_user_data(user_id: &UserId, all_joined_rooms: &[OwnedRoomId]) -> AppResult<()> {
+    use crate::data::schema::*;
+
+    delete_all_media(user_id).await?;
+    data::user::set_ignored_users(user_id, &[]).await?;
+    data::user::remove_presence(user_id).await?;
+
+    let had_cross_signing = data::user::key::get_cross_signing_key(user_id, "master")
+        .await?
+        .is_some()
+        || data::user::key::get_cross_signing_key(user_id, "self_signing")
+            .await?
+            .is_some()
+        || data::user::key::get_cross_signing_key(user_id, "user_signing")
+            .await?
+            .is_some();
+
+    let mut conn = data::db();
+    diesel::delete(user_datas::table.filter(user_datas::user_id.eq(user_id)))
+        .execute(&mut conn)
+        .await?;
+    diesel::delete(user_filters::table.filter(user_filters::user_id.eq(user_id)))
+        .execute(&mut conn)
+        .await?;
+    diesel::delete(room_tags::table.filter(room_tags::user_id.eq(user_id)))
+        .execute(&mut conn)
+        .await?;
+    diesel::delete(e2e_room_keys::table.filter(e2e_room_keys::user_id.eq(user_id)))
+        .execute(&mut conn)
+        .await?;
+    diesel::delete(
+        e2e_room_keys_versions::table.filter(e2e_room_keys_versions::user_id.eq(user_id)),
+    )
+    .execute(&mut conn)
+    .await?;
+    diesel::delete(
+        e2e_cross_signing_keys::table.filter(e2e_cross_signing_keys::user_id.eq(user_id)),
+    )
+    .execute(&mut conn)
+    .await?;
+    diesel::delete(
+        e2e_cross_signing_sigs::table.filter(
+            e2e_cross_signing_sigs::target_user_id
+                .eq(user_id)
+                .or(e2e_cross_signing_sigs::origin_user_id.eq(user_id)),
+        ),
+    )
+    .execute(&mut conn)
+    .await?;
+    diesel::delete(
+        e2e_cross_signing_uia_bypass::table
+            .filter(e2e_cross_signing_uia_bypass::user_id.eq(user_id)),
+    )
+    .execute(&mut conn)
+    .await?;
+    diesel::delete(user_openid_tokens::table.filter(user_openid_tokens::user_id.eq(user_id)))
+        .execute(&mut conn)
+        .await?;
+    diesel::delete(user_login_tokens::table.filter(user_login_tokens::user_id.eq(user_id)))
+        .execute(&mut conn)
+        .await?;
+    diesel::delete(user_uiaa_datas::table.filter(user_uiaa_datas::user_id.eq(user_id)))
+        .execute(&mut conn)
+        .await?;
+    diesel::delete(user_sessions::table.filter(user_sessions::user_id.eq(user_id)))
+        .execute(&mut conn)
+        .await?;
+    diesel::delete(
+        sliding_sync_connections::table.filter(sliding_sync_connections::user_id.eq(user_id)),
+    )
+    .execute(&mut conn)
+    .await?;
+    diesel::delete(user_profiles::table.filter(user_profiles::user_id.eq(user_id)))
+        .execute(&mut conn)
+        .await?;
+    diesel::update(
+        room_users::table
+            .filter(room_users::user_id.eq(user_id))
+            .filter(room_users::membership.eq("leave")),
+    )
+    .set(room_users::forgotten.eq(true))
+    .execute(&mut conn)
+    .await?;
+
+    if had_cross_signing {
+        let _ = data::user::key::publish_key_change(user_id, all_joined_rooms, true).await;
     }
 
     Ok(())

@@ -1,8 +1,10 @@
 use std::collections::{BTreeSet, VecDeque};
-use std::str::FromStr;
 use std::sync::{LazyLock, Mutex};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use lru_cache::LruCache;
+use serde::{Deserialize, Serialize};
 
 use crate::core::client::space::SpaceHierarchyRoomsChunk;
 use crate::core::events::StateEventType;
@@ -40,12 +42,65 @@ pub enum SummaryAccessibility {
     Inaccessible,
 }
 
-/// Identifier used to check if rooms are accessible. None is used if you want
-/// to return the room, no matter if accessible or not
+/// Identifier used to check if rooms are accessible.
 #[derive(Debug)]
 pub enum Identifier<'a> {
     UserId(&'a UserId),
     ServerName(&'a ServerName),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct HierarchyCursor {
+    root_room_id: OwnedRoomId,
+    returned_rooms: BTreeSet<OwnedRoomId>,
+    max_depth: Option<usize>,
+    suggested_only: bool,
+}
+
+impl HierarchyCursor {
+    fn encode(&self) -> String {
+        let bytes = serde_json::to_vec(self).expect("HierarchyCursor serializes to JSON");
+        URL_SAFE_NO_PAD.encode(bytes)
+    }
+
+    fn decode(token: &str) -> Result<Self, MatrixError> {
+        if token.is_empty() {
+            return Err(MatrixError::invalid_param("Invalid pagination token."));
+        }
+        let bytes = URL_SAFE_NO_PAD
+            .decode(token)
+            .map_err(|_| MatrixError::invalid_param("Invalid pagination token."))?;
+        let cursor: Self = serde_json::from_slice(&bytes)
+            .map_err(|_| MatrixError::invalid_param("Invalid pagination token."))?;
+        if cursor.returned_rooms.is_empty() {
+            return Err(MatrixError::invalid_param("Invalid pagination token."));
+        }
+        Ok(cursor)
+    }
+}
+
+fn valid_space_child_order(order: Option<&str>) -> Option<&str> {
+    order.filter(|s| s.len() <= 50 && s.bytes().all(|b| (0x20..=0x7E).contains(&b)))
+}
+
+async fn check_summary_accessibility(
+    current_room: &RoomId,
+    summary: SpaceHierarchyParentSummary,
+    identifier: &Identifier<'_>,
+) -> SummaryAccessibility {
+    if is_accessible_child(
+        current_room,
+        &summary.join_rule,
+        summary.world_readable,
+        identifier,
+        &summary.allowed_room_ids,
+    )
+    .await
+    {
+        SummaryAccessibility::Accessible(summary)
+    } else {
+        SummaryAccessibility::Inaccessible
+    }
 }
 
 /// Gets the summary of a space using solely local information
@@ -54,6 +109,12 @@ pub async fn get_summary_and_children_local(
     identifier: &Identifier<'_>,
     suggested_only: bool,
 ) -> AppResult<Option<SummaryAccessibility>> {
+    if matches!(identifier, Identifier::ServerName(_))
+        && !crate::room::room_exists(current_room).await?
+    {
+        return Ok(None);
+    }
+
     // Snapshot the cache entry and drop the guard before any `.await` so the
     // `MutexGuard` is never held across an await point.
     enum CacheLookup {
@@ -67,37 +128,32 @@ pub async fn get_summary_and_children_local(
             .get_mut(&(current_room.to_owned(), suggested_only))
             .as_ref()
         {
-            None => CacheLookup::Miss, // cache miss
+            None => CacheLookup::Miss,
             Some(None) => CacheLookup::Negative,
             Some(Some(cached)) => CacheLookup::Hit(cached.summary.clone()),
         }
     };
     match lookup {
-        CacheLookup::Miss => (), // cache miss
+        CacheLookup::Miss => (),
         CacheLookup::Negative => return Ok(None),
-        CacheLookup::Hit(summary) => {
-            let accessibility = if is_accessible_child(
-                current_room,
-                &summary.join_rule,
-                identifier,
-                &summary.allowed_room_ids,
-            )
-            .await
-            {
-                SummaryAccessibility::Accessible(summary)
+        CacheLookup::Hit(cached_summary) => {
+            let summary = if super::get_frame_id(current_room, None).await.is_ok() {
+                build_local_room_summary(current_room, cached_summary.children_state).await
             } else {
-                SummaryAccessibility::Inaccessible
+                cached_summary
             };
-            return Ok(Some(accessibility));
+            return Ok(Some(
+                check_summary_accessibility(current_room, summary, identifier).await,
+            ));
         }
     }
 
-    let children_pdus: Vec<_> =
-        get_stripped_space_child_events(current_room, suggested_only).await?;
-
-    let Ok(summary) = get_room_summary(current_room, children_pdus, identifier).await else {
+    let Ok(frame_id) = super::get_frame_id(current_room, None).await else {
         return Ok(None);
     };
+    let children_pdus =
+        get_stripped_space_child_events_from_frame(frame_id, suggested_only).await?;
+    let summary = build_local_room_summary(current_room, children_pdus).await;
 
     ROOM_ID_SPACE_CHUNK_CACHE.lock().unwrap().insert(
         (current_room.to_owned(), suggested_only),
@@ -106,7 +162,9 @@ pub async fn get_summary_and_children_local(
         }),
     );
 
-    Ok(Some(SummaryAccessibility::Accessible(summary)))
+    Ok(Some(
+        check_summary_accessibility(current_room, summary, identifier).await,
+    ))
 }
 
 /// Gets the summary of a space using solely federation
@@ -119,6 +177,9 @@ async fn get_summary_and_children_federation(
 ) -> AppResult<Option<SummaryAccessibility>> {
     let mut res_body = None;
     for server in via {
+        if server == crate::config::server_name() {
+            continue;
+        }
         let request = hierarchy_request(
             &server.origin().await,
             HierarchyReqArgs {
@@ -147,31 +208,21 @@ async fn get_summary_and_children_federation(
         return Ok(None);
     };
 
-    for child in res_body.children.into_iter() {
+    for child in res_body.children {
         // Check (and short-circuit) without holding the guard across the await.
         let should_insert = match ROOM_ID_SPACE_CHUNK_CACHE.lock() {
-            Ok(mut cache) => !cache.contains_key(&(current_room.to_owned(), suggested_only)),
+            Ok(mut cache) => !cache.contains_key(&(child.room_id.clone(), suggested_only)),
             Err(_) => false,
         };
         if should_insert {
-            cache_insert(current_room, child, suggested_only).await;
+            cache_insert(child, suggested_only).await;
         }
     }
 
-    let summary = res_body.room;
     let identifier = Identifier::UserId(user_id);
-    let is_accessible_child = is_accessible_child(
-        current_room,
-        &summary.join_rule,
-        &identifier,
-        &summary.allowed_room_ids,
-    );
-
-    if is_accessible_child.await {
-        return Ok(Some(SummaryAccessibility::Accessible(summary)));
-    }
-
-    Ok(Some(SummaryAccessibility::Inaccessible))
+    Ok(Some(
+        check_summary_accessibility(current_room, res_body.room, &identifier).await,
+    ))
 }
 
 /// Simply returns the stripped m.space.child events of a room
@@ -180,26 +231,51 @@ async fn get_stripped_space_child_events(
     suggested_only: bool,
 ) -> AppResult<Vec<RawJson<HierarchySpaceChildEvent>>> {
     let frame_id = super::get_frame_id(room_id, None).await?;
-    let child_events = get_full_state(frame_id)
-        .await?
-        .into_iter()
-        .filter_map(|((state_event_type, state_key), pdu)| {
-            if state_event_type == StateEventType::SpaceChild {
-                let content = pdu.get_content::<SpaceChildEventContent>().ok()?;
+    get_stripped_space_child_events_from_frame(frame_id, suggested_only).await
+}
 
-                if content.via.is_empty() || (suggested_only && !content.suggested) {
-                    return None;
-                }
+async fn get_stripped_space_child_events_from_frame(
+    frame_id: i64,
+    suggested_only: bool,
+) -> AppResult<Vec<RawJson<HierarchySpaceChildEvent>>> {
+    let mut candidates = Vec::new();
+    for ((state_event_type, state_key), pdu) in get_full_state(frame_id).await? {
+        if state_event_type != StateEventType::SpaceChild {
+            continue;
+        }
+        let Ok(content) = pdu.get_content::<SpaceChildEventContent>() else {
+            continue;
+        };
+        if content.via.is_empty() || (suggested_only && !content.suggested) {
+            continue;
+        }
+        let Ok(child_room_id) = RoomId::parse(&state_key) else {
+            continue;
+        };
+        let order = valid_space_child_order(content.order.as_deref()).map(ToOwned::to_owned);
+        let create_ts = super::get_state(&child_room_id, &StateEventType::RoomCreate, "", None)
+            .await
+            .ok()
+            .map(|create_pdu| create_pdu.origin_server_ts)
+            .unwrap_or(pdu.origin_server_ts);
+        candidates.push((
+            order,
+            create_ts,
+            child_room_id,
+            pdu.to_stripped_space_child_event(),
+        ));
+    }
 
-                if RoomId::parse(&state_key).is_ok() {
-                    return Some(pdu.to_stripped_space_child_event());
-                }
-            }
+    candidates.sort_by(|(ord_a, ts_a, id_a, _), (ord_b, ts_b, id_b, _)| {
+        ord_a
+            .is_none()
+            .cmp(&ord_b.is_none())
+            .then_with(|| ord_a.cmp(ord_b))
+            .then_with(|| ts_a.cmp(ts_b))
+            .then_with(|| id_a.cmp(id_b))
+    });
 
-            None
-        })
-        .collect();
-    Ok(child_events)
+    Ok(candidates.into_iter().map(|(_, _, _, ev)| ev).collect())
 }
 
 /// Gets the summary of a space using either local or remote (federation)
@@ -221,11 +297,10 @@ pub async fn get_summary_and_children_client(
     get_summary_and_children_federation(current_room, suggested_only, user_id, via).await
 }
 
-async fn get_room_summary(
+async fn build_local_room_summary(
     room_id: &RoomId,
     children_state: Vec<RawJson<HierarchySpaceChildEvent>>,
-    identifier: &Identifier<'_>,
-) -> AppResult<SpaceHierarchyParentSummary> {
+) -> SpaceHierarchyParentSummary {
     let join_rule = super::get_state_content::<RoomJoinRulesEventContent>(
         room_id,
         &StateEventType::RoomJoinRules,
@@ -236,14 +311,7 @@ async fn get_room_summary(
     .map_or(JoinRule::Invite, |c: RoomJoinRulesEventContent| c.join_rule);
 
     let allowed_room_ids = state::allowed_room_ids(join_rule.clone());
-
-    let join_rule: SpaceRoomJoinRule = join_rule.clone().into();
-    let is_accessible_child =
-        is_accessible_child(room_id, &join_rule, identifier, &allowed_room_ids).await;
-
-    if !is_accessible_child {
-        return Err(MatrixError::forbidden("User is not allowed to see the room", None).into());
-    }
+    let join_rule: SpaceRoomJoinRule = join_rule.into();
 
     let name = super::get_name(room_id).await.ok();
     let topic = super::get_topic(room_id).await.ok();
@@ -256,7 +324,13 @@ async fn get_room_summary(
     let room_version = super::get_version(room_id).await.ok();
     let encryption = super::get_encryption(room_id).await.ok();
 
-    Ok(SpaceHierarchyParentSummary {
+    let children_state = if room_type.as_ref() == Some(&RoomType::Space) {
+        children_state
+    } else {
+        Vec::new()
+    };
+
+    SpaceHierarchyParentSummary {
         canonical_alias,
         name,
         topic,
@@ -271,45 +345,57 @@ async fn get_room_summary(
         num_joined_members,
         room_version,
         encryption,
-    })
+    }
 }
 
 pub async fn get_room_hierarchy(
     sender_id: &UserId,
     args: &core::client::space::HierarchyReqArgs,
 ) -> AppResult<core::client::space::HierarchyResBody> {
-    type Entry = (OwnedRoomId, Vec<OwnedServerName>);
-    type RoomDeque = VecDeque<Entry>;
+    type QueueEntry = (OwnedRoomId, Vec<OwnedServerName>, usize);
 
+    if args.limit == Some(0) {
+        return Err(MatrixError::invalid_param("limit must be greater than zero").into());
+    }
     let limit = args.limit.unwrap_or(50).min(50);
     let max_depth = args.max_depth.unwrap_or(usize::MAX);
-    let pagination_token = args
-        .from
-        .as_ref()
-        .and_then(|s| PaginationToken::from_str(s).ok());
-
-    // Should prevent unexpeded behaviour in (bad) clients
-    if let Some(token) = &pagination_token
-        && (token.suggested_only != args.suggested_only || token.max_depth != max_depth)
-    {
-        return Err(MatrixError::invalid_param(
-            "suggested_only and max_depth cannot change on paginated requests",
-        )
-        .into());
-    }
-
-    let room_sns = pagination_token.map(|p| p.room_sns).unwrap_or_default();
     let room_id = &args.room_id;
     let suggested_only = args.suggested_only;
-    let mut queue: RoomDeque = [(
-        room_id.to_owned(),
-        vec![crate::room::server_name(room_id).await?],
-    )]
-    .into();
 
+    let mut returned_rooms = BTreeSet::new();
+    if let Some(from) = &args.from {
+        let cursor = HierarchyCursor::decode(from)?;
+        if &cursor.root_room_id != room_id {
+            return Err(MatrixError::invalid_param("Invalid pagination token.").into());
+        }
+        if cursor.suggested_only != suggested_only || cursor.max_depth != args.max_depth {
+            return Err(MatrixError::invalid_param(
+                "suggested_only and max_depth cannot change on paginated requests",
+            )
+            .into());
+        }
+        returned_rooms = cursor.returned_rooms;
+    }
+
+    let mut root_via = crate::room::participating_servers(room_id, false)
+        .await
+        .unwrap_or_default();
+    if let Ok(sn) = crate::room::server_name(room_id).await
+        && sn != crate::config::server_name()
+        && !root_via.contains(&sn)
+    {
+        root_via.push(sn);
+    }
+
+    let mut queue: VecDeque<QueueEntry> = VecDeque::from([(room_id.to_owned(), root_via, 0)]);
     let mut rooms = Vec::with_capacity(limit);
-    let mut parents = BTreeSet::new();
-    while let Some((current_room, via)) = queue.pop_front() {
+    let mut visited = BTreeSet::new();
+
+    while let Some((current_room, via, depth)) = queue.pop_front() {
+        if !visited.insert(current_room.clone()) {
+            continue;
+        }
+
         let summary = match crate::room::space::get_summary_and_children_client(
             &current_room,
             suggested_only,
@@ -327,7 +413,7 @@ pub async fn get_room_hierarchy(
 
         match (summary, &current_room == room_id) {
             (None | Some(SummaryAccessibility::Inaccessible), false) => {
-                // Just ignore other unavailable rooms
+                // Just ignore other unavailable or inaccessible rooms
             }
             (None, true) => {
                 return Err(
@@ -340,73 +426,48 @@ pub async fn get_room_hierarchy(
                 );
             }
             (Some(SummaryAccessibility::Accessible(summary)), _) => {
-                let populate = parents.len() >= room_sns.len();
-
-                let mut children = Vec::new();
-                let room_type = crate::room::get_room_type(&current_room).await.ok();
-                if room_type.is_none() || Some(Some(RoomType::Space)) == room_type {
-                    children = get_parent_children_via(&summary, suggested_only)
-                        .into_iter()
-                        .filter(|(room, _)| !parents.contains(room))
-                        .collect::<Vec<Entry>>();
+                if depth < max_depth && summary.room_type.as_ref() == Some(&RoomType::Space) {
+                    let children = get_parent_children_via(&summary, suggested_only);
+                    for (child_room, child_via) in children.into_iter().rev() {
+                        if !visited.contains(&child_room) {
+                            queue.push_front((child_room, child_via, depth + 1));
+                        }
+                    }
                 }
 
-                if populate {
-                    rooms.push(summary_to_chunk(summary.clone()));
-                } else if queue.is_empty() && children.is_empty() {
-                    break;
+                if returned_rooms.insert(current_room) {
+                    rooms.push(summary_to_chunk(summary));
                 }
 
                 if rooms.len() >= limit {
                     break;
                 }
-
-                parents.insert(current_room.clone());
-
-                if parents.len() > max_depth {
-                    continue;
-                }
-
-                for child in children.into_iter().rev() {
-                    queue.push_front(child);
-                }
             }
         }
     }
 
-    let next_batch = if let Some((room, _)) = queue.pop_front() {
-        parents.insert(room);
+    while queue.front().is_some_and(|(r, ..)| visited.contains(r)) {
+        queue.pop_front();
+    }
 
-        let mut next_room_sns: Vec<_> = Vec::new();
-        for room_id in parents.iter() {
-            if let Ok(sn) = crate::room::get_room_sn(room_id).await {
-                next_room_sns.push(sn);
-            }
+    let next_batch = (!queue.is_empty()).then(|| {
+        HierarchyCursor {
+            root_room_id: room_id.to_owned(),
+            returned_rooms,
+            max_depth: args.max_depth,
+            suggested_only,
         }
+        .encode()
+    });
 
-        if !next_room_sns.is_empty() && next_room_sns.iter().ne(&room_sns) {
-            Some(
-                PaginationToken {
-                    room_sns: next_room_sns,
-                    limit,
-                    max_depth,
-                    suggested_only,
-                }
-                .to_string(),
-            )
-        } else {
-            None
-        }
-    } else {
-        None
-    };
     Ok(core::client::space::HierarchyResBody { next_batch, rooms })
 }
 
-/// With the given identifier, checks if a room is accessable
+/// With the given identifier, checks if a room is accessible
 async fn is_accessible_child(
     current_room: &RoomId,
     join_rule: &SpaceRoomJoinRule,
+    world_readable: bool,
     identifier: &Identifier<'_>,
     allowed_room_ids: &[OwnedRoomId],
 ) -> bool {
@@ -415,6 +476,10 @@ async fn is_accessible_child(
         && handler::acl_check(server_name, current_room).await.is_err()
     {
         return false;
+    }
+
+    if world_readable {
+        return true;
     }
 
     if let Identifier::UserId(user_id) = identifier
@@ -433,7 +498,7 @@ async fn is_accessible_child(
         | SpaceRoomJoinRule::Knock
         | SpaceRoomJoinRule::KnockRestricted => true,
         SpaceRoomJoinRule::Restricted => {
-            for room in allowed_room_ids.iter() {
+            for room in allowed_room_ids {
                 let accessible = match identifier {
                     Identifier::UserId(user) => crate::room::user::is_joined(user, room)
                         .await
@@ -460,24 +525,35 @@ pub fn get_parent_children_via(
     parent: &SpaceHierarchyParentSummary,
     suggested_only: bool,
 ) -> Vec<(OwnedRoomId, Vec<OwnedServerName>)> {
-    parent
+    let mut children: Vec<(Option<String>, usize, OwnedRoomId, Vec<OwnedServerName>)> = parent
         .children_state
         .iter()
-        .filter_map(|state| {
-            if let Ok(ce) = RawJson::deserialize(state) {
-                (!suggested_only || ce.content.suggested).then_some((ce.state_key, ce.content.via))
-            } else {
-                None
+        .enumerate()
+        .filter_map(|(idx, state)| {
+            let ce = RawJson::deserialize(state).ok()?;
+            if ce.content.via.is_empty() || (suggested_only && !ce.content.suggested) {
+                return None;
             }
+            let order = valid_space_child_order(ce.content.order.as_deref()).map(ToOwned::to_owned);
+            Some((order, idx, ce.state_key, ce.content.via))
         })
+        .collect();
+
+    children.sort_by(|(ord_a, idx_a, ..), (ord_b, idx_b, ..)| {
+        ord_a
+            .is_none()
+            .cmp(&ord_b.is_none())
+            .then_with(|| ord_a.cmp(ord_b))
+            .then_with(|| idx_a.cmp(idx_b))
+    });
+
+    children
+        .into_iter()
+        .map(|(_, _, room_id, via)| (room_id, via))
         .collect()
 }
 
-async fn cache_insert(
-    current_room: &RoomId,
-    child: SpaceHierarchyChildSummary,
-    suggested_only: bool,
-) {
+async fn cache_insert(child: SpaceHierarchyChildSummary, suggested_only: bool) {
     let SpaceHierarchyChildSummary {
         canonical_alias,
         name,
@@ -494,11 +570,18 @@ async fn cache_insert(
         encryption,
     } = child;
 
-    // Compute children_state before acquiring the lock so the MutexGuard is
-    // never held across the `.await`.
-    let children_state = get_stripped_space_child_events(&room_id, suggested_only)
-        .await
-        .unwrap_or_default();
+    // A remote SpaceHierarchyChildSummary omits children_state. For child
+    // subspaces we don't host locally, avoid caching an empty children_state so
+    // visiting the subspace fetches its full hierarchy over federation.
+    let children_state = if room_type.as_ref() == Some(&RoomType::Space) {
+        let Ok(children_state) = get_stripped_space_child_events(&room_id, suggested_only).await
+        else {
+            return;
+        };
+        children_state
+    } else {
+        Vec::new()
+    };
 
     let summary = SpaceHierarchyParentSummary {
         canonical_alias,
@@ -519,7 +602,7 @@ async fn cache_insert(
 
     if let Ok(mut cache) = ROOM_ID_SPACE_CHUNK_CACHE.lock() {
         cache.insert(
-            (current_room.to_owned(), suggested_only),
+            (room_id, suggested_only),
             Some(CachedSpaceHierarchySummary { summary }),
         );
     }
@@ -529,39 +612,7 @@ async fn cache_insert(
 // palpo-client-api types
 impl From<CachedSpaceHierarchySummary> for SpaceHierarchyRoomsChunk {
     fn from(value: CachedSpaceHierarchySummary) -> Self {
-        let SpaceHierarchyParentSummary {
-            canonical_alias,
-            name,
-            num_joined_members,
-            room_id,
-            topic,
-            world_readable,
-            guest_can_join,
-            avatar_url,
-            join_rule,
-            room_type,
-            children_state,
-            encryption,
-            room_version,
-            allowed_room_ids,
-        } = value.summary;
-
-        Self {
-            canonical_alias,
-            name,
-            num_joined_members,
-            room_id,
-            topic,
-            world_readable,
-            guest_can_join,
-            avatar_url,
-            join_rule,
-            room_type,
-            children_state,
-            encryption,
-            room_version,
-            allowed_room_ids,
-        }
+        summary_to_chunk(value.summary)
     }
 }
 
