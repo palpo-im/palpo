@@ -1100,35 +1100,39 @@ pub async fn user_can_redact(
     room_id: &RoomId,
     federation: bool,
 ) -> AppResult<bool> {
-    let redacting_event = timeline::get_pdu(redacts).await;
+    let redacting_event = match timeline::get_pdu(redacts).await {
+        Ok(pdu) => Some(pdu),
+        Err(e) if e.is_not_found() => None,
+        Err(e) => return Err(e),
+    };
 
-    if redacting_event
-        .as_ref()
-        .is_ok_and(|pdu| pdu.event_ty == TimelineEventType::RoomCreate)
-    {
-        return Err(MatrixError::forbidden(
-            "Redacting m.room.create is not safe, forbidding.",
-            None,
-        )
-        .into());
-    }
+    if let Some(pdu) = &redacting_event {
+        if pdu.room_id != room_id {
+            return Ok(false);
+        }
 
-    if redacting_event
-        .as_ref()
-        .is_ok_and(|pdu| pdu.event_ty == TimelineEventType::RoomServerAcl)
-    {
-        return Err(MatrixError::forbidden(
-            "Redacting m.room.server_acl will result in the room being inaccessible for \
+        if pdu.event_ty == TimelineEventType::RoomCreate {
+            return Err(MatrixError::forbidden(
+                "Redacting m.room.create is not safe, forbidding.",
+                None,
+            )
+            .into());
+        }
+
+        if pdu.event_ty == TimelineEventType::RoomServerAcl {
+            return Err(MatrixError::forbidden(
+                "Redacting m.room.server_acl will result in the room being inaccessible for \
     			 everyone (empty allow key), forbidding.",
-            None,
-        )
-        .into());
+                None,
+            )
+            .into());
+        }
     }
 
     if let Ok(power_levels) = super::get_power_levels(room_id).await {
         Ok(power_levels.user_can_redact_event_of_other(sender)
             || power_levels.user_can_redact_own_event(sender)
-                && if let Ok(redacting_event) = redacting_event {
+                && if let Some(redacting_event) = redacting_event {
                     if federation {
                         redacting_event.sender.server_name() == sender.server_name()
                     } else {
@@ -1139,13 +1143,19 @@ pub async fn user_can_redact(
                 })
     } else {
         // Falling back on m.room.create to judge power level
-        if let Ok(room_create) =
-            super::get_state(room_id, &StateEventType::RoomCreate, "", None).await
-        {
-            Ok(room_create.sender == sender
-                || redacting_event
-                    .as_ref()
-                    .is_ok_and(|redacting_event| redacting_event.sender == sender))
+        if let Ok(room_create) = super::get_create(room_id).await {
+            let is_creator = room_create
+                .creators()
+                .map(|creators| creators.contains(sender))
+                .unwrap_or_else(|_| room_create.sender == sender);
+            Ok(is_creator
+                || redacting_event.as_ref().is_some_and(|redacting_event| {
+                    if federation {
+                        redacting_event.sender.server_name() == sender.server_name()
+                    } else {
+                        redacting_event.sender == sender
+                    }
+                }))
         } else {
             Err(AppError::public(
                 "No m.room.power_levels or m.room.create events in database for room",
