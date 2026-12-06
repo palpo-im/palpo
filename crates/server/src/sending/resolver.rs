@@ -492,6 +492,57 @@ mod tests {
         assert_eq!(response.text().await.unwrap(), "{\"srv\":\"wired\"}");
         http_server.await.unwrap();
 
+        // Non-federation restricted clients (.well-known discovery and push gateways) must NOT
+        // inherit federation SRV overrides from TLS_NAME_OVERRIDE.
+        let non_fed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let non_fed_addr = non_fed_listener.local_addr().unwrap();
+        let non_fed_hits = Arc::new(AtomicUsize::new(0));
+        let non_fed_hits_bg = non_fed_hits.clone();
+        let non_fed_task = tokio::spawn(async move {
+            while let Ok((socket, _)) = non_fed_listener.accept().await {
+                non_fed_hits_bg.fetch_add(1, Ordering::SeqCst);
+                drop(socket);
+            }
+        });
+        {
+            let mut guard = TLS_NAME_OVERRIDE.write().unwrap();
+            guard.insert(
+                LIVE_HTTP_HOST.to_owned(),
+                (vec![IpAddr::V4(Ipv4Addr::LOCALHOST)], non_fed_addr.port()),
+            );
+        }
+        let empty_cfg = config_with_denylist(vec![]);
+        let wk_client = crate::sending::build_well_known_client(&empty_cfg);
+        let push_client = crate::sending::build_push_gateway_client(&empty_cfg);
+        assert!(
+            wk_client
+                .get(format!(
+                    "http://{LIVE_HTTP_HOST}:{}/.well-known/matrix/server",
+                    non_fed_addr.port()
+                ))
+                .send()
+                .await
+                .is_err(),
+            "well_known_client must not route discovery lookups through federation SRV overrides"
+        );
+        assert!(
+            push_client
+                .post(format!(
+                    "http://{LIVE_HTTP_HOST}:{}/_matrix/push/v1/notify",
+                    non_fed_addr.port()
+                ))
+                .send()
+                .await
+                .is_err(),
+            "push_gateway_client must not route push deliveries through federation SRV overrides"
+        );
+        assert_eq!(
+            non_fed_hits.load(Ordering::SeqCst),
+            0,
+            "neither well-known discovery nor push gateway clients may open SRV target sockets"
+        );
+        non_fed_task.abort();
+
         // Verify TLS ClientHello carries SNI == LIVE_SNI_HOST when connecting to overridden IP.
         let tls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let tls_addr = tls_listener.local_addr().unwrap();

@@ -1,5 +1,5 @@
 use std::fmt::Debug;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -26,7 +26,7 @@ use crate::data::schema::*;
 use crate::data::sending::{DbOutgoingRequest, NewDbOutgoingRequest};
 use crate::data::{connect, diesel_exists};
 use crate::room::timeline;
-use crate::{AppError, AppResult, GetUrlOrigin, ServerConfig, config, data, utils};
+use crate::{AppError, AppResult, GetUrlOrigin, ServerConfig, TlsNameMap, config, data, utils};
 
 mod dest;
 pub use dest::*;
@@ -191,8 +191,11 @@ pub fn default_client() -> reqwest::Client {
 fn restricted_client_builder(
     config: &ServerConfig,
     max_redirects: usize,
+    tls_name_override: Option<Arc<RwLock<TlsNameMap>>>,
 ) -> AppResult<reqwest::ClientBuilder> {
     crate::config::validate_restricted_outbound_proxy(config.proxy.as_ref())?;
+    let tls_name_override =
+        tls_name_override.unwrap_or_else(|| Arc::new(RwLock::new(TlsNameMap::new())));
     let denied: Arc<[ipaddress::IPAddress]> =
         crate::config::parse_cidr_range_denylist(&config.ip_range_denylist)
             .map_err(|e| AppError::internal(format!("invalid CIDR range in config: {e}")))?
@@ -204,7 +207,7 @@ fn restricted_client_builder(
             denied.clone(),
         ))
         .dns_resolver(Arc::new(resolver::Resolver::new_with_denied_cidrs(
-            crate::TLS_NAME_OVERRIDE.clone(),
+            tls_name_override,
             denied,
         ))))
 }
@@ -217,7 +220,7 @@ pub(crate) fn build_federation_client(conf: &ServerConfig) -> ClientWithMiddlewa
         )
         .build_with_max_retries(conf.http_client.federation_retries);
 
-    let client = restricted_client_builder(conf, 10)
+    let client = restricted_client_builder(conf, 10, Some(crate::TLS_NAME_OVERRIDE.clone()))
         .expect("build reqwest client failed")
         .timeout(Duration::from_secs(2 * 60))
         .build()
@@ -227,16 +230,18 @@ pub(crate) fn build_federation_client(conf: &ServerConfig) -> ClientWithMiddlewa
         .build()
 }
 
+pub(crate) fn build_well_known_client(conf: &ServerConfig) -> reqwest::Client {
+    restricted_client_builder(conf, 10, None)
+        .expect("failed to configure discovery client")
+        .build()
+        .expect("failed to build discovery client")
+}
+
 /// Federation discovery must have the same destination boundaries as federation traffic.
 pub fn well_known_client() -> reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT
-        .get_or_init(|| {
-            restricted_client_builder(crate::config::get(), 10)
-                .expect("failed to configure discovery client")
-                .build()
-                .expect("failed to build discovery client")
-        })
+        .get_or_init(|| build_well_known_client(crate::config::get()))
         .clone()
 }
 
@@ -246,6 +251,14 @@ pub fn federation_client() -> ClientWithMiddleware {
     FEDERATION_CLIENT
         .get_or_init(|| build_federation_client(crate::config::get()))
         .clone()
+}
+
+pub(crate) fn build_push_gateway_client(conf: &ServerConfig) -> reqwest::Client {
+    restricted_client_builder(conf, 2, None)
+        .expect("failed to configure push gateway client")
+        .timeout(Duration::from_secs(60))
+        .build()
+        .expect("failed to build push gateway client")
 }
 
 /// Returns a client for outbound HTTP requests targeted by user-supplied
@@ -258,14 +271,7 @@ pub fn federation_client() -> ClientWithMiddleware {
 pub fn push_gateway_client() -> reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT
-        .get_or_init(|| {
-            let conf = crate::config::get();
-            restricted_client_builder(conf, 2)
-                .expect("failed to configure push gateway client")
-                .timeout(Duration::from_secs(60))
-                .build()
-                .expect("failed to build push gateway client")
-        })
+        .get_or_init(|| build_push_gateway_client(crate::config::get()))
         .clone()
 }
 
