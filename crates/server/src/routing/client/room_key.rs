@@ -1,14 +1,11 @@
 use std::collections::BTreeMap;
 
-use diesel::prelude::*;
-use horme::{OptionalExtension as _, RunQueryDsl};
 use salvo::oapi::extract::*;
 use salvo::prelude::*;
 
 use crate::core::client::backup::*;
 use crate::core::serde::RawJson;
-use crate::data::schema::*;
-use crate::data::user::key_backup::{self, DbRoomKey, DbRoomKeysVersion};
+use crate::data::user::key_backup::{self, ActiveBackupVersionSnapshot};
 use crate::{AuthArgs, DepotExt, EmptyResult, JsonResult, MatrixError, empty_ok, hoops, json_ok};
 
 pub fn authed_router() -> Router {
@@ -55,14 +52,9 @@ async fn get_keys(
 ) -> JsonResult<KeysResBody> {
     let authed = depot.authed_info()?;
     let version = version.into_inner();
-    key_backup::get_room_keys_version(authed.user_id(), version)
+    let keys = key_backup::get_all_keys_snapshot(authed.user_id(), version)
         .await?
         .ok_or(MatrixError::not_found("Unknown backup version"))?;
-    let keys = e2e_room_keys::table
-        .filter(e2e_room_keys::user_id.eq(authed.user_id()))
-        .filter(e2e_room_keys::version.eq(version))
-        .load::<DbRoomKey>(&mut crate::data::db())
-        .await?;
     let mut rooms = BTreeMap::<_, RoomKeyBackup>::new();
     for key in keys {
         rooms
@@ -90,18 +82,13 @@ async fn get_keys_for_room(
     // An existing backup with no sessions for this room is a successful empty
     // read, not a missing backup. In particular, invites to a fresh encrypted
     // room must not require sending a first message just to create a session.
-    key_backup::get_room_keys_version(authed.user_id(), args.version)
-        .await?
-        .ok_or(MatrixError::not_found("Unknown backup version"))?;
-    let sessions = e2e_room_keys::table
-        .filter(e2e_room_keys::user_id.eq(authed.user_id()))
-        .filter(e2e_room_keys::version.eq(args.version))
-        .filter(e2e_room_keys::room_id.eq(&args.room_id))
-        .load::<DbRoomKey>(&mut crate::data::db())
-        .await?
-        .into_iter()
-        .map(|key| (key.session_id.clone(), key.into()))
-        .collect();
+    let sessions =
+        key_backup::get_room_keys_snapshot(authed.user_id(), args.version, &args.room_id)
+            .await?
+            .ok_or(MatrixError::not_found("Unknown backup version"))?
+            .into_iter()
+            .map(|key| (key.session_id.clone(), key.into()))
+            .collect();
     json_ok(KeysForRoomResBody::new(sessions))
 }
 /// #GET /_matrix/client/r0/room_keys/keys/{room_id}/{session_id}
@@ -113,19 +100,17 @@ async fn get_session_keys(
     depot: &mut Depot,
 ) -> JsonResult<KeyBackupData> {
     let authed = depot.authed_info()?;
-    let key_backup_data = e2e_room_keys::table
-        .filter(e2e_room_keys::user_id.eq(authed.user_id()))
-        .filter(e2e_room_keys::version.eq(args.version))
-        .filter(e2e_room_keys::room_id.eq(&args.room_id))
-        .filter(e2e_room_keys::session_id.eq(&args.session_id))
-        // .select(e2e_room_keys::session_data)
-        .first::<DbRoomKey>(&mut crate::data::db())
-        .await
-        .optional()?
-        .ok_or(MatrixError::not_found(
-            "Backup key not found for this user's session.",
-        ))?
-        .into();
+    let key_backup_data = key_backup::get_session_key_snapshot(
+        authed.user_id(),
+        args.version,
+        &args.room_id,
+        &args.session_id,
+    )
+    .await?
+    .ok_or(MatrixError::not_found(
+        "Backup key not found for this user's session.",
+    ))?
+    .into();
 
     json_ok(key_backup_data)
 }
@@ -215,15 +200,19 @@ async fn get_version(
 ) -> JsonResult<VersionResBody> {
     let authed = depot.authed_info()?;
     let version = version.into_inner();
-    let algorithm = key_backup::get_room_keys_version(authed.user_id(), version)
+    let ActiveBackupVersionSnapshot {
+        version,
+        algorithm,
+        count,
+        etag,
+    } = key_backup::get_active_backup_version_snapshot(authed.user_id(), Some(version))
         .await?
-        .ok_or(MatrixError::not_found("Key backup does not exist."))?
-        .algorithm;
+        .ok_or(MatrixError::not_found("Key backup does not exist."))?;
 
     json_ok(VersionResBody {
         algorithm: serde_json::from_value(algorithm)?,
-        count: (key_backup::count_keys(authed.user_id(), version).await? as u32).into(),
-        etag: key_backup::get_etag(authed.user_id(), version).await?,
+        count,
+        etag,
         version: version.to_string(),
     })
 }
@@ -277,16 +266,19 @@ async fn update_version(
 async fn latest_version(_aa: AuthArgs, depot: &mut Depot) -> JsonResult<VersionResBody> {
     let authed = depot.authed_info()?;
 
-    let DbRoomKeysVersion {
-        version, algorithm, ..
-    } = key_backup::get_latest_room_keys_version(authed.user_id())
+    let ActiveBackupVersionSnapshot {
+        version,
+        algorithm,
+        count,
+        etag,
+    } = key_backup::get_active_backup_version_snapshot(authed.user_id(), None)
         .await?
         .ok_or(MatrixError::not_found("Key backup does not exist."))?;
 
     json_ok(VersionResBody {
         algorithm: serde_json::from_value(algorithm)?,
-        count: (key_backup::count_keys(authed.user_id(), version).await? as u32).into(),
-        etag: key_backup::get_etag(authed.user_id(), version).await?,
+        count,
+        etag,
         version: version.to_string(),
     })
 }

@@ -235,6 +235,7 @@ jobs:
             server_key::notary_tests::review_notary_routes_verify_attestations_and_separate_request_from_event_keys
             server_key::history_capacity_tests::review_verified_history_capacity_and_snapshot_restore
             sending::tests::federation_send_with_one_permit_makes_progress_and_returns_permits
+            routing::client::key::key_upload_review_tests::review_key_upload_ownership_sig_hygiene_and_backup_version_atomicity
             user::pusher::tests::review_rejected_gateway_keys_only_remove_matching_pusher
             sending::delivery_tests::http_push_retries_failed_gateway_without_acknowledging_queue
             sending::guard::tests::review_sender_survives_ack_failure_and_recovers_startup_failure

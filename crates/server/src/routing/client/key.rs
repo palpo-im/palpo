@@ -1,15 +1,20 @@
 mod device_signing;
 mod signature;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use salvo::oapi::extract::*;
 use salvo::prelude::*;
 
+use crate::core::DeviceKeyAlgorithm;
 use crate::core::client::key::{
     ClaimKeysReqBody, ClaimKeysResBody, KeyChangesReqArgs, KeyChangesResBody, KeysReqBody,
     KeysResBody, UploadKeysReqBody, UploadKeysResBody,
 };
+use crate::core::encryption::DeviceKeys;
+use crate::core::identifiers::{DeviceId, DeviceKeyId, UserId};
+use crate::core::serde::{Base64, CanonicalJsonObject, JsonValue};
+use crate::core::signatures::{self, PublicKeyMap, PublicKeySet};
 use crate::event::BatchToken;
 use crate::user::key;
 use crate::{AuthArgs, CjsonResult, DepotExt, JsonResult, cjson_ok, data, json_ok};
@@ -62,7 +67,7 @@ async fn query_keys(
 /// Publish end-to-end encryption keys for the sender device.
 ///
 /// - Adds one time keys
-/// - If there are no device keys yet: Adds device keys (TODO: merge with existing keys?)
+/// - Validates ownership and signatures of uploaded device keys before mutating state
 #[endpoint]
 async fn upload_keys(
     _aa: AuthArgs,
@@ -70,6 +75,8 @@ async fn upload_keys(
     depot: &mut Depot,
 ) -> JsonResult<UploadKeysResBody> {
     let authed = depot.authed_info()?;
+    let user_id = authed.user_id();
+    let device_id = authed.require_device_id()?;
 
     let mut fallback_algorithms = HashSet::new();
     for key_id in body.fallback_keys.keys() {
@@ -81,38 +88,167 @@ async fn upload_keys(
         }
     }
 
+    if let Some(device_keys) = &body.device_keys {
+        validate_uploaded_device_keys(user_id, device_id, device_keys).await?;
+    }
+
     for (key_id, one_time_key) in &body.one_time_keys {
-        crate::user::add_one_time_key(
-            authed.user_id(),
-            authed.require_device_id()?,
-            key_id,
-            one_time_key,
-        )
-        .await?;
+        crate::user::add_one_time_key(user_id, device_id, key_id, one_time_key).await?;
     }
 
     if let Some(device_keys) = &body.device_keys {
-        crate::user::add_device_keys(authed.user_id(), authed.require_device_id()?, device_keys)
-            .await?;
+        crate::user::add_device_keys(user_id, device_id, device_keys).await?;
     }
 
     for (key_id, fallback_key) in &body.fallback_keys {
-        crate::user::add_fallback_key(
-            authed.user_id(),
-            authed.require_device_id()?,
-            key_id,
-            fallback_key,
-        )
-        .await?;
+        crate::user::add_fallback_key(user_id, device_id, key_id, fallback_key).await?;
     }
 
     json_ok(UploadKeysResBody {
-        one_time_key_counts: data::user::count_one_time_keys(
-            authed.user_id(),
-            authed.require_device_id()?,
-        )
-        .await?,
+        one_time_key_counts: data::user::count_one_time_keys(user_id, device_id).await?,
     })
+}
+
+async fn validate_uploaded_device_keys(
+    user_id: &UserId,
+    device_id: &DeviceId,
+    device_keys: &DeviceKeys,
+) -> crate::AppResult<()> {
+    if device_keys.user_id != user_id {
+        return Err(crate::MatrixError::invalid_param(
+            "Device keys user_id does not match the authenticated user.",
+        )
+        .into());
+    }
+    if device_keys.device_id != device_id {
+        return Err(crate::MatrixError::invalid_param(
+            "Device keys device_id does not match the authenticated device.",
+        )
+        .into());
+    }
+
+    for (key_id, public_key) in &device_keys.keys {
+        if key_id.key_name() != device_id {
+            return Err(crate::MatrixError::invalid_param(
+                "Device key ID does not match the authenticated device.",
+            )
+            .into());
+        }
+        let _: Base64 = Base64::parse(public_key).map_err(|_| {
+            crate::MatrixError::invalid_param("Device key contained an invalid public key.")
+        })?;
+    }
+
+    if device_keys.keys.is_empty() && device_keys.signatures.is_empty() {
+        return Ok(());
+    }
+
+    if device_keys
+        .signatures
+        .keys()
+        .any(|signer| signer != user_id)
+    {
+        return Err(crate::MatrixError::invalid_param(
+            "Device keys may only contain signatures from the authenticated user.",
+        )
+        .into());
+    }
+
+    let ed25519_key_id = DeviceKeyId::from_parts(DeviceKeyAlgorithm::Ed25519, device_id);
+    let ed25519_pub_key = device_keys.keys.get(&ed25519_key_id).ok_or_else(|| {
+        crate::MatrixError::invalid_param("Device keys must include an ed25519 identity key.")
+    })?;
+    let user_sigs = device_keys.signatures.get(user_id).ok_or_else(|| {
+        crate::MatrixError::invalid_param("Device keys must be signed by the authenticated user.")
+    })?;
+    if !user_sigs.contains_key(&ed25519_key_id) {
+        return Err(crate::MatrixError::invalid_param(
+            "Device keys must include an ed25519 self-signature.",
+        )
+        .into());
+    }
+
+    let raw_value = serde_json::to_value(device_keys)?;
+    verify_single_device_key_signature(&raw_value, user_id, &ed25519_key_id, ed25519_pub_key)?;
+
+    if user_sigs.len() > 1 {
+        let mut cross_signing_pubs = BTreeMap::<String, String>::new();
+        if let Some(ssk) = crate::user::get_self_signing_key(user_id).await? {
+            for (k, v) in ssk.keys {
+                cross_signing_pubs.insert(k.to_string(), v);
+            }
+        }
+        if let Some(msk) = crate::user::get_master_key(user_id).await? {
+            for (k, v) in msk.keys {
+                cross_signing_pubs.insert(k.to_string(), v);
+            }
+        }
+
+        for sig_key_id in user_sigs.keys() {
+            if sig_key_id == &ed25519_key_id {
+                continue;
+            }
+            let pub_key = if sig_key_id.algorithm() == DeviceKeyAlgorithm::Ed25519
+                && let Some(dev_pub) = device_keys.keys.get(sig_key_id)
+            {
+                dev_pub.as_str()
+            } else if let Some(cs_pub) = cross_signing_pubs.get(sig_key_id.as_str()) {
+                cs_pub.as_str()
+            } else {
+                return Err(crate::MatrixError::invalid_param(
+                    "Unknown signing key in uploaded device keys.",
+                )
+                .into());
+            };
+            verify_single_device_key_signature(&raw_value, user_id, sig_key_id, pub_key)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn verify_single_device_key_signature(
+    raw_value: &JsonValue,
+    user_id: &UserId,
+    key_id: &DeviceKeyId,
+    public_key: &str,
+) -> crate::AppResult<()> {
+    let mut value = raw_value.clone();
+    let object = value
+        .as_object_mut()
+        .ok_or_else(|| crate::MatrixError::invalid_param("Invalid device keys object."))?;
+    let sig_value = object
+        .get("signatures")
+        .and_then(JsonValue::as_object)
+        .and_then(|sigs| sigs.get(user_id.as_str()))
+        .and_then(JsonValue::as_object)
+        .and_then(|user_sigs| user_sigs.get(key_id.as_str()))
+        .cloned()
+        .ok_or_else(|| crate::MatrixError::invalid_param("Missing device key signature."))?;
+
+    let mut single_user_sigs = serde_json::Map::new();
+    single_user_sigs.insert(key_id.to_string(), sig_value);
+    let mut signatures = serde_json::Map::new();
+    signatures.insert(user_id.to_string(), JsonValue::Object(single_user_sigs));
+    object.insert("signatures".to_owned(), JsonValue::Object(signatures));
+
+    let canonical: CanonicalJsonObject = serde_json::from_value(value).map_err(|_| {
+        crate::MatrixError::invalid_param("Invalid canonical JSON in uploaded device keys.")
+    })?;
+
+    let mut public_keys = PublicKeySet::new();
+    public_keys.insert(
+        key_id.to_string(),
+        Base64::parse(public_key).map_err(|_| {
+            crate::MatrixError::invalid_param("Invalid public key in uploaded device keys.")
+        })?,
+    );
+    let mut public_key_map = PublicKeyMap::new();
+    public_key_map.insert(user_id.to_string(), public_keys);
+    signatures::verify_json(&public_key_map, &canonical).map_err(|_| {
+        crate::MatrixError::invalid_param("Invalid signature on uploaded device keys.")
+    })?;
+    Ok(())
 }
 
 /// #GET /_matrix/client/v3/keys/changes
@@ -394,3 +530,7 @@ mod fallback_tests {
 #[cfg(test)]
 #[path = "key_changes_tests.rs"]
 mod key_changes_tests;
+
+#[cfg(test)]
+#[path = "key_upload_review_tests.rs"]
+mod key_upload_review_tests;

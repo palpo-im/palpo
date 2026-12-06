@@ -1,11 +1,12 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use diesel::prelude::*;
 use horme::{OptionalExtension as _, RunQueryDsl};
 
 use crate::core::encryption::{CrossSigningKey, DeviceKeys, OneTimeKey};
 use crate::core::identifiers::*;
-use crate::core::serde::JsonValue;
+use crate::core::serde::{CanonicalJsonObject, JsonValue};
+use crate::core::signatures::to_canonical_json_string_for_signing;
 use crate::core::{DeviceKeyAlgorithm, Seqnum, UnixMillis};
 use crate::schema::*;
 use crate::{DataResult, connect};
@@ -156,27 +157,146 @@ pub async fn count_one_time_keys(
     ))
 }
 
+async fn lock_user_key_material(
+    conn: &mut diesel_async::AsyncPgConnection,
+    user_id: &UserId,
+) -> DataResult<()> {
+    diesel::sql_query("SELECT pg_advisory_xact_lock(hashtextextended($1, 7141319))")
+        .bind::<diesel::sql_types::Text, _>(user_id.as_str())
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+fn signable_canonical_json(value: &JsonValue) -> DataResult<String> {
+    let object = serde_json::from_value::<CanonicalJsonObject>(value.clone())?;
+    to_canonical_json_string_for_signing(&object)
+        .map_err(|e| crate::DataError::internal(e.to_string()))
+}
+
 pub async fn add_device_keys(
     user_id: &UserId,
     device_id: &DeviceId,
     device_keys: &DeviceKeys,
 ) -> DataResult<()> {
+    if device_keys.user_id != user_id {
+        return Err(crate::core::MatrixError::invalid_param(
+            "Device keys user_id does not match the authenticated user.",
+        )
+        .into());
+    }
+    if device_keys.device_id != device_id {
+        return Err(crate::core::MatrixError::invalid_param(
+            "Device keys device_id does not match the authenticated device.",
+        )
+        .into());
+    }
+    for key_id in device_keys.keys.keys() {
+        if key_id.key_name() != device_id {
+            return Err(crate::core::MatrixError::invalid_param(
+                "Device key ID does not match the authenticated device.",
+            )
+            .into());
+        }
+    }
+
+    let new_key_data = serde_json::to_value(device_keys)?;
+    let new_signable = signable_canonical_json(&new_key_data)?;
     let new_device_key = NewDbDeviceKey {
         user_id: user_id.to_owned(),
         device_id: device_id.to_owned(),
         stream_id: 0,
         display_name: device_keys.unsigned.device_display_name.clone(),
-        key_data: serde_json::to_value(device_keys).unwrap(),
+        key_data: new_key_data,
         created_at: UnixMillis::now(),
     };
-    diesel::insert_into(e2e_device_keys::table)
-        .values(&new_device_key)
-        .on_conflict((e2e_device_keys::user_id, e2e_device_keys::device_id))
-        .do_update()
-        .set(&new_device_key)
-        .execute(&mut crate::db())
-        .await?;
-    Ok(())
+
+    connect()
+        .transaction::<_, crate::DataError, _>(async |conn| {
+            lock_user_key_material(conn, user_id).await?;
+            let existing_value = e2e_device_keys::table
+                .filter(e2e_device_keys::user_id.eq(user_id))
+                .filter(e2e_device_keys::device_id.eq(device_id))
+                .select(e2e_device_keys::key_data)
+                .first::<JsonValue>(conn)
+                .await
+                .optional()?;
+
+            match existing_value {
+                Some(existing_value) => {
+                    let same_signable = signable_canonical_json(&existing_value).ok().as_deref()
+                        == Some(new_signable.as_str());
+                    if !same_signable {
+                        diesel::delete(
+                            e2e_cross_signing_sigs::table
+                                .filter(e2e_cross_signing_sigs::target_user_id.eq(user_id))
+                                .filter(e2e_cross_signing_sigs::target_device_id.eq(device_id)),
+                        )
+                        .execute(conn)
+                        .await?;
+
+                        if let Ok(existing_keys) =
+                            serde_json::from_value::<DeviceKeys>(existing_value)
+                        {
+                            let superseded_origins: Vec<OwnedDeviceKeyId> = existing_keys
+                                .keys
+                                .into_iter()
+                                .filter(|(key_id, pub_key)| {
+                                    device_keys.keys.get(key_id) != Some(pub_key)
+                                })
+                                .map(|(key_id, _)| key_id)
+                                .collect();
+                            if !superseded_origins.is_empty() {
+                                diesel::delete(
+                                    e2e_cross_signing_sigs::table
+                                        .filter(e2e_cross_signing_sigs::origin_user_id.eq(user_id))
+                                        .filter(
+                                            e2e_cross_signing_sigs::origin_key_id
+                                                .eq_any(&superseded_origins),
+                                        ),
+                                )
+                                .execute(conn)
+                                .await?;
+                            }
+                        }
+                    }
+                }
+                None => {
+                    diesel::delete(
+                        e2e_cross_signing_sigs::table
+                            .filter(e2e_cross_signing_sigs::target_user_id.eq(user_id))
+                            .filter(e2e_cross_signing_sigs::target_device_id.eq(device_id)),
+                    )
+                    .execute(conn)
+                    .await?;
+
+                    let mut fresh_origins: Vec<OwnedDeviceKeyId> =
+                        device_keys.keys.keys().cloned().collect();
+                    let default_ed25519 =
+                        DeviceKeyId::from_parts(DeviceKeyAlgorithm::Ed25519, device_id);
+                    if !fresh_origins.contains(&default_ed25519) {
+                        fresh_origins.push(default_ed25519);
+                    }
+                    diesel::delete(
+                        e2e_cross_signing_sigs::table
+                            .filter(e2e_cross_signing_sigs::origin_user_id.eq(user_id))
+                            .filter(e2e_cross_signing_sigs::origin_key_id.eq_any(&fresh_origins)),
+                    )
+                    .execute(conn)
+                    .await?;
+                }
+            }
+
+            diesel::insert_into(e2e_device_keys::table)
+                .values(&new_device_key)
+                .on_conflict((e2e_device_keys::user_id, e2e_device_keys::device_id))
+                .do_update()
+                .set(&new_device_key)
+                .execute(conn)
+                .await?;
+            Ok(())
+        })
+        .await
 }
 
 pub async fn get_device_keys(
@@ -207,28 +327,43 @@ pub async fn get_device_keys_and_sigs(
     user_id: &UserId,
     device_id: &DeviceId,
 ) -> DataResult<Option<DeviceKeys>> {
-    let Some(mut device_keys) = get_device_keys(user_id, device_id).await? else {
-        return Ok(None);
-    };
-    let signatures = e2e_cross_signing_sigs::table
-        .filter(e2e_cross_signing_sigs::origin_user_id.eq(user_id))
-        .filter(e2e_cross_signing_sigs::target_user_id.eq(user_id))
-        .filter(e2e_cross_signing_sigs::target_device_id.eq(device_id))
-        .load::<DbCrossSignature>(&mut crate::db())
-        .await?;
-    for DbCrossSignature {
-        origin_key_id,
-        signature,
-        ..
-    } in signatures
-    {
-        device_keys
-            .signatures
-            .entry(user_id.to_owned())
-            .or_default()
-            .insert(origin_key_id, signature);
-    }
-    Ok(Some(device_keys))
+    connect()
+        .build_transaction()
+        .read_only()
+        .repeatable_read()
+        .run::<_, crate::DataError, _>(async |conn| {
+            let Some(raw) = e2e_device_keys::table
+                .filter(e2e_device_keys::user_id.eq(user_id))
+                .filter(e2e_device_keys::device_id.eq(device_id))
+                .select(e2e_device_keys::key_data)
+                .first::<JsonValue>(conn)
+                .await
+                .optional()?
+            else {
+                return Ok(None);
+            };
+            let mut device_keys: DeviceKeys = serde_json::from_value(raw)?;
+            let signatures = e2e_cross_signing_sigs::table
+                .filter(e2e_cross_signing_sigs::origin_user_id.eq(user_id))
+                .filter(e2e_cross_signing_sigs::target_user_id.eq(user_id))
+                .filter(e2e_cross_signing_sigs::target_device_id.eq(device_id))
+                .load::<DbCrossSignature>(conn)
+                .await?;
+            for DbCrossSignature {
+                origin_key_id,
+                signature,
+                ..
+            } in signatures
+            {
+                device_keys
+                    .signatures
+                    .entry(user_id.to_owned())
+                    .or_default()
+                    .insert(origin_key_id, signature);
+            }
+            Ok(Some(device_keys))
+        })
+        .await
 }
 
 pub async fn delete_device_key_material(user_id: &UserId, device_id: &DeviceId) -> DataResult<()> {
@@ -432,55 +567,225 @@ pub async fn get_cross_signing_key_and_sigs<F>(
 where
     F: Fn(&UserId) -> bool,
 {
-    let Some(key_data) = get_cross_signing_key(user_id, key_type).await? else {
+    let loaded = connect()
+        .build_transaction()
+        .read_only()
+        .repeatable_read()
+        .run::<_, crate::DataError, _>(async |conn| {
+            let Some(key_data) = e2e_cross_signing_keys::table
+                .filter(e2e_cross_signing_keys::user_id.eq(user_id))
+                .filter(e2e_cross_signing_keys::key_type.eq(key_type))
+                .order_by(e2e_cross_signing_keys::id.desc())
+                .select(e2e_cross_signing_keys::key_data)
+                .first::<JsonValue>(conn)
+                .await
+                .optional()?
+            else {
+                return Ok(None);
+            };
+
+            let key = serde_json::from_value::<CrossSigningKey>(key_data)?;
+            let target_ids: Vec<OwnedDeviceId> = key
+                .keys
+                .keys()
+                .map(|target_key_id| OwnedDeviceId::from(target_key_id.key_name().as_str()))
+                .collect();
+            let signatures = if target_ids.is_empty() {
+                Vec::new()
+            } else {
+                e2e_cross_signing_sigs::table
+                    .filter(e2e_cross_signing_sigs::target_user_id.eq(user_id))
+                    .filter(e2e_cross_signing_sigs::target_device_id.eq_any(&target_ids))
+                    .load::<DbCrossSignature>(conn)
+                    .await?
+            };
+            Ok(Some((key, signatures)))
+        })
+        .await?;
+
+    let Some((mut key, signatures)) = loaded else {
         return Ok(None);
     };
-
-    let mut key = serde_json::from_value::<CrossSigningKey>(key_data)?;
-    for target_key_id in key.keys.keys() {
-        let signatures = e2e_cross_signing_sigs::table
-            .filter(e2e_cross_signing_sigs::target_user_id.eq(user_id))
-            .filter(
-                e2e_cross_signing_sigs::target_device_id
-                    .eq(OwnedDeviceId::from(target_key_id.key_name().as_str())),
-            )
-            .load::<DbCrossSignature>(&mut crate::db())
-            .await?;
-        for DbCrossSignature {
-            origin_user_id,
-            origin_key_id,
-            signature,
-            ..
-        } in signatures
-        {
-            if !allowed_signature_origin(&origin_user_id) {
-                continue;
-            }
-            key.signatures
-                .entry(origin_user_id)
-                .or_default()
-                .insert(origin_key_id, signature);
+    for DbCrossSignature {
+        origin_user_id,
+        origin_key_id,
+        signature,
+        ..
+    } in signatures
+    {
+        if !allowed_signature_origin(&origin_user_id) {
+            continue;
         }
+        key.signatures
+            .entry(origin_user_id)
+            .or_default()
+            .insert(origin_key_id, signature);
     }
 
     serde_json::to_value(key).map(Some).map_err(Into::into)
 }
 
-/// Insert a cross-signing key of the given kind.
+/// Insert or replace a cross-signing key of the given kind, pruning invalidated signatures.
 pub async fn add_cross_signing_key(
     user_id: &UserId,
     key_type: &str,
     key: &CrossSigningKey,
 ) -> DataResult<()> {
-    diesel::insert_into(e2e_cross_signing_keys::table)
-        .values(NewDbCrossSigningKey {
-            user_id: user_id.to_owned(),
-            key_type: key_type.to_owned(),
-            key_data: serde_json::to_value(key)?,
+    let new_key_data = serde_json::to_value(key)?;
+    let new_signable = signable_canonical_json(&new_key_data)?;
+
+    connect()
+        .transaction::<_, crate::DataError, _>(async |conn| {
+            lock_user_key_material(conn, user_id).await?;
+            let existing_rows = e2e_cross_signing_keys::table
+                .filter(e2e_cross_signing_keys::user_id.eq(user_id))
+                .filter(e2e_cross_signing_keys::key_type.eq(key_type))
+                .order_by(e2e_cross_signing_keys::id.desc())
+                .load::<DbCrossSigningKey>(conn)
+                .await?;
+
+            let latest_same = existing_rows
+                .first()
+                .and_then(|row| signable_canonical_json(&row.key_data).ok())
+                .as_deref()
+                == Some(new_signable.as_str());
+
+            if !existing_rows.is_empty() && !latest_same {
+                let mut superseded_targets = BTreeSet::<OwnedDeviceId>::new();
+                let mut superseded_origins = BTreeSet::<OwnedDeviceKeyId>::new();
+
+                for key_id in key.keys.keys() {
+                    superseded_targets.insert(OwnedDeviceId::from(key_id.key_name().as_str()));
+                }
+                for row in &existing_rows {
+                    if let Ok(old_key) =
+                        serde_json::from_value::<CrossSigningKey>(row.key_data.clone())
+                    {
+                        for (old_key_id, old_pub) in old_key.keys {
+                            superseded_targets
+                                .insert(OwnedDeviceId::from(old_key_id.key_name().as_str()));
+                            if key.keys.get(&old_key_id) != Some(&old_pub) {
+                                superseded_origins.insert(old_key_id);
+                            }
+                        }
+                    }
+                }
+
+                if key_type == "master" {
+                    let subordinate_rows = e2e_cross_signing_keys::table
+                        .filter(e2e_cross_signing_keys::user_id.eq(user_id))
+                        .filter(
+                            e2e_cross_signing_keys::key_type
+                                .eq_any(["self_signing", "user_signing"]),
+                        )
+                        .load::<DbCrossSigningKey>(conn)
+                        .await?;
+                    for sub_row in subordinate_rows {
+                        if let Ok(sub_key) =
+                            serde_json::from_value::<CrossSigningKey>(sub_row.key_data)
+                        {
+                            for (sub_key_id, _) in sub_key.keys {
+                                superseded_targets
+                                    .insert(OwnedDeviceId::from(sub_key_id.key_name().as_str()));
+                                superseded_origins.insert(sub_key_id);
+                            }
+                        }
+                    }
+                    diesel::delete(
+                        e2e_cross_signing_keys::table
+                            .filter(e2e_cross_signing_keys::user_id.eq(user_id))
+                            .filter(
+                                e2e_cross_signing_keys::key_type
+                                    .eq_any(["self_signing", "user_signing"]),
+                            ),
+                    )
+                    .execute(conn)
+                    .await?;
+                }
+
+                if !superseded_targets.is_empty() {
+                    let targets: Vec<OwnedDeviceId> = superseded_targets.into_iter().collect();
+                    diesel::delete(
+                        e2e_cross_signing_sigs::table
+                            .filter(e2e_cross_signing_sigs::target_user_id.eq(user_id))
+                            .filter(e2e_cross_signing_sigs::target_device_id.eq_any(&targets)),
+                    )
+                    .execute(conn)
+                    .await?;
+                }
+                if !superseded_origins.is_empty() {
+                    let origins: Vec<OwnedDeviceKeyId> =
+                        superseded_origins.iter().cloned().collect();
+                    diesel::delete(
+                        e2e_cross_signing_sigs::table
+                            .filter(e2e_cross_signing_sigs::origin_user_id.eq(user_id))
+                            .filter(e2e_cross_signing_sigs::origin_key_id.eq_any(&origins)),
+                    )
+                    .execute(conn)
+                    .await?;
+
+                    // Scrub superseded cross-signing signatures embedded inline in device key JSON.
+                    let devices = e2e_device_keys::table
+                        .filter(e2e_device_keys::user_id.eq(user_id))
+                        .select((e2e_device_keys::id, e2e_device_keys::key_data))
+                        .load::<(i64, JsonValue)>(conn)
+                        .await?;
+                    for (row_id, raw) in devices {
+                        let Ok(mut dev_keys) = serde_json::from_value::<DeviceKeys>(raw) else {
+                            continue;
+                        };
+                        let mut scrubbed = false;
+                        if let Some(user_sigs) = dev_keys.signatures.get_mut(user_id) {
+                            let before = user_sigs.len();
+                            user_sigs.retain(|k, _| !superseded_origins.contains(k));
+                            scrubbed = user_sigs.len() != before;
+                        }
+                        if scrubbed {
+                            diesel::update(e2e_device_keys::table.find(row_id))
+                                .set(e2e_device_keys::key_data.eq(serde_json::to_value(&dev_keys)?))
+                                .execute(conn)
+                                .await?;
+                        }
+                    }
+                }
+            }
+
+            if latest_same {
+                let latest_id = existing_rows[0].id;
+                diesel::update(e2e_cross_signing_keys::table.find(latest_id))
+                    .set(e2e_cross_signing_keys::key_data.eq(&new_key_data))
+                    .execute(conn)
+                    .await?;
+                if existing_rows.len() > 1 {
+                    let stale_ids: Vec<i64> =
+                        existing_rows.iter().skip(1).map(|row| row.id).collect();
+                    diesel::delete(
+                        e2e_cross_signing_keys::table
+                            .filter(e2e_cross_signing_keys::id.eq_any(&stale_ids)),
+                    )
+                    .execute(conn)
+                    .await?;
+                }
+            } else {
+                diesel::delete(
+                    e2e_cross_signing_keys::table
+                        .filter(e2e_cross_signing_keys::user_id.eq(user_id))
+                        .filter(e2e_cross_signing_keys::key_type.eq(key_type)),
+                )
+                .execute(conn)
+                .await?;
+                diesel::insert_into(e2e_cross_signing_keys::table)
+                    .values(NewDbCrossSigningKey {
+                        user_id: user_id.to_owned(),
+                        key_type: key_type.to_owned(),
+                        key_data: new_key_data,
+                    })
+                    .execute(conn)
+                    .await?;
+            }
+            Ok(())
         })
-        .execute(&mut crate::db())
-        .await?;
-    Ok(())
+        .await
 }
 
 /// Store a validated cross-signing signature idempotently across recovery retries.
