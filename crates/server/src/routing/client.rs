@@ -36,7 +36,6 @@ pub(crate) mod media;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use diesel::prelude::*;
 use horme::RunQueryDsl;
 use salvo::oapi::ToParameters;
 use salvo::oapi::extract::*;
@@ -54,7 +53,6 @@ use crate::core::client::discovery::versions::{Server, VersionsResBody};
 use crate::core::client::push::{Notification, NotificationsResBody};
 use crate::core::client::search::{ResultCategories, SearchReqArgs, SearchReqBody, SearchResBody};
 use crate::core::push::{Action, HighlightTweakValue, Tweak};
-use crate::data::schema::{event_push_actions, events};
 use crate::routing::prelude::*;
 
 pub fn router() -> Router {
@@ -606,9 +604,6 @@ async fn get_notifications(
             let sn = token
                 .parse::<i64>()
                 .map_err(|_| MatrixError::invalid_param("Invalid pagination token."))?;
-            if sn < 0 {
-                return Err(MatrixError::invalid_param("Invalid pagination token.").into());
-            }
             Some(sn)
         }
         None => None,
@@ -633,70 +628,127 @@ async fn get_notifications(
     > = BTreeMap::new();
     let mut collected: Vec<(i64, Notification)> = Vec::with_capacity(limit + 1);
 
+    #[allow(clippy::redundant_field_names)]
     #[derive(diesel::QueryableByName)]
     struct SeenReceipt {
         #[diesel(sql_type = diesel::sql_types::Bool)]
         seen: bool,
     }
 
+    #[allow(clippy::redundant_field_names)]
+    #[derive(diesel::QueryableByName)]
+    struct NotificationCandidateRow {
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        event_sn: i64,
+        #[diesel(sql_type = diesel::sql_types::Text)]
+        room_id: String,
+        #[diesel(sql_type = diesel::sql_types::Text)]
+        event_id: String,
+        #[diesel(sql_type = diesel::sql_types::Text)]
+        profile_tag: String,
+        #[diesel(sql_type = diesel::sql_types::Text)]
+        actions_json: String,
+        #[diesel(sql_type = diesel::sql_types::Bool)]
+        highlight: bool,
+        #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
+        thread_id: Option<String>,
+    }
+
     while collected.len() <= limit {
-        let visible_events = events::table
-            .filter(events::is_redacted.eq(false))
-            .filter(events::is_rejected.eq(false))
-            .filter(events::is_outlier.eq(false))
-            .filter(events::soft_failed.eq(false))
-            .select(events::id);
-        let mut query = event_push_actions::table
-            .filter(event_push_actions::user_id.eq(user_id))
-            .filter(event_push_actions::event_id.eq_any(visible_events))
-            .into_boxed();
-        if only_highlight {
-            query = query.filter(event_push_actions::highlight.eq(true));
-        } else {
-            query = query.filter(
-                event_push_actions::notify
-                    .eq(true)
-                    .or(event_push_actions::highlight.eq(true)),
-            );
-        }
-        if let Some(sn) = scan_sn {
-            query = query.filter(event_push_actions::event_sn.lt(sn));
-        }
-        let rows = query
-            .order_by((
-                event_push_actions::event_sn.desc(),
-                event_push_actions::id.desc(),
-            ))
-            .select((
-                event_push_actions::event_sn,
-                event_push_actions::room_id,
-                event_push_actions::event_id,
-                event_push_actions::profile_tag,
-                event_push_actions::actions,
-                event_push_actions::highlight,
-                event_push_actions::thread_id,
-            ))
-            .limit(batch_size as i64)
-            .load::<(
-                i64,
-                OwnedRoomId,
-                OwnedEventId,
-                String,
-                serde_json::Value,
-                bool,
-                Option<OwnedEventId>,
-            )>(&mut crate::data::db())
-            .await?;
+        let rows = diesel::sql_query(
+            "WITH combined AS ( \
+                 SELECT \
+                     s.created_at AS event_sn, \
+                     s.value->>'room_id' AS room_id, \
+                     s.value->>'event_id' AS event_id, \
+                     COALESCE(s.value->>'profile_tag', '') AS profile_tag, \
+                     COALESCE((s.value->'actions')::text, '[]') AS actions_json, \
+                     (s.session_type = 'notification_highlight' \
+                      OR COALESCE((s.value->>'highlight')::boolean, false)) AS highlight, \
+                     NULLIF(s.value->>'thread_id', '') AS thread_id \
+                 FROM user_sessions AS s \
+                 WHERE s.user_id = $1 \
+                   AND s.session_type IN ('notification', 'notification_highlight') \
+                   AND ($2::bigint IS NULL OR s.created_at < $2) \
+                   AND (NOT $3 OR s.session_type = 'notification_highlight' \
+                        OR COALESCE((s.value->>'highlight')::boolean, false)) \
+                 UNION ALL \
+                 SELECT \
+                     a.event_sn AS event_sn, \
+                     a.room_id AS room_id, \
+                     a.event_id AS event_id, \
+                     a.profile_tag AS profile_tag, \
+                     a.actions::text AS actions_json, \
+                     a.highlight AS highlight, \
+                     a.thread_id AS thread_id \
+                 FROM event_push_actions AS a \
+                 WHERE a.user_id = $1 \
+                   AND ($2::bigint IS NULL OR a.event_sn < $2) \
+                   AND (CASE WHEN $3 THEN a.highlight ELSE (a.notify OR a.highlight) END) \
+             ), \
+             dedup AS ( \
+                 SELECT DISTINCT ON (c.event_sn, c.event_id) \
+                     c.event_sn, \
+                     c.room_id, \
+                     c.event_id, \
+                     c.profile_tag, \
+                     c.actions_json, \
+                     c.highlight, \
+                     c.thread_id \
+                 FROM combined AS c \
+                 INNER JOIN events AS e ON e.id = c.event_id \
+                 WHERE c.room_id IS NOT NULL \
+                   AND c.event_id IS NOT NULL \
+                   AND NOT e.is_redacted \
+                   AND NOT e.is_rejected \
+                   AND NOT e.is_outlier \
+                   AND NOT e.soft_failed \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM event_retention_expired AS exp WHERE exp.event_id = e.id \
+                   ) \
+                   AND NOT COALESCE(( \
+                       SELECT ru.forgotten \
+                       FROM room_users AS ru \
+                       WHERE ru.user_id = $1 AND ru.room_id = c.room_id \
+                       ORDER BY ru.id DESC \
+                       LIMIT 1 \
+                   ), false) \
+                 ORDER BY c.event_sn DESC, c.event_id DESC, c.highlight DESC \
+             ) \
+             SELECT event_sn, room_id, event_id, profile_tag, actions_json, highlight, thread_id \
+             FROM dedup \
+             ORDER BY event_sn DESC, event_id DESC \
+             LIMIT $4",
+        )
+        .bind::<diesel::sql_types::Text, _>(user_id.as_str())
+        .bind::<diesel::sql_types::Nullable<diesel::sql_types::BigInt>, _>(scan_sn)
+        .bind::<diesel::sql_types::Bool, _>(only_highlight)
+        .bind::<diesel::sql_types::BigInt, _>(batch_size as i64)
+        .load::<NotificationCandidateRow>(&mut crate::data::db())
+        .await?;
 
         if rows.is_empty() {
             break;
         }
         let exhausted = rows.len() < batch_size;
         if let Some(last) = rows.last() {
-            scan_sn = Some(last.0);
+            scan_sn = Some(last.event_sn);
         }
 
-        for (event_sn, room_id, event_id, profile_tag, raw_actions, highlight, thread_id) in rows {
+        for candidate in rows {
+            let event_sn = candidate.event_sn;
+            let Ok(room_id) = RoomId::parse(&candidate.room_id) else {
+                continue;
+            };
+            let Ok(event_id) = EventId::parse(&candidate.event_id) else {
+                continue;
+            };
+            let profile_tag = candidate.profile_tag;
+            let highlight = candidate.highlight;
+            let thread_id = candidate
+                .thread_id
+                .as_deref()
+                .and_then(|s| EventId::parse(s).ok());
             if !seen_events.insert(event_id.clone()) {
                 continue;
             }
@@ -713,7 +765,7 @@ async fn get_notifications(
             pdu.load_thread_summary_for(user_id).await;
             let event = pdu.to_sync_room_event_for(user_id, device_id);
 
-            let mut actions = serde_json::from_value::<Vec<Action>>(raw_actions)
+            let mut actions = serde_json::from_str::<Vec<Action>>(&candidate.actions_json)
                 .ok()
                 .unwrap_or_default();
             if actions.is_empty() {

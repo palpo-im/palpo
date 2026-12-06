@@ -9,6 +9,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use diesel::prelude::*;
 use horme::RunQueryDsl;
 use salvo::conn::Acceptor;
 use salvo::conn::rustls::{Keycert, RustlsConfig};
@@ -833,7 +834,7 @@ async fn run_review_case() {
     }
 
     // Valid `m.replace` from Alice overwrites `$orig`'s indexed vector without duplicating rows.
-    send_msg(
+    let edit_v1 = send_msg(
         &service,
         "alice",
         &room_id,
@@ -876,6 +877,149 @@ async fn run_review_case() {
                 orig_msg.as_str()
             );
         }
+    }
+
+    // Out-of-order older edit arriving later (simulating delayed federation / backfill) MUST NOT
+    // roll the search vector backward over a newer valid edit (`edit_v2`).
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let edit_v2 = send_msg(
+        &service,
+        "alice",
+        &room_id,
+        "valid-replace-v2",
+        json!({
+            "msgtype": "m.text",
+            "body": "* neweststatement sharedanchor",
+            "m.new_content": {
+                "msgtype": "m.text",
+                "body": "neweststatement sharedanchor"
+            },
+            "m.relates_to": {
+                "rel_type": "m.replace",
+                "event_id": &orig_msg
+            }
+        }),
+    )
+    .await;
+    let edit_v1_ts: i64 = crate::data::schema::events::table
+        .find(&edit_v1)
+        .select(crate::data::schema::events::origin_server_ts)
+        .first(&mut data::db())
+        .await
+        .unwrap();
+    let delayed_old_edit = send_msg(
+        &service,
+        "alice",
+        &room_id,
+        "delayed-old-replace",
+        json!({
+            "msgtype": "m.text",
+            "body": "* stalebackfilledit sharedanchor",
+            "m.new_content": {
+                "msgtype": "m.text",
+                "body": "stalebackfilledit sharedanchor"
+            },
+            "m.relates_to": {
+                "rel_type": "m.replace",
+                "event_id": &orig_msg
+            }
+        }),
+    )
+    .await;
+    // Backdate `delayed_old_edit` to an older `origin_server_ts` and re-run `search::save_pdu`
+    // as backfill/federation out-of-order ingestion does:
+    diesel::update(crate::data::schema::events::table.find(&delayed_old_edit))
+        .set(crate::data::schema::events::origin_server_ts.eq(edit_v1_ts - 10))
+        .execute(&mut data::db())
+        .await
+        .unwrap();
+    let delayed_pdu = crate::room::timeline::get_pdu(&delayed_old_edit)
+        .await
+        .unwrap();
+    let delayed_json = crate::data::schema::event_datas::table
+        .find(&delayed_old_edit)
+        .select(crate::data::schema::event_datas::json_data)
+        .first::<serde_json::Value>(&mut data::db())
+        .await
+        .unwrap();
+    let delayed_canon: crate::core::serde::CanonicalJsonObject =
+        serde_json::from_value(delayed_json).unwrap();
+    crate::event::search::save_pdu(&delayed_pdu, &delayed_canon)
+        .await
+        .unwrap();
+
+    for (term, expected_count) in [
+        ("neweststatement", 1),
+        ("stalebackfilledit", 0),
+        ("fixedstatement", 0),
+    ] {
+        let res = client_ok(
+            &service,
+            "bob",
+            TestClient::post("http://localhost/_matrix/client/v3/search").json(&json!({
+                "search_categories": {"room_events": {"search_term": term}}
+            })),
+        )
+        .await;
+        assert_eq!(
+            res["search_categories"]["room_events"]["count"], expected_count,
+            "out-of-order edit term {term}"
+        );
+    }
+
+    // Redacting `edit_v2` MUST rebuild `$orig`'s search vector to the previous latest valid edit
+    // (`edit_v1`: `"fixedstatement"`), and redacting remaining edits reverts to `$orig`'s body!
+    client_ok(
+        &service,
+        "alice",
+        TestClient::put(format!(
+            "http://localhost/_matrix/client/v3/rooms/{room_id}/redact/{edit_v2}/redact-edit-v2"
+        ))
+        .json(&json!({})),
+    )
+    .await;
+    for (term, expected_count) in [("neweststatement", 0), ("fixedstatement", 1)] {
+        let res = client_ok(
+            &service,
+            "bob",
+            TestClient::post("http://localhost/_matrix/client/v3/search").json(&json!({
+                "search_categories": {"room_events": {"search_term": term}}
+            })),
+        )
+        .await;
+        assert_eq!(
+            res["search_categories"]["room_events"]["count"], expected_count,
+            "after redacting edit_v2 term {term}"
+        );
+    }
+    for remaining_edit in [&edit_v1, &delayed_old_edit] {
+        client_ok(
+            &service,
+            "alice",
+            TestClient::put(format!(
+                "http://localhost/_matrix/client/v3/rooms/{room_id}/redact/{remaining_edit}/redact-{remaining_edit}"
+            ))
+            .json(&json!({})),
+        )
+        .await;
+    }
+    for (term, expected_count) in [
+        ("fixedstatement", 0),
+        ("stalebackfilledit", 0),
+        ("embarrassingtypo", 1),
+    ] {
+        let res = client_ok(
+            &service,
+            "bob",
+            TestClient::post("http://localhost/_matrix/client/v3/search").json(&json!({
+                "search_categories": {"room_events": {"search_term": term}}
+            })),
+        )
+        .await;
+        assert_eq!(
+            res["search_categories"]["room_events"]["count"], expected_count,
+            "after redacting all edits term {term}"
+        );
     }
 
     // -------------------------------------------------------------------------
@@ -1094,7 +1238,8 @@ async fn run_review_case() {
     .await;
     assert_eq!(highlights_after_redact, json!({"notifications": []}));
 
-    // Advancing Carol's read receipt to `n3` clears remaining notifications.
+    // Advancing Carol's read receipt to `n3` MUST preserve notification history with `read: true`
+    // while newer post-receipt notifications appear with `read: false`!
     client_ok(
         &service,
         "carol",
@@ -1104,13 +1249,30 @@ async fn run_review_case() {
         .json(&json!({})),
     )
     .await;
+    let n4 = send_msg(
+        &service,
+        "alice",
+        &dm_room,
+        "notif-4",
+        json!({"msgtype": "m.text", "body": "fourth unread dm"}),
+    )
+    .await;
     let after_receipt = client_ok(
         &service,
         "carol",
         TestClient::get("http://localhost/_matrix/client/v3/notifications"),
     )
     .await;
-    assert_eq!(after_receipt, json!({"notifications": []}));
+    let after_list = after_receipt["notifications"].as_array().unwrap();
+    assert_eq!(after_list.len(), 4, "{after_receipt}");
+    assert_eq!(after_list[0]["event"]["event_id"], n4.as_str());
+    assert_eq!(after_list[0]["read"], false);
+    assert_eq!(after_list[1]["event"]["event_id"], n3.as_str());
+    assert_eq!(after_list[1]["read"], true);
+    assert_eq!(after_list[2]["event"]["event_id"], n1.as_str());
+    assert_eq!(after_list[2]["read"], true);
+    assert_eq!(after_list[3]["event"]["type"], "m.room.member");
+    assert_eq!(after_list[3]["read"], true);
 
     // Invalid `from` token returns 400 M_INVALID_PARAM.
     let (bad_from_status, bad_from_body) = client_req(

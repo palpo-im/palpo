@@ -676,7 +676,149 @@ fn is_replacement_pdu(pdu: &SnPduEvent) -> bool {
         .unwrap_or(false)
 }
 
+#[allow(clippy::redundant_field_names)]
+#[derive(diesel::QueryableByName)]
+struct ReplacementBodyRow {
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    new_body: String,
+}
+
+#[allow(clippy::redundant_field_names)]
+#[derive(diesel::QueryableByName)]
+struct ReplacedTargetRow {
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    target_id: String,
+}
+
+async fn reconcile_message_search_index(room_id: &RoomId, target_id: &EventId) -> AppResult<()> {
+    let Ok(orig_pdu) = timeline::get_pdu(target_id).await else {
+        return Ok(());
+    };
+    if orig_pdu.room_id != room_id
+        || orig_pdu.event_ty != TimelineEventType::RoomMessage
+        || orig_pdu.state_key.is_some()
+        || is_replacement_pdu(&orig_pdu)
+    {
+        return Ok(());
+    }
+    let Ok((is_redacted, is_outlier, soft_failed, is_rejected)) = events::table
+        .find(target_id)
+        .select((
+            events::is_redacted,
+            events::is_outlier,
+            events::soft_failed,
+            events::is_rejected,
+        ))
+        .first::<(bool, bool, bool, bool)>(&mut crate::data::db())
+        .await
+    else {
+        return Ok(());
+    };
+    if is_outlier || soft_failed || is_rejected {
+        return Ok(());
+    }
+    if is_redacted {
+        diesel::delete(event_searches::table.filter(event_searches::event_id.eq(target_id)))
+            .execute(&mut crate::data::db())
+            .await?;
+        return Ok(());
+    }
+
+    // Matrix spec §11.12.2.2 ("Applying m.new_content"): among valid non-redacted same-sender
+    // `m.replace` edits, select the one with the greatest `origin_server_ts`, breaking ties by
+    // lexicographically greatest `event_id`. If none remain (e.g. all edits were redacted),
+    // revert to the original event's own `content.body`.
+    let latest_replacement = diesel::sql_query(
+        "SELECT (d.json_data::jsonb #>> '{content,m.new_content,body}') AS new_body \
+         FROM events AS e \
+         INNER JOIN event_datas AS d ON d.event_id = e.id \
+         WHERE e.room_id = $1 \
+           AND e.sender_id = $2 \
+           AND e.ty = 'm.room.message' \
+           AND e.state_key IS NULL \
+           AND NOT e.is_redacted \
+           AND NOT e.is_outlier \
+           AND NOT e.soft_failed \
+           AND NOT e.is_rejected \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM event_retention_expired AS exp WHERE exp.event_id = e.id \
+           ) \
+           AND (d.json_data::jsonb #>> '{content,m.relates_to,rel_type}') = 'm.replace' \
+           AND (d.json_data::jsonb #>> '{content,m.relates_to,event_id}') = $3 \
+           AND jsonb_typeof(d.json_data::jsonb #> '{content,m.new_content,body}') = 'string' \
+         ORDER BY e.origin_server_ts DESC, e.id DESC \
+         LIMIT 1",
+    )
+    .bind::<diesel::sql_types::Text, _>(room_id.as_str())
+    .bind::<diesel::sql_types::Text, _>(orig_pdu.sender.as_str())
+    .bind::<diesel::sql_types::Text, _>(target_id.as_str())
+    .get_result::<ReplacementBodyRow>(&mut crate::data::db())
+    .await
+    .ok()
+    .map(|row| row.new_body);
+
+    let orig_body = serde_json::from_str::<serde_json::Value>(orig_pdu.content.get())
+        .ok()
+        .and_then(|v| v.get("body")?.as_str().map(str::to_owned));
+    let Some(effective_body) = latest_replacement.or(orig_body) else {
+        diesel::delete(event_searches::table.filter(event_searches::event_id.eq(target_id)))
+            .execute(&mut crate::data::db())
+            .await?;
+        return Ok(());
+    };
+
+    diesel::sql_query(
+        "INSERT INTO event_searches \
+         (event_id, event_sn, room_id, sender_id, key, vector, origin_server_ts) \
+         VALUES ($1, $2, $3, $4, 'content.message', to_tsvector('english', $5), $6) \
+         ON CONFLICT (event_id) DO UPDATE SET \
+         vector = EXCLUDED.vector, origin_server_ts = EXCLUDED.origin_server_ts",
+    )
+    .bind::<diesel::sql_types::Text, _>(orig_pdu.event_id.as_str())
+    .bind::<diesel::sql_types::Nullable<diesel::sql_types::Int8>, _>(orig_pdu.event_sn)
+    .bind::<diesel::sql_types::Text, _>(&orig_pdu.room_id)
+    .bind::<diesel::sql_types::Text, _>(&orig_pdu.sender)
+    .bind::<diesel::sql_types::Text, _>(&effective_body)
+    .bind::<diesel::sql_types::Int8, _>(orig_pdu.origin_server_ts)
+    .execute(&mut crate::data::db())
+    .await?;
+    Ok(())
+}
+
 pub async fn save_pdu(pdu: &SnPduEvent, pdu_json: &CanonicalJsonObject) -> AppResult<()> {
+    if pdu.event_ty == TimelineEventType::RoomRedaction {
+        let Ok(room_version) = room::get_version(&pdu.room_id).await else {
+            return Ok(());
+        };
+        let Some(redacted_id) = pdu.redacts_id(&room_version) else {
+            return Ok(());
+        };
+        let rows = diesel::sql_query(
+            "SELECT DISTINCT target_id FROM ( \
+                 SELECT r.event_id AS target_id \
+                 FROM event_relations AS r \
+                 WHERE r.room_id = $1 AND r.child_id = $2 \
+                 UNION \
+                 SELECT (d.internal_metadata::jsonb ->> 'replaces_event_id') AS target_id \
+                 FROM event_datas AS d \
+                 WHERE d.room_id = $1 AND d.event_id = $2 \
+                   AND d.internal_metadata IS NOT NULL \
+                   AND (d.internal_metadata::jsonb ? 'replaces_event_id') \
+             ) AS targets \
+             WHERE target_id IS NOT NULL",
+        )
+        .bind::<diesel::sql_types::Text, _>(pdu.room_id.as_str())
+        .bind::<diesel::sql_types::Text, _>(redacted_id.as_str())
+        .load::<ReplacedTargetRow>(&mut crate::data::db())
+        .await?;
+        for row in rows {
+            if let Ok(target_id) = EventId::parse(&row.target_id) {
+                reconcile_message_search_index(&pdu.room_id, &target_id).await?;
+            }
+        }
+        return Ok(());
+    }
+
     let Some(CanonicalJsonValue::Object(content)) = pdu_json.get("content") else {
         return Ok(());
     };
@@ -694,39 +836,28 @@ pub async fn save_pdu(pdu: &SnPduEvent, pdu_json: &CanonicalJsonObject) -> AppRe
         let Some(CanonicalJsonValue::Object(new_content)) = content.get("m.new_content") else {
             return Ok(());
         };
-        let Some(new_body) = new_content.get("body").and_then(|v| v.as_str()) else {
-            return Ok(());
-        };
-        let Ok(orig_pdu) = timeline::get_pdu(&target_id).await else {
-            return Ok(());
-        };
-        if orig_pdu.room_id != pdu.room_id
-            || orig_pdu.sender != pdu.sender
-            || orig_pdu.event_ty != TimelineEventType::RoomMessage
-            || orig_pdu.state_key.is_some()
-            || is_replacement_pdu(&orig_pdu)
-        {
+        if new_content.get("body").and_then(|v| v.as_str()).is_none() {
             return Ok(());
         }
-        let is_redacted = events::table
-            .find(&target_id)
-            .select(events::is_redacted)
-            .first::<bool>(&mut crate::data::db())
-            .await
-            .unwrap_or(true);
-        if is_redacted {
-            return Ok(());
-        }
+        // Record `replaces_event_id` in server-only `internal_metadata` so redacting even a
+        // backfilled edit (where `event_relations` is not populated) still locates `target_id`.
         diesel::sql_query(
-            "UPDATE event_searches SET vector = to_tsvector('english', $1) \
-             WHERE event_id = $2 AND room_id = $3 AND sender_id = $4 AND key = 'content.message'",
+            "UPDATE event_datas \
+             SET internal_metadata = (COALESCE(internal_metadata::jsonb, '{}'::jsonb) \
+                 || jsonb_build_object('replaces_event_id', $1))::json \
+             WHERE event_id = $2 AND room_id = $3",
         )
-        .bind::<diesel::sql_types::Text, _>(new_body)
         .bind::<diesel::sql_types::Text, _>(target_id.as_str())
+        .bind::<diesel::sql_types::Text, _>(pdu.event_id.as_str())
         .bind::<diesel::sql_types::Text, _>(pdu.room_id.as_str())
-        .bind::<diesel::sql_types::Text, _>(pdu.sender.as_str())
         .execute(&mut crate::data::db())
         .await?;
+
+        reconcile_message_search_index(&pdu.room_id, &target_id).await?;
+        return Ok(());
+    }
+    if pdu.event_ty == TimelineEventType::RoomMessage && pdu.state_key.is_none() {
+        reconcile_message_search_index(&pdu.room_id, &pdu.event_id).await?;
         return Ok(());
     }
     let Some((key, vector)) = (match pdu.event_ty {
@@ -738,13 +869,6 @@ pub async fn save_pdu(pdu: &SnPduEvent, pdu_json: &CanonicalJsonObject) -> AppRe
             .get("topic")
             .and_then(|v| v.as_str())
             .map(|v| ("content.topic", v)),
-        TimelineEventType::RoomMessage => content
-            .get("body")
-            .and_then(|v| v.as_str())
-            .map(|v| ("content.message", v)),
-        // Redaction events themselves have no searchable content. Applying a
-        // redaction removes the target from the index in `timeline::redact_pdu`.
-        TimelineEventType::RoomRedaction => return Ok(()),
         _ => {
             return Ok(());
         }
