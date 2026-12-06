@@ -75,6 +75,7 @@ pub fn safe_redirect_policy(max_hops: usize) -> reqwest::redirect::Policy {
             max_hops,
             crate::config::cidr_range_denylist(),
         ) {
+            crate::sending::resolver::sync_scoped_srv_override_with_url(attempt.url());
             attempt.follow()
         } else {
             attempt.stop()
@@ -89,6 +90,7 @@ pub(crate) fn safe_redirect_policy_with(
     reqwest::redirect::Policy::custom(move |attempt| {
         if redirect_destination_allowed(attempt.url(), attempt.previous().len(), max_hops, &denied)
         {
+            crate::sending::resolver::sync_scoped_srv_override_with_url(attempt.url());
             attempt.follow()
         } else {
             attempt.stop()

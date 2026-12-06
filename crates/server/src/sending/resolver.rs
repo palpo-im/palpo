@@ -1,7 +1,8 @@
 use std::error::Error as StdError;
-use std::future;
-use std::net::SocketAddr;
+use std::future::{self, Future};
+use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use futures_util::FutureExt;
@@ -25,9 +26,49 @@ enum CidrDenylistPolicy {
     Explicit(Arc<[IPAddress]>),
 }
 
+enum OverrideSource {
+    Map(Arc<RwLock<TlsNameMap>>),
+    ScopedTaskLocal,
+}
+
+#[derive(Clone, Debug)]
+struct ScopedSrvOverride {
+    host: String,
+    port: u16,
+    ips: Arc<[IpAddr]>,
+    active: Arc<AtomicBool>,
+}
+
+tokio::task_local! {
+    static SCOPED_SRV_OVERRIDE: ScopedSrvOverride;
+}
+
+pub(crate) async fn with_scoped_srv_override<F: Future>(
+    host: String,
+    port: u16,
+    ips: Arc<[IpAddr]>,
+    fut: F,
+) -> F::Output {
+    let state = ScopedSrvOverride {
+        host,
+        port,
+        ips,
+        active: Arc::new(AtomicBool::new(true)),
+    };
+    SCOPED_SRV_OVERRIDE.scope(state, fut).await
+}
+
+pub(crate) fn sync_scoped_srv_override_with_url(url: &url::Url) {
+    let _ = SCOPED_SRV_OVERRIDE.try_with(|scoped| {
+        let matches = url.host_str() == Some(scoped.host.as_str())
+            && url.port_or_known_default() == Some(scoped.port);
+        scoped.active.store(matches, Ordering::Release);
+    });
+}
+
 pub struct Resolver {
     inner: GaiResolver,
-    overrides: Arc<RwLock<TlsNameMap>>,
+    overrides: OverrideSource,
     cidr_policy: CidrDenylistPolicy,
 }
 
@@ -35,7 +76,7 @@ impl Resolver {
     pub fn new(overrides: Arc<RwLock<TlsNameMap>>) -> Self {
         Resolver {
             inner: GaiResolver::new(),
-            overrides,
+            overrides: OverrideSource::Map(overrides),
             cidr_policy: CidrDenylistPolicy::Disabled,
         }
     }
@@ -50,7 +91,7 @@ impl Resolver {
     pub fn new_with_cidr_denylist(overrides: Arc<RwLock<TlsNameMap>>) -> Self {
         Resolver {
             inner: GaiResolver::new(),
-            overrides,
+            overrides: OverrideSource::Map(overrides),
             cidr_policy: CidrDenylistPolicy::GlobalConfig,
         }
     }
@@ -61,7 +102,15 @@ impl Resolver {
     ) -> Self {
         Resolver {
             inner: GaiResolver::new(),
-            overrides,
+            overrides: OverrideSource::Map(overrides),
+            cidr_policy: CidrDenylistPolicy::Explicit(denied),
+        }
+    }
+
+    pub(crate) fn new_scoped_srv_with_denied_cidrs(denied: Arc<[IPAddress]>) -> Self {
+        Resolver {
+            inner: GaiResolver::new(),
+            overrides: OverrideSource::ScopedTaskLocal,
             cidr_policy: CidrDenylistPolicy::Explicit(denied),
         }
     }
@@ -83,23 +132,40 @@ pub(crate) fn filter_denied_addrs_with(addrs: Addrs, denied: &[IPAddress]) -> Ad
 
 impl Resolve for Resolver {
     fn resolve(&self, name: Name) -> Resolving {
-        let overridden = self
-            .overrides
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(name.as_str())
-            .and_then(|(override_ips, port)| {
-                if override_ips.is_empty() {
-                    None
-                } else {
-                    let addrs: Vec<SocketAddr> = override_ips
-                        .iter()
-                        .map(|ip| SocketAddr::new(*ip, *port))
-                        .collect();
-                    let addrs: Addrs = Box::new(addrs.into_iter());
-                    Some(Box::pin(future::ready(Ok(addrs))) as Resolving)
-                }
-            });
+        let overridden = match &self.overrides {
+            OverrideSource::Map(overrides) => overrides
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(name.as_str())
+                .and_then(|(override_ips, port)| {
+                    if override_ips.is_empty() {
+                        None
+                    } else {
+                        let addrs: Vec<SocketAddr> = override_ips
+                            .iter()
+                            .map(|ip| SocketAddr::new(*ip, *port))
+                            .collect();
+                        let addrs: Addrs = Box::new(addrs.into_iter());
+                        Some(Box::pin(future::ready(Ok(addrs))) as Resolving)
+                    }
+                }),
+            OverrideSource::ScopedTaskLocal => SCOPED_SRV_OVERRIDE
+                .try_with(|scoped| {
+                    if scoped.active.load(Ordering::Acquire) && name.as_str() == scoped.host {
+                        let addrs: Vec<SocketAddr> = scoped
+                            .ips
+                            .iter()
+                            .map(|ip| SocketAddr::new(*ip, scoped.port))
+                            .collect();
+                        let addrs: Addrs = Box::new(addrs.into_iter());
+                        Some(Box::pin(future::ready(Ok(addrs))) as Resolving)
+                    } else {
+                        None
+                    }
+                })
+                .ok()
+                .flatten(),
+        };
 
         let resolving: Resolving = overridden.unwrap_or_else(|| {
             let this = &mut self.inner.clone();
@@ -183,13 +249,21 @@ mod tests {
         .expect("test ServerConfig must deserialize")
     }
 
-    struct OverrideCleanup<'a>(&'a [&'a str]);
+    struct OverrideCleanup<'a> {
+        hosts: &'a [&'a str],
+        servers: Vec<OwnedServerName>,
+    }
 
     impl Drop for OverrideCleanup<'_> {
         fn drop(&mut self) {
             if let Ok(mut guard) = TLS_NAME_OVERRIDE.write() {
-                for host in self.0 {
+                for host in self.hosts {
                     guard.remove(*host);
+                }
+            }
+            if let Ok(mut cache) = crate::ACTUAL_DESTINATION_CACHE.write() {
+                for server in &self.servers {
+                    cache.remove(server);
                 }
             }
         }
@@ -361,14 +435,28 @@ mod tests {
         const BLOCKED_V6_HOST: &str = "srv-blocked-v6.review-outbound.invalid";
         const LIVE_HTTP_HOST: &str = "srv-live-http.review-outbound.invalid";
         const LIVE_SNI_HOST: &str = "srv-live-sni.review-outbound.invalid";
-        let _cleanup = OverrideCleanup(&[
-            BLOCKED_V4_HOST,
-            BLOCKED_V6_HOST,
-            LIVE_HTTP_HOST,
-            LIVE_SNI_HOST,
-        ]);
+        const REDIRECT_HOST: &str = "srv-redirect.review-outbound.invalid";
+        const DELEGATOR_PORT_SERVER: &str = "delegator-port.review-outbound.invalid";
+        let mut cleanup = OverrideCleanup {
+            hosts: &[
+                BLOCKED_V4_HOST,
+                BLOCKED_V6_HOST,
+                LIVE_HTTP_HOST,
+                LIVE_SNI_HOST,
+                REDIRECT_HOST,
+            ],
+            servers: vec![
+                BLOCKED_V4_HOST.try_into().unwrap(),
+                BLOCKED_V6_HOST.try_into().unwrap(),
+                LIVE_HTTP_HOST.try_into().unwrap(),
+                LIVE_SNI_HOST.try_into().unwrap(),
+                REDIRECT_HOST.try_into().unwrap(),
+                DELEGATOR_PORT_SERVER.try_into().unwrap(),
+                format!("{LIVE_HTTP_HOST}:443").try_into().unwrap(),
+            ],
+        };
 
-        // Blocked SRV override entries in global TLS_NAME_OVERRIDE must never connect.
+        // Blocked SRV override entries must never connect.
         let blocked_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let blocked_port = blocked_listener.local_addr().unwrap().port();
         let blocked_hits = Arc::new(AtomicUsize::new(0));
@@ -379,6 +467,7 @@ mod tests {
             }
         });
 
+        let now = Instant::now();
         {
             let mut guard = TLS_NAME_OVERRIDE.write().unwrap();
             guard.insert(
@@ -389,6 +478,29 @@ mod tests {
                 BLOCKED_V6_HOST.to_owned(),
                 (vec!["::ffff:127.0.0.1".parse().unwrap()], blocked_port),
             );
+        }
+        {
+            let mut cache = crate::ACTUAL_DESTINATION_CACHE.write().unwrap();
+            for (host, ip) in [
+                (BLOCKED_V4_HOST, IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                (BLOCKED_V6_HOST, "::ffff:127.0.0.1".parse().unwrap()),
+            ] {
+                cache.insert(
+                    host.try_into().unwrap(),
+                    DestinationResponse {
+                        actual_destination: FedDest::Named(
+                            host.to_owned(),
+                            format!(":{blocked_port}"),
+                        ),
+                        dest_type: DestType::Srv {
+                            srv_expires: now + Duration::from_secs(60),
+                            well_known_retry: now + Duration::from_secs(60),
+                            well_known_backoff_mins: 1,
+                            srv_ips: vec![ip].into(),
+                        },
+                    },
+                );
+            }
         }
 
         let global_resolver = Resolver::new_with_cidr_denylist(TLS_NAME_OVERRIDE.clone());
@@ -403,33 +515,45 @@ mod tests {
             );
         }
 
-        let default_fed_client = crate::sending::build_federation_client(&config_with_denylist(
-            default_ip_range_denylist(),
-        ));
+        let default_cfg = config_with_denylist(default_ip_range_denylist());
+        let default_fed_client = crate::sending::build_federation_client(&default_cfg);
+        let default_srv_client = crate::sending::build_federation_srv_client(&default_cfg);
         for host in [BLOCKED_V4_HOST, BLOCKED_V6_HOST] {
-            let res = default_fed_client
-                .get(format!(
+            let server_name: OwnedServerName = host.try_into().unwrap();
+            let req = reqwest::Request::new(
+                reqwest::Method::GET,
+                Url::parse(&format!(
                     "http://{host}:{blocked_port}/_matrix/federation/v1/version"
                 ))
-                .send()
-                .await;
+                .unwrap(),
+            );
+            let res = crate::sending::execute_federation_request_with(
+                &server_name,
+                req,
+                &default_fed_client,
+                &default_srv_client,
+            )
+            .await;
             assert!(
                 res.is_err(),
-                "federation transport must block SRV override {host}"
+                "federation SRV transport must block denied SRV override {host}"
             );
         }
         if crate::config::get().http_client.federation_retries == 0
             && !crate::config::get().ip_range_denylist.is_empty()
         {
-            let res = crate::sending::federation_client()
-                .get(format!(
+            let server_name: OwnedServerName = BLOCKED_V4_HOST.try_into().unwrap();
+            let req = reqwest::Request::new(
+                reqwest::Method::GET,
+                Url::parse(&format!(
                     "http://{BLOCKED_V4_HOST}:{blocked_port}/_matrix/federation/v1/version"
                 ))
-                .send()
-                .await;
+                .unwrap(),
+            );
+            let res = crate::sending::execute_federation_request(&server_name, req).await;
             assert!(
                 res.is_err(),
-                "singleton federation_client() must block loopback SRV target"
+                "singleton execute_federation_request() must block loopback SRV target"
             );
         }
         assert_eq!(
@@ -439,29 +563,42 @@ mod tests {
         );
         blocked_accept_task.abort();
 
-        // Real local TCP roundtrip + TLS ClientHello SNI verification via TLS_NAME_OVERRIDE
-        // when empty denylist permits local sockets.
+        // Real local TCP roundtrip + destination scoping verification when empty denylist permits
+        // local sockets: SRV-discovered `LIVE_HTTP_HOST` connects to the SRV target, while
+        // explicit-port `LIVE_HTTP_HOST:443`, `LIVE_HTTP_HOST:{port}`, `.well-known` host:port,
+        // `well_known_client`, and `push_gateway_client` NEVER use the SRV target or its pool.
         let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let http_addr = http_listener.local_addr().unwrap();
-        let http_server = tokio::spawn(async move {
-            let (mut socket, _) = http_listener.accept().await.unwrap();
-            let mut req = Vec::new();
-            let mut byte = [0_u8; 1];
-            while !req.ends_with(b"\r\n\r\n") {
-                socket.read_exact(&mut byte).await.unwrap();
-                req.push(byte[0]);
-            }
-            let req_text = String::from_utf8_lossy(&req).to_ascii_lowercase();
-            assert!(
-                req_text.contains(&format!("host: {LIVE_HTTP_HOST}:{}", http_addr.port())),
-                "request Host header must preserve delegated hostname: {req_text}"
-            );
-            socket
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\r\n{\"srv\":\"wired\"}",
-                )
-                .await
+        let explicit_same_port_server: OwnedServerName =
+            format!("{LIVE_HTTP_HOST}:{}", http_addr.port())
+                .try_into()
                 .unwrap();
+        cleanup.servers.push(explicit_same_port_server.clone());
+
+        let srv_accept_hits = Arc::new(AtomicUsize::new(0));
+        let srv_accept_hits_bg = srv_accept_hits.clone();
+        let http_server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = http_listener.accept().await {
+                srv_accept_hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut req = Vec::new();
+                let mut byte = [0_u8; 1];
+                while !req.ends_with(b"\r\n\r\n") {
+                    if socket.read_exact(&mut byte).await.is_err() {
+                        break;
+                    }
+                    req.push(byte[0]);
+                }
+                let req_text = String::from_utf8_lossy(&req).to_ascii_lowercase();
+                assert!(
+                    req_text.contains(&format!("host: {LIVE_HTTP_HOST}:{}", http_addr.port())),
+                    "request Host header must preserve delegated hostname: {req_text}"
+                );
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\r\n{\"srv\":\"wired\"}",
+                    )
+                    .await;
+            }
         });
 
         {
@@ -474,51 +611,133 @@ mod tests {
                 &empty_cidrs,
             ));
         }
+        {
+            let mut cache = crate::ACTUAL_DESTINATION_CACHE.write().unwrap();
+            cache.insert(
+                LIVE_HTTP_HOST.try_into().unwrap(),
+                DestinationResponse {
+                    actual_destination: FedDest::Named(
+                        LIVE_HTTP_HOST.to_owned(),
+                        format!(":{}", http_addr.port()),
+                    ),
+                    dest_type: DestType::Srv {
+                        srv_expires: now + Duration::from_secs(60),
+                        well_known_retry: now + Duration::from_secs(60),
+                        well_known_backoff_mins: 1,
+                        srv_ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)].into(),
+                    },
+                },
+            );
+            cache.insert(
+                format!("{LIVE_HTTP_HOST}:443").try_into().unwrap(),
+                DestinationResponse {
+                    actual_destination: FedDest::Named(
+                        LIVE_HTTP_HOST.to_owned(),
+                        ":443".to_owned(),
+                    ),
+                    dest_type: DestType::IsIpOrHasPort,
+                },
+            );
+            cache.insert(
+                explicit_same_port_server.clone(),
+                DestinationResponse {
+                    actual_destination: FedDest::Named(
+                        LIVE_HTTP_HOST.to_owned(),
+                        format!(":{}", http_addr.port()),
+                    ),
+                    dest_type: DestType::IsIpOrHasPort,
+                },
+            );
+            cache.insert(
+                DELEGATOR_PORT_SERVER.try_into().unwrap(),
+                DestinationResponse {
+                    actual_destination: FedDest::Named(
+                        LIVE_HTTP_HOST.to_owned(),
+                        format!(":{}", http_addr.port()),
+                    ),
+                    dest_type: DestType::WellKnown {
+                        expires: now + Duration::from_secs(60),
+                    },
+                },
+            );
+        }
 
-        let complement_fed_client =
-            crate::sending::build_federation_client(&config_with_denylist(vec![]));
+        let empty_cfg = config_with_denylist(vec![]);
+        let complement_fed_client = crate::sending::build_federation_client(&empty_cfg);
+        let complement_srv_client = crate::sending::build_federation_srv_client(&empty_cfg);
+        let live_srv_server: OwnedServerName = LIVE_HTTP_HOST.try_into().unwrap();
+        let srv_req = reqwest::Request::new(
+            reqwest::Method::GET,
+            Url::parse(&format!(
+                "http://{LIVE_HTTP_HOST}:{}/_matrix/federation/v1/version",
+                http_addr.port()
+            ))
+            .unwrap(),
+        );
         let response = tokio::time::timeout(
             Duration::from_secs(3),
-            complement_fed_client
-                .get(format!(
-                    "http://{LIVE_HTTP_HOST}:{}/_matrix/federation/v1/version",
-                    http_addr.port()
-                ))
-                .send(),
+            crate::sending::execute_federation_request_with(
+                &live_srv_server,
+                srv_req,
+                &complement_fed_client,
+                &complement_srv_client,
+            ),
         )
         .await
         .expect("SRV override HTTP request must not time out")
         .expect("SRV override HTTP request must succeed when denylist is empty");
         assert_eq!(response.text().await.unwrap(), "{\"srv\":\"wired\"}");
-        http_server.await.unwrap();
+        assert_eq!(srv_accept_hits.load(Ordering::SeqCst), 1);
 
-        // Non-federation restricted clients (.well-known discovery and push gateways) must NOT
-        // inherit federation SRV overrides from TLS_NAME_OVERRIDE.
-        let non_fed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let non_fed_addr = non_fed_listener.local_addr().unwrap();
-        let non_fed_hits = Arc::new(AtomicUsize::new(0));
-        let non_fed_hits_bg = non_fed_hits.clone();
-        let non_fed_task = tokio::spawn(async move {
-            while let Ok((socket, _)) = non_fed_listener.accept().await {
-                non_fed_hits_bg.fetch_add(1, Ordering::SeqCst);
-                drop(socket);
-            }
-        });
-        {
-            let mut guard = TLS_NAME_OVERRIDE.write().unwrap();
-            guard.insert(
-                LIVE_HTTP_HOST.to_owned(),
-                (vec![IpAddr::V4(Ipv4Addr::LOCALHOST)], non_fed_addr.port()),
+        // Explicit-port server names (`host:443` and `host:{srv_port}`) and `.well-known`
+        // host-with-port delegations bypass SRV discovery per Matrix S2S spec §1.4 and must NOT
+        // route to the SRV target IP or reuse the SRV connection pool.
+        let explicit_443_server: OwnedServerName =
+            format!("{LIVE_HTTP_HOST}:443").try_into().unwrap();
+        let delegator_port_server: OwnedServerName = DELEGATOR_PORT_SERVER.try_into().unwrap();
+        for (non_srv_dest, target_url) in [
+            (
+                &explicit_443_server,
+                format!("http://{LIVE_HTTP_HOST}:443/_matrix/federation/v1/version"),
+            ),
+            (
+                &explicit_same_port_server,
+                format!(
+                    "http://{LIVE_HTTP_HOST}:{}/_matrix/federation/v1/version",
+                    http_addr.port()
+                ),
+            ),
+            (
+                &delegator_port_server,
+                format!(
+                    "http://{LIVE_HTTP_HOST}:{}/_matrix/federation/v1/version",
+                    http_addr.port()
+                ),
+            ),
+        ] {
+            let req = reqwest::Request::new(reqwest::Method::GET, Url::parse(&target_url).unwrap());
+            assert!(
+                crate::sending::execute_federation_request_with(
+                    non_srv_dest,
+                    req,
+                    &complement_fed_client,
+                    &complement_srv_client,
+                )
+                .await
+                .is_err(),
+                "non-SRV destination {non_srv_dest} must not connect to SRV target"
             );
         }
-        let empty_cfg = config_with_denylist(vec![]);
+
+        // Non-federation restricted clients (.well-known discovery and push gateways) and the
+        // unscoped federation_client must NOT inherit SRV overrides either.
         let wk_client = crate::sending::build_well_known_client(&empty_cfg);
         let push_client = crate::sending::build_push_gateway_client(&empty_cfg);
         assert!(
             wk_client
                 .get(format!(
                     "http://{LIVE_HTTP_HOST}:{}/.well-known/matrix/server",
-                    non_fed_addr.port()
+                    http_addr.port()
                 ))
                 .send()
                 .await
@@ -529,7 +748,7 @@ mod tests {
             push_client
                 .post(format!(
                     "http://{LIVE_HTTP_HOST}:{}/_matrix/push/v1/notify",
-                    non_fed_addr.port()
+                    http_addr.port()
                 ))
                 .send()
                 .await
@@ -537,11 +756,82 @@ mod tests {
             "push_gateway_client must not route push deliveries through federation SRV overrides"
         );
         assert_eq!(
-            non_fed_hits.load(Ordering::SeqCst),
-            0,
-            "neither well-known discovery nor push gateway clients may open SRV target sockets"
+            srv_accept_hits.load(Ordering::SeqCst),
+            1,
+            "only the SRV-discovered destination may open or reuse SRV target sockets"
         );
-        non_fed_task.abort();
+        http_server.abort();
+
+        // Cross-port redirect from an SRV destination must deactivate the scoped SRV override so
+        // the redirected port resolves normally instead of connecting back to the SRV target IP.
+        let redirect_srv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_srv_port = redirect_srv_listener.local_addr().unwrap().port();
+        let wrong_port_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let wrong_port = wrong_port_listener.local_addr().unwrap().port();
+        let wrong_port_hits = Arc::new(AtomicUsize::new(0));
+        let wrong_port_hits_bg = wrong_port_hits.clone();
+        let wrong_port_task = tokio::spawn(async move {
+            if wrong_port_listener.accept().await.is_ok() {
+                wrong_port_hits_bg.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let redirect_srv_task = tokio::spawn(async move {
+            let (mut socket, _) = redirect_srv_listener.accept().await.unwrap();
+            let mut req = Vec::new();
+            let mut byte = [0_u8; 1];
+            while !req.ends_with(b"\r\n\r\n") {
+                socket.read_exact(&mut byte).await.unwrap();
+                req.push(byte[0]);
+            }
+            let resp = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{REDIRECT_HOST}:{wrong_port}/media\r\nContent-Length: 0\r\n\r\n"
+            );
+            socket.write_all(resp.as_bytes()).await.unwrap();
+        });
+        {
+            let mut cache = crate::ACTUAL_DESTINATION_CACHE.write().unwrap();
+            cache.insert(
+                REDIRECT_HOST.try_into().unwrap(),
+                DestinationResponse {
+                    actual_destination: FedDest::Named(
+                        REDIRECT_HOST.to_owned(),
+                        format!(":{redirect_srv_port}"),
+                    ),
+                    dest_type: DestType::Srv {
+                        srv_expires: now + Duration::from_secs(60),
+                        well_known_retry: now + Duration::from_secs(60),
+                        well_known_backoff_mins: 1,
+                        srv_ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)].into(),
+                    },
+                },
+            );
+        }
+        let redirect_server_name: OwnedServerName = REDIRECT_HOST.try_into().unwrap();
+        let redirect_req = reqwest::Request::new(
+            reqwest::Method::GET,
+            Url::parse(&format!(
+                "http://{REDIRECT_HOST}:{redirect_srv_port}/_matrix/federation/v1/media/download/abc"
+            ))
+            .unwrap(),
+        );
+        assert!(
+            crate::sending::execute_federation_request_with(
+                &redirect_server_name,
+                redirect_req,
+                &complement_fed_client,
+                &complement_srv_client,
+            )
+            .await
+            .is_err(),
+            "cross-port redirect to unresolvable host must not reuse SRV target IP"
+        );
+        redirect_srv_task.await.unwrap();
+        assert_eq!(
+            wrong_port_hits.load(Ordering::SeqCst),
+            0,
+            "redirected port must not connect to SRV target IP"
+        );
+        wrong_port_task.abort();
 
         // Verify TLS ClientHello carries SNI == LIVE_SNI_HOST when connecting to overridden IP.
         let tls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -562,20 +852,40 @@ mod tests {
         });
 
         {
-            let mut guard = TLS_NAME_OVERRIDE.write().unwrap();
-            guard.insert(
-                LIVE_SNI_HOST.to_owned(),
-                (vec![IpAddr::V4(Ipv4Addr::LOCALHOST)], tls_addr.port()),
+            let mut cache = crate::ACTUAL_DESTINATION_CACHE.write().unwrap();
+            cache.insert(
+                LIVE_SNI_HOST.try_into().unwrap(),
+                DestinationResponse {
+                    actual_destination: FedDest::Named(
+                        LIVE_SNI_HOST.to_owned(),
+                        format!(":{}", tls_addr.port()),
+                    ),
+                    dest_type: DestType::Srv {
+                        srv_expires: now + Duration::from_secs(60),
+                        well_known_retry: now + Duration::from_secs(60),
+                        well_known_backoff_mins: 1,
+                        srv_ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)].into(),
+                    },
+                },
             );
         }
+        let sni_server_name: OwnedServerName = LIVE_SNI_HOST.try_into().unwrap();
+        let sni_req = reqwest::Request::new(
+            reqwest::Method::GET,
+            Url::parse(&format!(
+                "https://{LIVE_SNI_HOST}:{}/_matrix/federation/v1/version",
+                tls_addr.port()
+            ))
+            .unwrap(),
+        );
         let _ = tokio::time::timeout(
             Duration::from_secs(3),
-            complement_fed_client
-                .get(format!(
-                    "https://{LIVE_SNI_HOST}:{}/_matrix/federation/v1/version",
-                    tls_addr.port()
-                ))
-                .send(),
+            crate::sending::execute_federation_request_with(
+                &sni_server_name,
+                sni_req,
+                &complement_fed_client,
+                &complement_srv_client,
+            ),
         )
         .await;
         sni_server.await.unwrap();

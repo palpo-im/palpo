@@ -191,28 +191,36 @@ pub fn default_client() -> reqwest::Client {
 fn restricted_client_builder(
     config: &ServerConfig,
     max_redirects: usize,
-    tls_name_override: Option<Arc<RwLock<TlsNameMap>>>,
+    use_scoped_srv: bool,
 ) -> AppResult<reqwest::ClientBuilder> {
     crate::config::validate_restricted_outbound_proxy(config.proxy.as_ref())?;
-    let tls_name_override =
-        tls_name_override.unwrap_or_else(|| Arc::new(RwLock::new(TlsNameMap::new())));
     let denied: Arc<[ipaddress::IPAddress]> =
         crate::config::parse_cidr_range_denylist(&config.ip_range_denylist)
             .map_err(|e| AppError::internal(format!("invalid CIDR range in config: {e}")))?
             .into();
+    let dns_resolver = if use_scoped_srv {
+        Arc::new(resolver::Resolver::new_scoped_srv_with_denied_cidrs(
+            denied.clone(),
+        ))
+    } else {
+        Arc::new(resolver::Resolver::new_with_denied_cidrs(
+            Arc::new(RwLock::new(TlsNameMap::new())),
+            denied.clone(),
+        ))
+    };
     Ok(reqwest_client_builder(config)?
         .no_proxy()
         .redirect(crate::utils::url_guard::safe_redirect_policy_with(
             max_redirects,
-            denied.clone(),
-        ))
-        .dns_resolver(Arc::new(resolver::Resolver::new_with_denied_cidrs(
-            tls_name_override,
             denied,
-        ))))
+        ))
+        .dns_resolver(dns_resolver))
 }
 
-pub(crate) fn build_federation_client(conf: &ServerConfig) -> ClientWithMiddleware {
+fn build_federation_client_inner(
+    conf: &ServerConfig,
+    use_scoped_srv: bool,
+) -> ClientWithMiddleware {
     let retry_policy = ExponentialBackoff::builder()
         .retry_bounds(
             Duration::from_secs(5),
@@ -220,7 +228,7 @@ pub(crate) fn build_federation_client(conf: &ServerConfig) -> ClientWithMiddlewa
         )
         .build_with_max_retries(conf.http_client.federation_retries);
 
-    let client = restricted_client_builder(conf, 10, Some(crate::TLS_NAME_OVERRIDE.clone()))
+    let client = restricted_client_builder(conf, 10, use_scoped_srv)
         .expect("build reqwest client failed")
         .timeout(Duration::from_secs(2 * 60))
         .build()
@@ -230,8 +238,16 @@ pub(crate) fn build_federation_client(conf: &ServerConfig) -> ClientWithMiddlewa
         .build()
 }
 
+pub(crate) fn build_federation_client(conf: &ServerConfig) -> ClientWithMiddleware {
+    build_federation_client_inner(conf, false)
+}
+
+pub(crate) fn build_federation_srv_client(conf: &ServerConfig) -> ClientWithMiddleware {
+    build_federation_client_inner(conf, true)
+}
+
 pub(crate) fn build_well_known_client(conf: &ServerConfig) -> reqwest::Client {
-    restricted_client_builder(conf, 10, None)
+    restricted_client_builder(conf, 10, false)
         .expect("failed to configure discovery client")
         .build()
         .expect("failed to build discovery client")
@@ -245,7 +261,7 @@ pub fn well_known_client() -> reqwest::Client {
         .clone()
 }
 
-/// Returns a client used for federation requests.
+/// Returns a client used for non-SRV federation requests.
 pub fn federation_client() -> ClientWithMiddleware {
     static FEDERATION_CLIENT: OnceLock<ClientWithMiddleware> = OnceLock::new();
     FEDERATION_CLIENT
@@ -253,8 +269,40 @@ pub fn federation_client() -> ClientWithMiddleware {
         .clone()
 }
 
+pub(crate) fn federation_srv_client() -> ClientWithMiddleware {
+    static FEDERATION_SRV_CLIENT: OnceLock<ClientWithMiddleware> = OnceLock::new();
+    FEDERATION_SRV_CLIENT
+        .get_or_init(|| build_federation_srv_client(crate::config::get()))
+        .clone()
+}
+
+pub(crate) async fn execute_federation_request_with(
+    destination: &ServerName,
+    request: reqwest::Request,
+    standard_client: &ClientWithMiddleware,
+    srv_client: &ClientWithMiddleware,
+) -> reqwest_middleware::Result<reqwest::Response> {
+    if let Some(srv) = crate::srv_override_for_federation_request(destination, request.url()) {
+        resolver::with_scoped_srv_override(srv.host, srv.port, srv.ips, async {
+            srv_client.execute(request).await
+        })
+        .await
+    } else {
+        standard_client.execute(request).await
+    }
+}
+
+pub(crate) async fn execute_federation_request(
+    destination: &ServerName,
+    request: reqwest::Request,
+) -> reqwest_middleware::Result<reqwest::Response> {
+    let standard = federation_client();
+    let srv = federation_srv_client();
+    execute_federation_request_with(destination, request, &standard, &srv).await
+}
+
 pub(crate) fn build_push_gateway_client(conf: &ServerConfig) -> reqwest::Client {
-    restricted_client_builder(conf, 2, None)
+    restricted_client_builder(conf, 2, false)
         .expect("failed to configure push gateway client")
         .timeout(Duration::from_secs(60))
         .build()
