@@ -339,7 +339,16 @@ impl Ruleset {
         context: &PushConditionRoomCtx,
     ) -> Option<AnyPushRuleRef<'_>> {
         let event = FlattenedJson::from_raw(event);
+        self.get_match_flattened(&event, context).await
+    }
 
+    /// Get the first push rule that applies to a pre-flattened event, if any.
+    #[instrument(skip_all, fields(context.room_id = %context.room_id))]
+    pub async fn get_match_flattened(
+        &self,
+        event: &FlattenedJson,
+        context: &PushConditionRoomCtx,
+    ) -> Option<AnyPushRuleRef<'_>> {
         if event
             .get_str("sender")
             .is_some_and(|sender| sender == context.user_id)
@@ -349,7 +358,7 @@ impl Ruleset {
         }
 
         for rule in self {
-            if rule.applies(&event, context).await {
+            if rule.applies(event, context).await {
                 return Some(rule);
             }
         }
@@ -371,7 +380,20 @@ impl Ruleset {
         event: &RawJson<T>,
         context: &PushConditionRoomCtx,
     ) -> &[Action] {
-        self.get_match(event, context)
+        let event = FlattenedJson::from_raw(event);
+        self.get_actions_flattened(&event, context).await
+    }
+
+    /// Get the push actions that apply to a pre-flattened event.
+    ///
+    /// Returns an empty slice if no push rule applies.
+    #[instrument(skip_all, fields(context.room_id = %context.room_id))]
+    pub async fn get_actions_flattened(
+        &self,
+        event: &FlattenedJson,
+        context: &PushConditionRoomCtx,
+    ) -> &[Action] {
+        self.get_match_flattened(event, context)
             .await
             .map(|rule| rule.actions())
             .unwrap_or(&[])

@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use diesel::prelude::*;
 use diesel::upsert::excluded;
 use diesel_async::AsyncPgConnection;
@@ -120,6 +122,22 @@ pub async fn delete_expired_typings(room_id: &RoomId, now_ms: i64) -> DataResult
     Ok(())
 }
 
+/// Delete published stops across all rooms once their `TYPING_ROW_GRACE_MS`
+/// retention window has elapsed, keeping background cleanup off sync reads.
+pub async fn delete_all_expired_typings(now_ms: i64) -> DataResult<()> {
+    let cutoff = now_ms - TYPING_ROW_GRACE_MS;
+    diesel::delete(
+        room_typings::table.filter(
+            room_typings::timeout_at.eq(0).or(room_typings::timeout_at
+                .lt(0)
+                .and(room_typings::timeout_at.gt(stopped_marker(cutoff)))),
+        ),
+    )
+    .execute(&mut crate::db())
+    .await?;
+    Ok(())
+}
+
 /// Publish every typing timeout that has passed: bump `occur_sn` once per
 /// expiry, as [`stop_typing`] does for an explicit stop, so a waiting sync
 /// sees the typing stream move and delivers the shrunken list. Without it a
@@ -190,4 +208,62 @@ pub async fn typing_user_ids(room_id: &RoomId, now_ms: i64) -> DataResult<Vec<Ow
         .load::<OwnedUserId>(&mut crate::db())
         .await
         .map_err(Into::into)
+}
+
+/// Batched read-only typing snapshot for sync across `room_ids`.
+///
+/// Includes every room in `room_ids` that either currently has active typers
+/// (`timeout_at >= now_ms`) or had a typing transition at or after `since_sn`
+/// (when `since_sn > 0`), without issuing read-path `DELETE` statements.
+pub async fn typing_for_rooms_since(
+    room_ids: &[&RoomId],
+    since_sn: Seqnum,
+    now_ms: i64,
+) -> DataResult<BTreeMap<OwnedRoomId, Vec<OwnedUserId>>> {
+    let mut result: BTreeMap<OwnedRoomId, Vec<OwnedUserId>> = BTreeMap::new();
+    if room_ids.is_empty() {
+        return Ok(result);
+    }
+
+    for chunk in room_ids.chunks(1024) {
+        let chunk_strs: Vec<&str> = chunk.iter().map(|room_id| room_id.as_str()).collect();
+        let rows: Vec<(OwnedRoomId, OwnedUserId, i64)> = if since_sn > 0 {
+            room_typings::table
+                .filter(room_typings::room_id.eq_any(&chunk_strs))
+                .filter(
+                    room_typings::timeout_at
+                        .ge(now_ms)
+                        .or(room_typings::occur_sn.ge(since_sn)),
+                )
+                .order_by((room_typings::room_id.asc(), room_typings::user_id.asc()))
+                .select((
+                    room_typings::room_id,
+                    room_typings::user_id,
+                    room_typings::timeout_at,
+                ))
+                .load(&mut crate::db())
+                .await?
+        } else {
+            room_typings::table
+                .filter(room_typings::room_id.eq_any(&chunk_strs))
+                .filter(room_typings::timeout_at.ge(now_ms))
+                .order_by((room_typings::room_id.asc(), room_typings::user_id.asc()))
+                .select((
+                    room_typings::room_id,
+                    room_typings::user_id,
+                    room_typings::timeout_at,
+                ))
+                .load(&mut crate::db())
+                .await?
+        };
+
+        for (room_id, user_id, timeout_at) in rows {
+            let users = result.entry(room_id).or_default();
+            if timeout_at >= now_ms {
+                users.push(user_id);
+            }
+        }
+    }
+
+    Ok(result)
 }
