@@ -375,17 +375,19 @@ pub async fn get_device_keys_and_sigs(
 }
 
 pub async fn delete_device_key_material(user_id: &UserId, device_id: &DeviceId) -> DataResult<()> {
-    let mut conn = crate::db();
-    delete_device_key_material_on_connection(&mut conn, user_id, device_id).await
+    connect()
+        .transaction::<_, crate::DataError, _>(async |conn| {
+            delete_device_key_material_on_connection(conn, user_id, device_id).await
+        })
+        .await
 }
 
-pub(super) async fn delete_device_key_material_on_connection<
-    P: horme::GetConnection<Connection = diesel_async::AsyncPgConnection>,
->(
-    conn: &mut P,
+pub(super) async fn delete_device_key_material_on_connection(
+    conn: &mut diesel_async::AsyncPgConnection,
     user_id: &UserId,
     device_id: &DeviceId,
 ) -> DataResult<()> {
+    lock_user_key_material(conn, user_id).await?;
     let existing_raw = e2e_device_keys::table
         .filter(e2e_device_keys::user_id.eq(user_id))
         .filter(e2e_device_keys::device_id.eq(device_id))
@@ -484,32 +486,36 @@ async fn scrub_superseded_inline_device_signatures<
 }
 
 pub async fn delete_all_device_keys(user_id: &UserId) -> DataResult<()> {
-    let mut conn = crate::db();
-    let device_ids = e2e_device_keys::table
-        .filter(e2e_device_keys::user_id.eq(user_id))
-        .select(e2e_device_keys::device_id)
-        .load::<OwnedDeviceId>(&mut conn)
-        .await?;
+    connect()
+        .transaction::<_, crate::DataError, _>(async |conn| {
+            lock_user_key_material(conn, user_id).await?;
+            let device_ids = e2e_device_keys::table
+                .filter(e2e_device_keys::user_id.eq(user_id))
+                .select(e2e_device_keys::device_id)
+                .load::<OwnedDeviceId>(conn)
+                .await?;
 
-    if !device_ids.is_empty() {
-        diesel::delete(
-            e2e_cross_signing_sigs::table
-                .filter(e2e_cross_signing_sigs::target_user_id.eq(user_id))
-                .filter(e2e_cross_signing_sigs::target_device_id.eq_any(&device_ids)),
-        )
-        .execute(&mut conn)
-        .await?;
-    }
-    diesel::delete(e2e_device_keys::table.filter(e2e_device_keys::user_id.eq(user_id)))
-        .execute(&mut conn)
-        .await?;
-    diesel::delete(e2e_one_time_keys::table.filter(e2e_one_time_keys::user_id.eq(user_id)))
-        .execute(&mut conn)
-        .await?;
-    diesel::delete(e2e_fallback_keys::table.filter(e2e_fallback_keys::user_id.eq(user_id)))
-        .execute(&mut conn)
-        .await?;
-    Ok(())
+            if !device_ids.is_empty() {
+                diesel::delete(
+                    e2e_cross_signing_sigs::table
+                        .filter(e2e_cross_signing_sigs::target_user_id.eq(user_id))
+                        .filter(e2e_cross_signing_sigs::target_device_id.eq_any(&device_ids)),
+                )
+                .execute(conn)
+                .await?;
+            }
+            diesel::delete(e2e_device_keys::table.filter(e2e_device_keys::user_id.eq(user_id)))
+                .execute(conn)
+                .await?;
+            diesel::delete(e2e_one_time_keys::table.filter(e2e_one_time_keys::user_id.eq(user_id)))
+                .execute(conn)
+                .await?;
+            diesel::delete(e2e_fallback_keys::table.filter(e2e_fallback_keys::user_id.eq(user_id)))
+                .execute(conn)
+                .await?;
+            Ok(())
+        })
+        .await
 }
 
 pub async fn keys_changed_users(

@@ -609,6 +609,46 @@ async fn verify_cross_signing_signature_hygiene(
         .is_none(),
         "subordinate SSK2 signature survived master key replacement: {after_msk_rotation}"
     );
+
+    // Verify `delete_device_key_material` / `remove_device` acquires the per-user key-material
+    // advisory lock so sibling device uploads cannot race inline signature scrubbing:
+    let (lock_held_tx, lock_held_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let alice_for_lock = alice.to_owned();
+    let holder = tokio::spawn(async move {
+        use horme::RunQueryDsl;
+        crate::data::connect()
+            .transaction::<_, crate::data::DataError, _>(async |conn| {
+                diesel::sql_query("SELECT pg_advisory_xact_lock(hashtextextended($1, 7141319))")
+                    .bind::<diesel::sql_types::Text, _>(alice_for_lock.as_str())
+                    .execute(conn)
+                    .await?;
+                let _ = lock_held_tx.send(());
+                let _ = release_rx.await;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    });
+    lock_held_rx.await.unwrap();
+
+    let alice_for_del = alice.to_owned();
+    let del_task = tokio::spawn(async move {
+        crate::data::user::key::delete_device_key_material(
+            &alice_for_del,
+            crate::core::device_id!("ALICE_GHOST"),
+        )
+        .await
+        .unwrap();
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(
+        !del_task.is_finished(),
+        "delete_device_key_material must serialize behind lock_user_key_material"
+    );
+    let _ = release_tx.send(());
+    holder.await.unwrap();
+    del_task.await.unwrap();
 }
 
 async fn query_user_keys(service: &Service, token: &str, user: &UserId) -> Value {
