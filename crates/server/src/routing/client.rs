@@ -182,7 +182,9 @@ async fn search(
 ) -> JsonResult<SearchResBody> {
     let authed = depot.authed_info()?;
 
-    let search_criteria = body.search_categories.room_events.as_ref().unwrap();
+    let Some(search_criteria) = body.search_categories.room_events.as_ref() else {
+        return json_ok(SearchResBody::new(ResultCategories::new()));
+    };
     let room_events = crate::event::search::search_pdus(
         authed.user_id(),
         authed.device_id(),

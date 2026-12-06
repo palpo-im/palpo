@@ -11,7 +11,12 @@ use crate::core::federation::key::{
 };
 use crate::core::identifiers::*;
 use crate::data::schema::*;
-use crate::{AuthArgs, CjsonResult, DepotExt, JsonResult, cjson_ok, data, json_ok};
+use crate::exts::*;
+use crate::{AuthArgs, CjsonResult, JsonResult, MatrixError, cjson_ok, data, json_ok};
+
+#[cfg(test)]
+#[path = "user_review_tests.rs"]
+mod review_tests;
 
 pub fn router() -> Router {
     Router::with_path("user")
@@ -30,6 +35,9 @@ async fn claim_keys(
     _aa: AuthArgs,
     body: JsonBody<ClaimKeysReqBody>,
 ) -> CjsonResult<ClaimKeysResBody> {
+    if body.one_time_keys.keys().any(|user_id| !user_id.is_local()) {
+        return Err(MatrixError::invalid_param("User does not belong to this server.").into());
+    }
     let result = crate::user::claim_one_time_keys(&body.one_time_keys).await?;
 
     cjson_ok(ClaimKeysResBody {
@@ -45,6 +53,9 @@ async fn query_keys(
     depot: &mut Depot,
 ) -> CjsonResult<QueryKeysResBody> {
     let origin = depot.origin()?;
+    if body.device_keys.keys().any(|user_id| !user_id.is_local()) {
+        return Err(MatrixError::invalid_param("User does not belong to this server.").into());
+    }
     let result = crate::user::query_keys(
         None,
         &body.device_keys,
@@ -70,6 +81,12 @@ async fn get_devices(
 ) -> JsonResult<DevicesResBody> {
     let origin = depot.origin()?;
     let user_id = user_id.into_inner();
+    if !user_id.is_local() {
+        return Err(MatrixError::invalid_param("User does not belong to this server.").into());
+    }
+    if !data::user::user_exists(&user_id).await? {
+        return Err(MatrixError::not_found("User not found.").into());
+    }
     let stream_id = data::user::key::device_list_stream_id(&user_id).await?;
 
     let mut devices = vec![];
