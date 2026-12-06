@@ -308,6 +308,33 @@ async fn verify_key_upload_ownership_and_signatures(
     assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
     assert_eq!(err["errcode"], "M_INVALID_PARAM", "{err}");
 
+    // Tampered custom extension property after signing must fail signature verification
+    // rather than being stripped by typed deserialization.
+    let mut tampered_ext = sign_object(
+        json!({
+            "user_id": alice,
+            "device_id": alice_dev1,
+            "algorithms": ["m.olm.v1.curve25519-aes-sha2"],
+            "keys": {
+                format!("ed25519:{alice_dev1}"): public_key_b64(&dev1_pair),
+            },
+            "dehydrated": false,
+            "org.example.signed_ext": "keep-verbatim",
+        }),
+        alice,
+        &dev1_pair,
+    );
+    tampered_ext["org.example.signed_ext"] = json!("tampered-after-signing");
+    let (status, err) = send(
+        service,
+        "alice-token-1",
+        TestClient::post(format!("{CLIENT_V3}/keys/upload"))
+            .json(&json!({ "device_keys": tampered_ext })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
+    assert_eq!(err["errcode"], "M_INVALID_PARAM", "{err}");
+
     // Confirm zero side effects in PostgreSQL after all rejected uploads.
     assert!(
         data::user::get_device_keys(alice, alice_dev1)
@@ -347,9 +374,28 @@ async fn verify_cross_signing_signature_hygiene(
     alice_dev1: &OwnedDeviceId,
     alice_dev2: &OwnedDeviceId,
 ) {
-    // 1. Upload initial device keys for ALICE_DEV1 and ALICE_DEV2.
+    // 1. Upload initial device keys for ALICE_DEV1 (signed with explicit `"dehydrated": false` and
+    //    a custom Matrix extension field to ensure signature verification uses the exact uploaded
+    //    JSON rather than a lossy typed re-serialization) and ALICE_DEV2.
     let dev1_pair_v1 = keypair(alice_dev1.as_str());
-    let dev1_keys_v1 = make_device_keys(alice, alice_dev1.as_str(), &dev1_pair_v1, Some("Dev1 v1"));
+    let dev1_keys_v1 = sign_object(
+        json!({
+            "user_id": alice,
+            "device_id": alice_dev1,
+            "algorithms": ["m.olm.v1.curve25519-aes-sha2", "m.megolm.v1.aes-sha2"],
+            "keys": {
+                format!("ed25519:{alice_dev1}"): public_key_b64(&dev1_pair_v1),
+                format!("curve25519:{alice_dev1}"): public_key_b64(&dev1_pair_v1),
+            },
+            "dehydrated": false,
+            "org.example.signed_ext": "keep-verbatim",
+            "unsigned": {
+                "device_display_name": "Dev1 v1"
+            }
+        }),
+        alice,
+        &dev1_pair_v1,
+    );
     ok(
         service,
         "alice-token-1",
@@ -438,8 +484,19 @@ async fn verify_cross_signing_signature_hygiene(
     );
 
     // Re-uploading the queried `DeviceKeys` object (carrying self-signature + SSK1 signature
-    // + sibling device ALICE_DEV2 signature) alongside an OTK must succeed cleanly.
+    // + sibling device ALICE_DEV2 signature + explicit `dehydrated: false` + custom extension)
+    // alongside an OTK must succeed cleanly.
     let queried_dev1_obj = queried["device_keys"][alice.as_str()][alice_dev1.as_str()].clone();
+    assert_eq!(
+        queried_dev1_obj["dehydrated"],
+        json!(false),
+        "{queried_dev1_obj}"
+    );
+    assert_eq!(
+        queried_dev1_obj["org.example.signed_ext"],
+        json!("keep-verbatim"),
+        "{queried_dev1_obj}"
+    );
     let reupload_queried = ok(
         service,
         "alice-token-1",
@@ -457,11 +514,23 @@ async fn verify_cross_signing_signature_hygiene(
 
     // 4. Idempotent re-upload of ALICE_DEV1 (only unsigned display_name changed)
     // must preserve valid cross-signing signatures.
-    let dev1_keys_v1_renamed = make_device_keys(
+    let dev1_keys_v1_renamed = sign_object(
+        json!({
+            "user_id": alice,
+            "device_id": alice_dev1,
+            "algorithms": ["m.olm.v1.curve25519-aes-sha2", "m.megolm.v1.aes-sha2"],
+            "keys": {
+                format!("ed25519:{alice_dev1}"): public_key_b64(&dev1_pair_v1),
+                format!("curve25519:{alice_dev1}"): public_key_b64(&dev1_pair_v1),
+            },
+            "dehydrated": false,
+            "org.example.signed_ext": "keep-verbatim",
+            "unsigned": {
+                "device_display_name": "Dev1 renamed"
+            }
+        }),
         alice,
-        alice_dev1.as_str(),
         &dev1_pair_v1,
-        Some("Dev1 renamed"),
     );
     ok(
         service,

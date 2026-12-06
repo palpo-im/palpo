@@ -72,11 +72,18 @@ async fn query_keys(
 async fn upload_keys(
     _aa: AuthArgs,
     body: JsonBody<UploadKeysReqBody>,
+    req: &mut Request,
     depot: &mut Depot,
 ) -> JsonResult<UploadKeysResBody> {
     let authed = depot.authed_info()?;
     let user_id = authed.user_id();
     let device_id = authed.require_device_id()?;
+    let raw_body: Option<JsonValue> = req
+        .payload()
+        .await
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(bytes).ok());
+    let raw_device_keys = raw_body.as_ref().and_then(|v| v.get("device_keys"));
 
     let mut fallback_algorithms = HashSet::new();
     for key_id in body.fallback_keys.keys() {
@@ -89,7 +96,7 @@ async fn upload_keys(
     }
 
     if let Some(device_keys) = &body.device_keys {
-        validate_uploaded_device_keys(user_id, device_id, device_keys).await?;
+        validate_uploaded_device_keys(user_id, device_id, device_keys, raw_device_keys).await?;
     }
 
     for (key_id, one_time_key) in &body.one_time_keys {
@@ -97,7 +104,10 @@ async fn upload_keys(
     }
 
     if let Some(device_keys) = &body.device_keys {
-        crate::user::add_device_keys(user_id, device_id, device_keys).await?;
+        data::user::key::add_device_keys_with_raw(user_id, device_id, device_keys, raw_device_keys)
+            .await?;
+        key::mark_device_key_update(user_id, device_id).await?;
+        key::send_device_key_update(user_id, device_id).await?;
     }
 
     for (key_id, fallback_key) in &body.fallback_keys {
@@ -113,6 +123,7 @@ async fn validate_uploaded_device_keys(
     user_id: &UserId,
     device_id: &DeviceId,
     device_keys: &DeviceKeys,
+    raw_device_keys: Option<&JsonValue>,
 ) -> crate::AppResult<()> {
     if device_keys.user_id != user_id {
         return Err(crate::MatrixError::invalid_param(
@@ -168,8 +179,15 @@ async fn validate_uploaded_device_keys(
         .into());
     }
 
-    let raw_value = serde_json::to_value(device_keys)?;
-    verify_single_device_key_signature(&raw_value, user_id, &ed25519_key_id, ed25519_pub_key)?;
+    let owned_raw_fallback;
+    let raw_value = match raw_device_keys {
+        Some(raw) => raw,
+        None => {
+            owned_raw_fallback = serde_json::to_value(device_keys)?;
+            &owned_raw_fallback
+        }
+    };
+    verify_single_device_key_signature(raw_value, user_id, &ed25519_key_id, ed25519_pub_key)?;
 
     if user_sigs.len() > 1 {
         let extra_key_ids: Vec<String> = user_sigs
@@ -186,10 +204,10 @@ async fn validate_uploaded_device_keys(
             if sig_key_id.algorithm() == DeviceKeyAlgorithm::Ed25519
                 && let Some(dev_pub) = device_keys.keys.get(sig_key_id)
             {
-                verify_single_device_key_signature(&raw_value, user_id, sig_key_id, dev_pub)?;
+                verify_single_device_key_signature(raw_value, user_id, sig_key_id, dev_pub)?;
             } else if let Some(known_pub) = known_signing_pubs.get(sig_key_id.as_str()) {
                 verify_single_device_key_signature(
-                    &raw_value,
+                    raw_value,
                     user_id,
                     sig_key_id,
                     known_pub.encode().as_str(),

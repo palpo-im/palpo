@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::serde::{Base64, StringEnum};
+use crate::serde::{Base64, JsonValue, StringEnum};
 use crate::{EventEncryptionAlgorithm, OwnedDeviceId, OwnedDeviceKeyId, OwnedUserId, PrivOwnedStr};
 
 /// Identity keys for a device.
@@ -41,9 +41,16 @@ pub struct DeviceKeys {
     /// Whether the device is a dehydrated device (MSC3814).
     ///
     /// Preserved verbatim so the stored and republished keys match the object
-    /// the client signed; omitted for ordinary devices.
-    #[serde(default, skip_serializing_if = "crate::serde::is_default")]
-    pub dehydrated: bool,
+    /// the client signed; omitted when absent in the uploaded payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dehydrated: Option<bool>,
+
+    /// Additional signed custom or unstable fields preserved verbatim so stored
+    /// and republished device keys match the exact JSON object signed by the
+    /// client.
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[salvo(schema(skip))]
+    pub extra_data: BTreeMap<String, JsonValue>,
 }
 
 impl DeviceKeys {
@@ -63,7 +70,8 @@ impl DeviceKeys {
             keys,
             signatures,
             unsigned: Default::default(),
-            dehydrated: false,
+            dehydrated: None,
+            extra_data: Default::default(),
         }
     }
 }

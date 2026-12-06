@@ -179,6 +179,15 @@ pub async fn add_device_keys(
     device_id: &DeviceId,
     device_keys: &DeviceKeys,
 ) -> DataResult<()> {
+    add_device_keys_with_raw(user_id, device_id, device_keys, None).await
+}
+
+pub async fn add_device_keys_with_raw(
+    user_id: &UserId,
+    device_id: &DeviceId,
+    device_keys: &DeviceKeys,
+    raw_device_keys: Option<&JsonValue>,
+) -> DataResult<()> {
     if device_keys.user_id != user_id {
         return Err(crate::core::MatrixError::invalid_param(
             "Device keys user_id does not match the authenticated user.",
@@ -200,7 +209,10 @@ pub async fn add_device_keys(
         }
     }
 
-    let new_key_data = serde_json::to_value(device_keys)?;
+    let new_key_data = match raw_device_keys {
+        Some(raw) => raw.clone(),
+        None => serde_json::to_value(device_keys)?,
+    };
     let new_signable = signable_canonical_json(&new_key_data)?;
     let new_device_key = NewDbDeviceKey {
         user_id: user_id.to_owned(),
@@ -465,19 +477,25 @@ async fn scrub_superseded_inline_device_signatures<
         .select((e2e_device_keys::id, e2e_device_keys::key_data))
         .load::<(i64, JsonValue)>(conn)
         .await?;
-    for (row_id, raw) in devices {
-        let Ok(mut dev_keys) = serde_json::from_value::<DeviceKeys>(raw) else {
-            continue;
-        };
+    for (row_id, mut raw) in devices {
         let mut scrubbed = false;
-        if let Some(user_sigs) = dev_keys.signatures.get_mut(user_id) {
+        if let Some(user_sigs) = raw
+            .get_mut("signatures")
+            .and_then(JsonValue::as_object_mut)
+            .and_then(|sigs| sigs.get_mut(user_id.as_str()))
+            .and_then(JsonValue::as_object_mut)
+        {
             let before = user_sigs.len();
-            user_sigs.retain(|k, _| !superseded_origins.contains(k));
+            user_sigs.retain(|k, _| {
+                DeviceKeyId::parse(k)
+                    .map(|parsed| !superseded_origins.contains(&parsed))
+                    .unwrap_or(true)
+            });
             scrubbed = user_sigs.len() != before;
         }
         if scrubbed {
             diesel::update(e2e_device_keys::table.find(row_id))
-                .set(e2e_device_keys::key_data.eq(serde_json::to_value(&dev_keys)?))
+                .set(e2e_device_keys::key_data.eq(raw))
                 .execute(conn)
                 .await?;
         }
