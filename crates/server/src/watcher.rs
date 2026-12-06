@@ -27,9 +27,17 @@ pub(crate) struct WatchSnapshot {
     #[diesel(sql_type = diesel::sql_types::BigInt)]
     fallback_max_id: i64,
     #[diesel(sql_type = diesel::sql_types::BigInt)]
+    peek_count: i64,
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
+    peek_max_id: i64,
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
     membership_id: i64,
     #[diesel(sql_type = diesel::sql_types::BigInt)]
+    invite_admitted_sn: i64,
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
     event_sn: i64,
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
+    sticky_sn: i64,
     #[diesel(sql_type = diesel::sql_types::BigInt)]
     account_data_sn: i64,
     #[diesel(sql_type = diesel::sql_types::BigInt)]
@@ -47,8 +55,12 @@ impl WatchSnapshot {
             || self.otk_max_id != previous.otk_max_id
             || self.fallback_unused_count != previous.fallback_unused_count
             || self.fallback_max_id != previous.fallback_max_id
+            || self.peek_count != previous.peek_count
+            || self.peek_max_id != previous.peek_max_id
             || self.membership_id > previous.membership_id
+            || self.invite_admitted_sn > previous.invite_admitted_sn
             || self.event_sn > previous.event_sn
+            || self.sticky_sn > previous.sticky_sn
             || self.account_data_sn > previous.account_data_sn
             || self.profile_sn > previous.profile_sn
     }
@@ -67,6 +79,12 @@ pub(crate) async fn load_watch_snapshot(
                 SELECT DISTINCT ON (room_id) room_id, membership FROM room_users
                 WHERE user_id = $1 ORDER BY room_id, id DESC
             ) AS memberships WHERE membership = 'join'
+        ), peeked_rooms AS (
+            SELECT room_id FROM user_peeks WHERE user_id = $1 AND device_id = $2
+        ), watched_rooms AS (
+            SELECT room_id FROM joined_rooms
+            UNION
+            SELECT room_id FROM peeked_rooms
         ), shared_users AS (
             SELECT user_id FROM (
                 SELECT DISTINCT ON (user_id, room_id) user_id, membership
@@ -84,8 +102,12 @@ pub(crate) async fn load_watch_snapshot(
           COALESCE((SELECT MAX(id) FROM e2e_one_time_keys WHERE user_id = $1 AND device_id = $2), 0) AS otk_max_id,
           (SELECT COUNT(*) FROM e2e_fallback_keys WHERE user_id = $1 AND device_id = $2 AND used_at IS NULL) AS fallback_unused_count,
           COALESCE((SELECT MAX(id) FROM e2e_fallback_keys WHERE user_id = $1 AND device_id = $2), 0) AS fallback_max_id,
-          COALESCE((SELECT MAX(id) FROM room_users WHERE user_id = $1 OR room_id IN (SELECT room_id FROM joined_rooms)), 0) AS membership_id,
-          COALESCE((SELECT MAX(live_published_sn) FROM event_points WHERE live_published_sn IS NOT NULL AND room_id IN (SELECT room_id FROM joined_rooms)), 0) AS event_sn,
+          (SELECT COUNT(*) FROM user_peeks WHERE user_id = $1 AND device_id = $2) AS peek_count,
+          COALESCE((SELECT MAX(id) FROM user_peeks WHERE user_id = $1 AND device_id = $2), 0) AS peek_max_id,
+          COALESCE((SELECT MAX(id) FROM room_users WHERE user_id = $1 OR room_id IN (SELECT room_id FROM watched_rooms)), 0) AS membership_id,
+          COALESCE((SELECT MAX(a.admitted_sn) FROM room_invite_admissions a INNER JOIN room_users ru ON ru.id = a.room_user_id WHERE ru.user_id = $1), 0) AS invite_admitted_sn,
+          COALESCE((SELECT MAX(live_published_sn) FROM event_points WHERE live_published_sn IS NOT NULL AND room_id IN (SELECT room_id FROM watched_rooms)), 0) AS event_sn,
+          COALESCE((SELECT MAX(deliver_sn) FROM event_stickies WHERE deliver_sn IS NOT NULL AND room_id IN (SELECT room_id FROM watched_rooms)), 0) AS sticky_sn,
           COALESCE((SELECT MAX(occur_sn) FROM user_datas WHERE user_id = $1), 0) AS account_data_sn,
           CASE WHEN $3 THEN COALESCE((
             SELECT MAX(occur_sn) FROM user_profile_changes WHERE user_id = $1 OR user_id IN (SELECT user_id FROM shared_users)
@@ -719,6 +741,77 @@ mod shutdown_and_index_review_tests {
                 .as_array()
                 .is_some_and(|arr| arr.iter().any(|u| u == "@bob:pr4.example")),
             "peer device key change during long-poll must refresh sync response: {refreshed_sync}"
+        );
+
+        // 4c. Verify events arriving in a world-readable peeked room (where alice is NOT a
+        //     member) during an idle long-poll refresh sync and deliver `rooms.peek`.
+        let peek_room_res = authed_json(
+            TestClient::post("http://localhost/_matrix/client/v3/createRoom")
+                .add_header("Authorization", "Bearer bob", true)
+                .json(&json!({
+                    "preset": "public_chat",
+                    "initial_state": [{
+                        "type": "m.room.history_visibility",
+                        "state_key": "",
+                        "content": { "history_visibility": "world_readable" }
+                    }]
+                })),
+            &service,
+        )
+        .await;
+        let peek_room: OwnedRoomId = peek_room_res["room_id"]
+            .as_str()
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let alice_uid = UserId::parse("@alice:pr4.example").unwrap();
+        crate::data::room::peek::add_user_peek(&alice_uid, "D".into(), &peek_room)
+            .await
+            .unwrap();
+        let peek_baseline_sync = authed_json(
+            TestClient::get("http://localhost/_matrix/client/v3/sync")
+                .query("since", refreshed_sync["next_batch"].as_str().unwrap())
+                .add_header("Authorization", "Bearer alice", true),
+            &service,
+        )
+        .await;
+        let peek_since = peek_baseline_sync["next_batch"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let peek_room_bg = peek_room.clone();
+        let service_peek = Service::new(crate::routing::root());
+        let send_in_peeked = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let sent = authed_json(
+                TestClient::put(format!(
+                    "http://localhost/_matrix/client/v3/rooms/{peek_room_bg}/send/m.room.message/txn-peek-1"
+                ))
+                .add_header("Authorization", "Bearer bob", true)
+                .json(&json!({ "msgtype": "m.text", "body": "live peek event" })),
+                &service_peek,
+            )
+            .await;
+            sent["event_id"].as_str().unwrap().to_owned()
+        });
+        let peek_poll_sync = authed_json(
+            TestClient::get("http://localhost/_matrix/client/v3/sync")
+                .query("since", &peek_since)
+                .query("timeout", "150")
+                .add_header("Authorization", "Bearer alice", true),
+            &service,
+        )
+        .await;
+        let peek_event_id = send_in_peeked.await.unwrap();
+        let peek_rooms_obj = peek_poll_sync["rooms"]
+            .get("peek")
+            .or_else(|| peek_poll_sync["rooms"].get("org.matrix.msc2753.peek"))
+            .expect("sync response must contain peeked rooms map");
+        assert!(
+            peek_rooms_obj[peek_room.as_str()]["timeline"]["events"]
+                .as_array()
+                .is_some_and(|evs| evs.iter().any(|ev| ev["event_id"] == peek_event_id)),
+            "event in peeked world-readable room during long-poll must refresh sync: {peek_poll_sync}"
         );
 
         // 5. Verify graceful shutdown: /ready -> 200 before shutdown, then
