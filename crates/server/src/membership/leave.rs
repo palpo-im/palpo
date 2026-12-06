@@ -21,6 +21,14 @@ use crate::{
 
 // Make a user leave all their joined, invited, and knocked rooms
 pub async fn leave_all_rooms(user_id: &UserId) -> AppResult<()> {
+    leave_all_rooms_inner(user_id, false).await
+}
+
+pub async fn leave_all_rooms_for_erasure(user_id: &UserId) -> AppResult<()> {
+    leave_all_rooms_inner(user_id, true).await
+}
+
+async fn leave_all_rooms_inner(user_id: &UserId, erase_profile: bool) -> AppResult<()> {
     let room_memberships = room_users::table
         .filter(room_users::user_id.eq(user_id))
         .distinct_on(room_users::room_id)
@@ -34,10 +42,17 @@ pub async fn leave_all_rooms(user_id: &UserId) -> AppResult<()> {
             matches!(membership.as_str(), "join" | "invite" | "knock").then_some(room_id)
         })
         .collect::<Vec<_>>();
+    let mut first_err: Option<AppError> = None;
     for room_id in all_room_ids {
-        if let Err(e) = leave_room(user_id, &room_id, None).await {
+        if let Err(e) = leave_room_inner(user_id, &room_id, None, erase_profile).await {
             warn!(%user_id, %room_id, "failed to leave room during leave_all_rooms: {e}");
+            if erase_profile && first_err.is_none() {
+                first_err = Some(e);
+            }
         }
+    }
+    if let Some(err) = first_err {
+        return Err(err);
     }
     Ok(())
 }
@@ -47,18 +62,27 @@ pub async fn leave_room(
     room_id: &RoomId,
     reason: Option<String>,
 ) -> AppResult<()> {
+    leave_room_inner(user_id, room_id, reason, false).await
+}
+
+async fn leave_room_inner(
+    user_id: &UserId,
+    room_id: &RoomId,
+    reason: Option<String>,
+    erase_profile: bool,
+) -> AppResult<()> {
     // Ask a remote server if we don't have this room
     let conf = config::get();
 
     if room::is_server_joined(&conf.server_name, room_id).await? {
         // If only this server in room, leave locally.
-        if let Err(e) = leave_room_local(user_id, room_id, reason.clone()).await {
+        if let Err(e) = leave_room_local(user_id, room_id, reason.clone(), erase_profile).await {
             warn!("failed to leave room {} locally: {}", user_id, e);
         } else {
             return Ok(());
         }
     }
-    match leave_room_remote(user_id, room_id).await {
+    match leave_room_remote(user_id, room_id, erase_profile).await {
         Ok((event_id, event_sn)) => {
             let last_state = state::get_user_state(user_id, room_id).await?;
 
@@ -78,7 +102,7 @@ pub async fn leave_room(
         Err(e) => {
             warn!("failed to leave room {} remotely: {}", user_id, e);
             if !room::has_any_other_server(room_id, &conf.server_name).await? {
-                leave_room_local(user_id, room_id, reason).await?;
+                leave_room_local(user_id, room_id, reason, erase_profile).await?;
                 Ok(())
             } else {
                 Err(e)
@@ -91,6 +115,7 @@ async fn leave_room_local(
     user_id: &UserId,
     room_id: &RoomId,
     reason: Option<String>,
+    erase_profile: bool,
 ) -> AppResult<(OwnedEventId, Seqnum)> {
     let member_event =
         room::get_state(room_id, &StateEventType::RoomMember, user_id.as_str(), None).await?;
@@ -102,6 +127,11 @@ async fn leave_room_local(
     event_content.membership = MembershipState::Leave;
     event_content.reason = reason;
     event_content.join_authorized_via_users_server = None;
+    if erase_profile {
+        event_content.display_name = None;
+        event_content.avatar_url = None;
+        event_content.blurhash = None;
+    }
 
     let pdu = timeline::build_and_append_pdu(
         PduBuilder {
@@ -135,6 +165,7 @@ async fn leave_room_local(
 async fn leave_room_remote(
     user_id: &UserId,
     room_id: &RoomId,
+    erase_profile: bool,
 ) -> AppResult<(OwnedEventId, Seqnum)> {
     let mut make_leave_response_and_server =
         Err(AppError::public("no server available to assist in leaving"));
@@ -200,6 +231,14 @@ async fn leave_room_remote(
     }
     // We don't leave the event id in the pdu because that's only allowed in v1 or v2 rooms
     leave_event_stub.remove("event_id");
+    if erase_profile
+        && let Some(CanonicalJsonValue::Object(content)) = leave_event_stub.get_mut("content")
+    {
+        content.remove("displayname");
+        content.remove("avatar_url");
+        content.remove("xyz.amorgan.blurhash");
+        content.remove("blurhash");
+    }
 
     // In order to create a compatible ref hash (EventID) the `hashes` field needs to be present
     crate::server_key::hash_and_sign_event(&mut leave_event_stub, &room_version_id)?;

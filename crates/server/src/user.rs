@@ -304,22 +304,35 @@ pub async fn full_user_deactivate_with_erase(
     erase: bool,
 ) -> AppResult<()> {
     let erase = erase || has_pending_account_erasure(user_id).await;
+    let mut erasure_err: Option<AppError> = None;
 
     if !erase {
         data::user::deactivate(user_id).await?;
         if let Err(e) = remove_all_devices(user_id).await {
             tracing::warn!(%user_id, "failed to remove devices during deactivation: {e}");
         }
+        data::user::delete_profile(user_id).await.ok();
     } else {
         persist_pending_account_erasure(user_id).await?;
-        if let Err(e) = profile::set_display_name(user_id, None).await {
-            tracing::warn!(%user_id, "failed to clear display name during deactivation erase: {e}");
-        }
-        if let Err(e) = profile::set_avatar(user_id, None, None).await {
-            tracing::warn!(%user_id, "failed to clear avatar during deactivation erase: {e}");
-        }
+        record_erasure_err(
+            &mut erasure_err,
+            user_id,
+            "clear_display_name",
+            profile::set_display_name(user_id, None).await,
+        );
+        record_erasure_err(
+            &mut erasure_err,
+            user_id,
+            "clear_avatar",
+            profile::set_avatar(user_id, None, None).await,
+        );
+        record_erasure_err(
+            &mut erasure_err,
+            user_id,
+            "delete_profile",
+            data::user::delete_profile(user_id).await,
+        );
     }
-    data::user::delete_profile(user_id).await.ok();
 
     for room_id in all_joined_rooms {
         let state_lock = room::lock_state(room_id).await;
@@ -364,20 +377,40 @@ pub async fn full_user_deactivate_with_erase(
         }
     }
 
-    if let Err(e) = crate::membership::leave_all_rooms(user_id).await {
-        tracing::warn!(%user_id, "failed to leave all rooms during deactivation: {e}");
-    }
-
-    if erase {
-        if let Err(e) = erase_user_data_before_auth_revocation(user_id, all_joined_rooms).await {
+    if !erase {
+        if let Err(e) = crate::membership::leave_all_rooms(user_id).await {
+            tracing::warn!(%user_id, "failed to leave all rooms during deactivation: {e}");
+        }
+    } else {
+        record_erasure_err(
+            &mut erasure_err,
+            user_id,
+            "leave_all_rooms_for_erasure",
+            crate::membership::leave_all_rooms_for_erasure(user_id).await,
+        );
+        record_erasure_err(
+            &mut erasure_err,
+            user_id,
+            "erase_user_data",
+            erase_user_data_before_auth_revocation(user_id, all_joined_rooms).await,
+        );
+        if let Some(err) = erasure_err {
+            spawn_pending_erasure_retry_loop(false);
+            return Err(err);
+        }
+        if let Err(e) = data::user::deactivate(user_id).await {
+            spawn_pending_erasure_retry_loop(false);
+            return Err(e.into());
+        }
+        if let Err(e) = remove_all_devices(user_id).await {
+            tracing::warn!(%user_id, "failed to remove devices during erasure: {e}");
             spawn_pending_erasure_retry_loop(false);
             return Err(e);
         }
-        data::user::deactivate(user_id).await?;
-        if let Err(e) = remove_all_devices(user_id).await {
-            tracing::warn!(%user_id, "failed to remove devices after erasure: {e}");
+        if let Err(e) = finalize_erased_auth_records(user_id).await {
+            spawn_pending_erasure_retry_loop(false);
+            return Err(e);
         }
-        finalize_erased_auth_records(user_id).await?;
     }
 
     Ok(())
@@ -571,6 +604,48 @@ async fn erase_user_data_before_auth_revocation(
     record_erasure_err(
         &mut first_err,
         user_id,
+        "user_profile_changes",
+        diesel::delete(
+            user_profile_changes::table.filter(user_profile_changes::user_id.eq(user_id)),
+        )
+        .execute(&mut conn)
+        .await,
+    );
+    record_erasure_err(
+        &mut first_err,
+        user_id,
+        "user_peeks",
+        diesel::delete(user_peeks::table.filter(user_peeks::user_id.eq(user_id)))
+            .execute(&mut conn)
+            .await,
+    );
+    record_erasure_err(
+        &mut first_err,
+        user_id,
+        "room_typings",
+        diesel::delete(room_typings::table.filter(room_typings::user_id.eq(user_id)))
+            .execute(&mut conn)
+            .await,
+    );
+    record_erasure_err(
+        &mut first_err,
+        user_id,
+        "delayed_events",
+        diesel::delete(delayed_events::table.filter(delayed_events::user_id.eq(user_id)))
+            .execute(&mut conn)
+            .await,
+    );
+    record_erasure_err(
+        &mut first_err,
+        user_id,
+        "threepid_id_servers",
+        diesel::delete(threepid_id_servers::table.filter(threepid_id_servers::user_id.eq(user_id)))
+            .execute(&mut conn)
+            .await,
+    );
+    record_erasure_err(
+        &mut first_err,
+        user_id,
         "room_users_forgotten",
         diesel::update(
             room_users::table
@@ -596,6 +671,9 @@ async fn finalize_erased_auth_records(user_id: &UserId) -> AppResult<()> {
     use crate::data::schema::*;
 
     let mut conn = data::db();
+    diesel::delete(user_passwords::table.filter(user_passwords::user_id.eq(user_id)))
+        .execute(&mut conn)
+        .await?;
     diesel::delete(user_uiaa_datas::table.filter(user_uiaa_datas::user_id.eq(user_id)))
         .execute(&mut conn)
         .await?;

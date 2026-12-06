@@ -518,7 +518,25 @@ async fn run() {
         .unwrap();
     assert_eq!(remaining_profiles, 0);
 
+    let remaining_profile_changes: i64 = user_profile_changes::table
+        .filter(user_profile_changes::user_id.eq(alice.as_str()))
+        .count()
+        .get_result(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(remaining_profile_changes, 0);
+
+    let remaining_passwords: i64 = user_passwords::table
+        .filter(user_passwords::user_id.eq(alice.as_str()))
+        .count()
+        .get_result(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(remaining_passwords, 0);
+
     // Verify knocked room transitioned Alice's membership from `knock` to `leave`
+    // AND cleared Alice's profile fields directly on the leave event (even though
+    // `profile::propagate` only updates joined rooms).
     let knock_member_after = ok_json(
         &service,
         "bob-tok",
@@ -528,6 +546,8 @@ async fn run() {
     )
     .await;
     assert_eq!(knock_member_after["membership"], "leave");
+    assert!(knock_member_after.get("displayname").is_none());
+    assert!(knock_member_after.get("avatar_url").is_none());
 
     let latest_knock_room_membership: String = room_users::table
         .filter(room_users::room_id.eq(knock_room.as_str()))
