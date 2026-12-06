@@ -844,6 +844,15 @@ mod shutdown_and_index_review_tests {
             server.serve(server_service).await;
         });
 
+        let pre_shutdown_sync = authed_json(
+            TestClient::get("http://localhost/_matrix/client/v3/sync")
+                .query("since", peek_poll_sync["next_batch"].as_str().unwrap())
+                .add_header("Authorization", "Bearer alice", true),
+            &service,
+        )
+        .await;
+        let sync_since = pre_shutdown_sync["next_batch"].as_str().unwrap().to_owned();
+
         let alice = UserId::parse("@alice:pr4.example").unwrap();
         let baseline = load_watch_snapshot(&alice, "D".into(), false)
             .await
@@ -854,7 +863,6 @@ mod shutdown_and_index_review_tests {
             );
 
         let router = service.router();
-        let sync_since = idle_since.clone();
         let inflight_sync = tokio::spawn(async move {
             TestClient::get("http://localhost/_matrix/client/v3/sync")
                 .query("since", &sync_since)
