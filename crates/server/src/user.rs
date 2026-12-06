@@ -174,18 +174,21 @@ pub async fn full_user_deactivate(
     full_user_deactivate_with_erase(user_id, all_joined_rooms, false).await
 }
 
-pub const PENDING_ERASURE_ACCOUNT_DATA_TYPE: &str = "io.palpo.pending_account_erasure";
+pub const PENDING_ERASURE_SESSION_TYPE: &str = "pending_account_erasure";
+pub const PENDING_ERASURE_SESSION_ID: &str = "__pending_account_erasure__";
 
 static PENDING_ERASURE_SWEEPER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static STARTUP_ERASURE_SWEEP_INIT: OnceLock<()> = OnceLock::new();
 
-pub fn ensure_background_erasure_recovery() {
+/// Called during server startup so unfinished `erase: true` deactivations persisted before a
+/// crash or restart resume automatically without waiting for another client request.
+pub fn start_pending_erasure_recovery() {
     STARTUP_ERASURE_SWEEP_INIT.get_or_init(|| {
-        spawn_pending_erasure_retry_loop();
+        spawn_pending_erasure_retry_loop(true);
     });
 }
 
-fn spawn_pending_erasure_retry_loop() {
+fn spawn_pending_erasure_retry_loop(run_immediately: bool) {
     if PENDING_ERASURE_SWEEPER_ACTIVE
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
@@ -197,8 +200,12 @@ fn spawn_pending_erasure_retry_loop() {
         return;
     };
     handle.spawn(async move {
+        let mut first_pass = run_immediately;
         loop {
-            tokio::time::sleep(Duration::from_secs(30)).await;
+            if !first_pass {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+            first_pass = false;
             match pending_erasure_users().await {
                 Ok(users) if users.is_empty() => break,
                 Ok(_) => {
@@ -215,26 +222,45 @@ fn spawn_pending_erasure_retry_loop() {
     });
 }
 
-async fn has_pending_account_erasure(user_id: &UserId) -> bool {
-    use crate::data::schema::user_datas;
+async fn persist_pending_account_erasure(user_id: &UserId) -> AppResult<()> {
+    use crate::data::schema::user_sessions;
 
-    user_datas::table
-        .filter(user_datas::user_id.eq(user_id))
-        .filter(user_datas::room_id.is_null())
-        .filter(user_datas::data_type.eq(PENDING_ERASURE_ACCOUNT_DATA_TYPE))
-        .select(user_datas::id)
+    diesel::insert_into(user_sessions::table)
+        .values((
+            user_sessions::user_id.eq(user_id),
+            user_sessions::session_id.eq(PENDING_ERASURE_SESSION_ID),
+            user_sessions::session_type.eq(PENDING_ERASURE_SESSION_TYPE),
+            user_sessions::value.eq(serde_json::json!({ "pending": true })),
+            user_sessions::expires_at.eq(i64::MAX),
+            user_sessions::created_at.eq(UnixMillis::now()),
+        ))
+        .on_conflict((user_sessions::user_id, user_sessions::session_id))
+        .do_nothing()
+        .execute(&mut data::db())
+        .await?;
+    Ok(())
+}
+
+async fn has_pending_account_erasure(user_id: &UserId) -> bool {
+    use crate::data::schema::user_sessions;
+
+    user_sessions::table
+        .filter(user_sessions::user_id.eq(user_id))
+        .filter(user_sessions::session_id.eq(PENDING_ERASURE_SESSION_ID))
+        .filter(user_sessions::session_type.eq(PENDING_ERASURE_SESSION_TYPE))
+        .select(user_sessions::id)
         .first::<i64>(&mut data::db())
         .await
         .is_ok()
 }
 
 async fn pending_erasure_users() -> AppResult<Vec<OwnedUserId>> {
-    use crate::data::schema::user_datas;
+    use crate::data::schema::user_sessions;
 
-    Ok(user_datas::table
-        .filter(user_datas::room_id.is_null())
-        .filter(user_datas::data_type.eq(PENDING_ERASURE_ACCOUNT_DATA_TYPE))
-        .select(user_datas::user_id)
+    Ok(user_sessions::table
+        .filter(user_sessions::session_id.eq(PENDING_ERASURE_SESSION_ID))
+        .filter(user_sessions::session_type.eq(PENDING_ERASURE_SESSION_TYPE))
+        .select(user_sessions::user_id)
         .distinct()
         .load::<OwnedUserId>(&mut data::db())
         .await?)
@@ -285,13 +311,7 @@ pub async fn full_user_deactivate_with_erase(
             tracing::warn!(%user_id, "failed to remove devices during deactivation: {e}");
         }
     } else {
-        data::user::set_data(
-            user_id,
-            None,
-            PENDING_ERASURE_ACCOUNT_DATA_TYPE,
-            serde_json::json!({ "pending": true }),
-        )
-        .await?;
+        persist_pending_account_erasure(user_id).await?;
         if let Err(e) = profile::set_display_name(user_id, None).await {
             tracing::warn!(%user_id, "failed to clear display name during deactivation erase: {e}");
         }
@@ -350,7 +370,7 @@ pub async fn full_user_deactivate_with_erase(
 
     if erase {
         if let Err(e) = erase_user_data_before_auth_revocation(user_id, all_joined_rooms).await {
-            spawn_pending_erasure_retry_loop();
+            spawn_pending_erasure_retry_loop(false);
             return Err(e);
         }
         data::user::deactivate(user_id).await?;
@@ -421,10 +441,18 @@ async fn erase_user_data_before_auth_revocation(
         &mut first_err,
         user_id,
         "user_datas",
+        diesel::delete(user_datas::table.filter(user_datas::user_id.eq(user_id)))
+            .execute(&mut conn)
+            .await,
+    );
+    record_erasure_err(
+        &mut first_err,
+        user_id,
+        "user_sessions_non_erasure",
         diesel::delete(
-            user_datas::table
-                .filter(user_datas::user_id.eq(user_id))
-                .filter(user_datas::data_type.ne(PENDING_ERASURE_ACCOUNT_DATA_TYPE)),
+            user_sessions::table
+                .filter(user_sessions::user_id.eq(user_id))
+                .filter(user_sessions::session_type.ne(PENDING_ERASURE_SESSION_TYPE)),
         )
         .execute(&mut conn)
         .await,
@@ -574,13 +602,6 @@ async fn finalize_erased_auth_records(user_id: &UserId) -> AppResult<()> {
     diesel::delete(user_sessions::table.filter(user_sessions::user_id.eq(user_id)))
         .execute(&mut conn)
         .await?;
-    diesel::delete(
-        user_datas::table
-            .filter(user_datas::user_id.eq(user_id))
-            .filter(user_datas::data_type.eq(PENDING_ERASURE_ACCOUNT_DATA_TYPE)),
-    )
-    .execute(&mut conn)
-    .await?;
     Ok(())
 }
 

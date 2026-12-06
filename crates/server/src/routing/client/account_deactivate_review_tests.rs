@@ -874,14 +874,26 @@ async fn run() {
         .await
         .unwrap();
     assert_eq!(dave_secret_remaining, 0);
-    let dave_marker_count: i64 = user_datas::table
-        .filter(user_datas::user_id.eq(dave.as_str()))
-        .filter(user_datas::data_type.eq(crate::user::PENDING_ERASURE_ACCOUNT_DATA_TYPE))
+    let dave_marker_count: i64 = user_sessions::table
+        .filter(user_sessions::user_id.eq(dave.as_str()))
+        .filter(user_sessions::session_id.eq(crate::user::PENDING_ERASURE_SESSION_ID))
+        .filter(user_sessions::session_type.eq(crate::user::PENDING_ERASURE_SESSION_TYPE))
         .count()
         .get_result(&mut conn)
         .await
         .unwrap();
     assert_eq!(dave_marker_count, 1);
+
+    // Client-writable account_data CANNOT spoof server-only pending erasure authorization:
+    ok_json(
+        &service,
+        "bob-tok",
+        TestClient::put(format!(
+            "http://localhost/_matrix/client/v3/user/{bob}/account_data/io.palpo.pending_account_erasure"
+        ))
+        .json(&json!({"pending": true})),
+    )
+    .await;
 
     // Dave's token is still valid so the client can retry once storage recovers:
     let (dave_whoami_mid, _) = send_json(
@@ -926,13 +938,13 @@ async fn run() {
         .await
         .unwrap();
     assert_eq!(dave_all_media_after, 0);
-    let dave_all_user_datas_after: i64 = user_datas::table
-        .filter(user_datas::user_id.eq(dave.as_str()))
+    let dave_all_sessions_after: i64 = user_sessions::table
+        .filter(user_sessions::user_id.eq(dave.as_str()))
         .count()
         .get_result(&mut conn)
         .await
         .unwrap();
-    assert_eq!(dave_all_user_datas_after, 0);
+    assert_eq!(dave_all_sessions_after, 0);
     let (dave_whoami_after, _) = send_json(
         &service,
         Some("dave-tok"),
@@ -981,6 +993,17 @@ async fn run() {
 
     let recovered = crate::user::retry_pending_account_erasures().await.unwrap();
     assert_eq!(recovered, 1);
+    let (bob_still_active, _) = send_json(
+        &service,
+        Some("bob-tok"),
+        TestClient::get("http://localhost/_matrix/client/v3/account/whoami"),
+    )
+    .await;
+    assert_eq!(
+        bob_still_active,
+        StatusCode::OK,
+        "account_data write without UIAA must never trigger pending erasure"
+    );
     let erin_media_after: i64 = media_metadatas::table
         .filter(media_metadatas::created_by.eq(erin.as_str()))
         .count()
@@ -988,13 +1011,13 @@ async fn run() {
         .await
         .unwrap();
     assert_eq!(erin_media_after, 0);
-    let erin_datas_after: i64 = user_datas::table
-        .filter(user_datas::user_id.eq(erin.as_str()))
+    let erin_sessions_after: i64 = user_sessions::table
+        .filter(user_sessions::user_id.eq(erin.as_str()))
         .count()
         .get_result(&mut conn)
         .await
         .unwrap();
-    assert_eq!(erin_datas_after, 0);
+    assert_eq!(erin_sessions_after, 0);
     let (erin_whoami_after, _) = send_json(
         &service,
         Some("erin-tok"),

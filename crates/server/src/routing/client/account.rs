@@ -91,7 +91,6 @@ async fn deactivate(
     depot: &mut Depot,
     res: &mut Response,
 ) -> JsonResult<DeactivateResBody> {
-    crate::user::ensure_background_erasure_recovery();
     let authed = depot.authed_info()?;
 
     let mut uiaa_info = UiaaInfo {
@@ -162,7 +161,6 @@ pub(super) async fn delete_account_data_msc3391(
     account_type: PathParam<String>,
     depot: &mut Depot,
 ) -> EmptyResult {
-    crate::user::ensure_background_erasure_recovery();
     let authed = depot.authed_info()?;
     let user_id = user_id.into_inner();
     if user_id != authed.user_id() {
@@ -198,7 +196,6 @@ pub(super) async fn delete_room_account_data_msc3391(
     account_type: PathParam<String>,
     depot: &mut Depot,
 ) -> EmptyResult {
-    crate::user::ensure_background_erasure_recovery();
     let authed = depot.authed_info()?;
     let user_id = user_id.into_inner();
     if user_id != authed.user_id() {
