@@ -750,19 +750,18 @@ async fn upgrade(
     .await
     {
         Ok(content) => content,
-        Err(error) if error.is_not_found() => {
-            let mut fallback = RoomPowerLevelsEventContent::new(&old_version_rules.authorization);
-            if !old_version_rules
-                .authorization
-                .explicitly_privilege_room_creators
-            {
-                let old_create = room::get_create(&room_id).await?;
-                for creator in old_create.creators()? {
-                    fallback.users.entry(creator).or_insert(100);
-                }
-            }
-            fallback
-        }
+        Err(error) if error.is_not_found() => RoomPowerLevelsEventContent {
+            ban: old_power_levels.ban,
+            events: old_power_levels.events.clone(),
+            events_default: old_power_levels.events_default,
+            invite: old_power_levels.invite,
+            kick: old_power_levels.kick,
+            redact: old_power_levels.redact,
+            state_default: old_power_levels.state_default,
+            users: old_power_levels.users.clone(),
+            users_default: old_power_levels.users_default,
+            notifications: old_power_levels.notifications.clone(),
+        },
         Err(error) => return Err(error),
     };
 
@@ -816,9 +815,11 @@ async fn upgrade(
             new_power_levels_event_content.users.remove(creator);
         }
         new_power_levels_event_content.users.remove(sender_id);
-    } else if old_version_rules
-        .authorization
-        .explicitly_privilege_room_creators
+    } else if old_power_levels.for_user(sender_id)
+        == crate::core::events::room::power_levels::UserPowerLevel::Infinite
+        || old_version_rules
+            .authorization
+            .explicitly_privilege_room_creators
     {
         new_power_levels_event_content
             .users

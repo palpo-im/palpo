@@ -619,6 +619,80 @@ async fn exercise_room_upgrade_and_v11_create() {
         "V12 additional_creators must be removed from replacement power_levels.users: {v12_second_pl}"
     );
 
+    // Verify upgrading a room that has NO `m.room.power_levels` state event preserves the
+    // Matrix spec absent-state defaults (`invite = 0`, `events_default = 0`) in the new room.
+    let pl_less_room = crate::core::identifiers::RoomId::new_v1(&crate::config::get().server_name);
+    {
+        let lock = crate::room::lock_state(&pl_less_room).await;
+        crate::room::ensure_room(&pl_less_room, &crate::core::RoomVersionId::V10)
+            .await
+            .unwrap();
+        crate::room::timeline::build_and_append_pdu(
+            crate::PduBuilder::state(
+                String::new(),
+                &crate::core::events::room::create::RoomCreateEventContent::new_v1(alice.clone()),
+            ),
+            &alice,
+            &pl_less_room,
+            &crate::core::RoomVersionId::V10,
+            &lock,
+        )
+        .await
+        .unwrap();
+        crate::room::timeline::build_and_append_pdu(
+            crate::PduBuilder::state(
+                alice.as_str().to_owned(),
+                &crate::core::events::room::member::RoomMemberEventContent::new(
+                    crate::core::events::room::member::MembershipState::Join,
+                ),
+            ),
+            &alice,
+            &pl_less_room,
+            &crate::core::RoomVersionId::V10,
+            &lock,
+        )
+        .await
+        .unwrap();
+    }
+    let pl_less_upgrade = ok(
+        &service,
+        &alice_token,
+        TestClient::post(format!(
+            "http://localhost/_matrix/client/v3/rooms/{pl_less_room}/upgrade"
+        ))
+        .json(&json!({ "new_version": "11" })),
+    )
+    .await;
+    let pl_less_replacement: OwnedRoomId = pl_less_upgrade["replacement_room"]
+        .as_str()
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let pl_less_replacement_pl = ok(
+        &service,
+        &alice_token,
+        TestClient::get(format!(
+            "http://localhost/_matrix/client/v3/rooms/{pl_less_replacement}/state/m.room.power_levels"
+        )),
+    )
+    .await;
+    assert_eq!(
+        pl_less_replacement_pl
+            .get("invite")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        0,
+        "upgrading a room without m.room.power_levels must preserve absent-state invite = 0: {pl_less_replacement_pl}"
+    );
+    assert_eq!(
+        pl_less_replacement_pl
+            .get("events_default")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        0,
+        "upgrading a room without m.room.power_levels must preserve events_default = 0: {pl_less_replacement_pl}"
+    );
+
     assert!(
         placeholder_room_ids().await.is_empty(),
         "V12 room upgrades must never leave !placehold* rows in rooms"
