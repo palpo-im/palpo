@@ -1,7 +1,7 @@
 mod device_signing;
 mod signature;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 
 use salvo::oapi::extract::*;
 use salvo::prelude::*;
@@ -172,35 +172,34 @@ async fn validate_uploaded_device_keys(
     verify_single_device_key_signature(&raw_value, user_id, &ed25519_key_id, ed25519_pub_key)?;
 
     if user_sigs.len() > 1 {
-        let mut cross_signing_pubs = BTreeMap::<String, String>::new();
-        if let Some(ssk) = crate::user::get_self_signing_key(user_id).await? {
-            for (k, v) in ssk.keys {
-                cross_signing_pubs.insert(k.to_string(), v);
-            }
-        }
-        if let Some(msk) = crate::user::get_master_key(user_id).await? {
-            for (k, v) in msk.keys {
-                cross_signing_pubs.insert(k.to_string(), v);
-            }
-        }
+        let extra_key_ids: Vec<String> = user_sigs
+            .keys()
+            .filter(|key_id| *key_id != &ed25519_key_id)
+            .map(ToString::to_string)
+            .collect();
+        let known_signing_pubs = signature::signing_public_keys(user_id, &extra_key_ids).await?;
 
         for sig_key_id in user_sigs.keys() {
             if sig_key_id == &ed25519_key_id {
                 continue;
             }
-            let pub_key = if sig_key_id.algorithm() == DeviceKeyAlgorithm::Ed25519
+            if sig_key_id.algorithm() == DeviceKeyAlgorithm::Ed25519
                 && let Some(dev_pub) = device_keys.keys.get(sig_key_id)
             {
-                dev_pub.as_str()
-            } else if let Some(cs_pub) = cross_signing_pubs.get(sig_key_id.as_str()) {
-                cs_pub.as_str()
+                verify_single_device_key_signature(&raw_value, user_id, sig_key_id, dev_pub)?;
+            } else if let Some(known_pub) = known_signing_pubs.get(sig_key_id.as_str()) {
+                verify_single_device_key_signature(
+                    &raw_value,
+                    user_id,
+                    sig_key_id,
+                    known_pub.encode().as_str(),
+                )?;
             } else {
                 return Err(crate::MatrixError::invalid_param(
                     "Unknown signing key in uploaded device keys.",
                 )
                 .into());
-            };
-            verify_single_device_key_signature(&raw_value, user_id, sig_key_id, pub_key)?;
+            }
         }
     }
 

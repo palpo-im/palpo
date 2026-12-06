@@ -257,6 +257,14 @@ pub async fn add_device_keys(
                                 )
                                 .execute(conn)
                                 .await?;
+                                let superseded_set: BTreeSet<OwnedDeviceKeyId> =
+                                    superseded_origins.into_iter().collect();
+                                scrub_superseded_inline_device_signatures(
+                                    conn,
+                                    user_id,
+                                    &superseded_set,
+                                )
+                                .await?;
                             }
                         }
                     }
@@ -378,6 +386,24 @@ pub(super) async fn delete_device_key_material_on_connection<
     user_id: &UserId,
     device_id: &DeviceId,
 ) -> DataResult<()> {
+    let existing_raw = e2e_device_keys::table
+        .filter(e2e_device_keys::user_id.eq(user_id))
+        .filter(e2e_device_keys::device_id.eq(device_id))
+        .select(e2e_device_keys::key_data)
+        .first::<JsonValue>(conn)
+        .await
+        .optional()?;
+    let mut removed_origins = BTreeSet::<OwnedDeviceKeyId>::new();
+    removed_origins.insert(DeviceKeyId::from_parts(
+        DeviceKeyAlgorithm::Ed25519,
+        device_id,
+    ));
+    if let Some(raw) = existing_raw
+        && let Ok(existing_keys) = serde_json::from_value::<DeviceKeys>(raw)
+    {
+        removed_origins.extend(existing_keys.keys.into_keys());
+    }
+
     diesel::delete(
         e2e_device_keys::table
             .filter(e2e_device_keys::user_id.eq(user_id))
@@ -402,8 +428,8 @@ pub(super) async fn delete_device_key_material_on_connection<
     .execute(conn)
     .await?;
 
-    // Drop cross-signing signatures targeting this device so a later reuse of the
-    // same device ID cannot resurrect stale signatures over fresh device keys.
+    // Drop cross-signing signatures targeting or originating from this device so neither
+    // device ID reuse nor sibling device re-uploads see orphaned signatures.
     diesel::delete(
         e2e_cross_signing_sigs::table
             .filter(e2e_cross_signing_sigs::target_user_id.eq(user_id))
@@ -412,6 +438,48 @@ pub(super) async fn delete_device_key_material_on_connection<
     .execute(conn)
     .await?;
 
+    let removed_origin_vec: Vec<OwnedDeviceKeyId> = removed_origins.iter().cloned().collect();
+    diesel::delete(
+        e2e_cross_signing_sigs::table
+            .filter(e2e_cross_signing_sigs::origin_user_id.eq(user_id))
+            .filter(e2e_cross_signing_sigs::origin_key_id.eq_any(&removed_origin_vec)),
+    )
+    .execute(conn)
+    .await?;
+    scrub_superseded_inline_device_signatures(conn, user_id, &removed_origins).await?;
+
+    Ok(())
+}
+
+async fn scrub_superseded_inline_device_signatures<
+    P: horme::GetConnection<Connection = diesel_async::AsyncPgConnection>,
+>(
+    conn: &mut P,
+    user_id: &UserId,
+    superseded_origins: &BTreeSet<OwnedDeviceKeyId>,
+) -> DataResult<()> {
+    let devices = e2e_device_keys::table
+        .filter(e2e_device_keys::user_id.eq(user_id))
+        .select((e2e_device_keys::id, e2e_device_keys::key_data))
+        .load::<(i64, JsonValue)>(conn)
+        .await?;
+    for (row_id, raw) in devices {
+        let Ok(mut dev_keys) = serde_json::from_value::<DeviceKeys>(raw) else {
+            continue;
+        };
+        let mut scrubbed = false;
+        if let Some(user_sigs) = dev_keys.signatures.get_mut(user_id) {
+            let before = user_sigs.len();
+            user_sigs.retain(|k, _| !superseded_origins.contains(k));
+            scrubbed = user_sigs.len() != before;
+        }
+        if scrubbed {
+            diesel::update(e2e_device_keys::table.find(row_id))
+                .set(e2e_device_keys::key_data.eq(serde_json::to_value(&dev_keys)?))
+                .execute(conn)
+                .await?;
+        }
+    }
     Ok(())
 }
 
@@ -725,28 +793,8 @@ pub async fn add_cross_signing_key(
                     .await?;
 
                     // Scrub superseded cross-signing signatures embedded inline in device key JSON.
-                    let devices = e2e_device_keys::table
-                        .filter(e2e_device_keys::user_id.eq(user_id))
-                        .select((e2e_device_keys::id, e2e_device_keys::key_data))
-                        .load::<(i64, JsonValue)>(conn)
+                    scrub_superseded_inline_device_signatures(conn, user_id, &superseded_origins)
                         .await?;
-                    for (row_id, raw) in devices {
-                        let Ok(mut dev_keys) = serde_json::from_value::<DeviceKeys>(raw) else {
-                            continue;
-                        };
-                        let mut scrubbed = false;
-                        if let Some(user_sigs) = dev_keys.signatures.get_mut(user_id) {
-                            let before = user_sigs.len();
-                            user_sigs.retain(|k, _| !superseded_origins.contains(k));
-                            scrubbed = user_sigs.len() != before;
-                        }
-                        if scrubbed {
-                            diesel::update(e2e_device_keys::table.find(row_id))
-                                .set(e2e_device_keys::key_data.eq(serde_json::to_value(&dev_keys)?))
-                                .execute(conn)
-                                .await?;
-                        }
-                    }
                 }
             }
 

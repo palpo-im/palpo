@@ -386,8 +386,10 @@ async fn verify_cross_signing_signature_hygiene(
     )
     .await;
 
-    // 3. Cross-sign ALICE_DEV1 and ALICE_DEV2 with SSK1, and sign MSK1 with ALICE_DEV1.
+    // 3. Cross-sign ALICE_DEV1 and ALICE_DEV2 with SSK1, sign ALICE_DEV1 with sibling
+    // device ALICE_DEV2, and sign MSK1 with ALICE_DEV1.
     let dev1_signed_by_ssk1 = sign_object(dev1_keys_v1.clone(), alice, &ssk1_pair);
+    let dev1_signed_by_dev2 = sign_object(dev1_keys_v1.clone(), alice, &dev2_pair_v1);
     let dev2_signed_by_ssk1 = sign_object(dev2_keys_v1.clone(), alice, &ssk1_pair);
     let msk1_signed_by_dev1 = sign_object(msk1_json.clone(), alice, &dev1_pair_v1);
     let sig_upload = ok(
@@ -403,6 +405,17 @@ async fn verify_cross_signing_signature_hygiene(
     )
     .await;
     assert_eq!(sig_upload, json!({}), "{sig_upload}");
+    let peer_dev_sig_upload = ok(
+        service,
+        "alice-token-2",
+        TestClient::post(format!("{CLIENT_V3}/keys/signatures/upload")).json(&json!({
+            alice.as_str(): {
+                alice_dev1.as_str(): dev1_signed_by_dev2,
+            }
+        })),
+    )
+    .await;
+    assert_eq!(peer_dev_sig_upload, json!({}), "{peer_dev_sig_upload}");
 
     let queried = query_user_keys(service, "alice-token-1", alice).await;
     assert!(
@@ -412,10 +425,34 @@ async fn verify_cross_signing_signature_hygiene(
         "SSK1 signature missing on ALICE_DEV1: {queried}"
     );
     assert!(
+        queried["device_keys"][alice.as_str()][alice_dev1.as_str()]["signatures"][alice.as_str()]
+            .get(format!("ed25519:{alice_dev2}"))
+            .is_some(),
+        "ALICE_DEV2 sibling signature missing on ALICE_DEV1: {queried}"
+    );
+    assert!(
         queried["master_keys"][alice.as_str()]["signatures"][alice.as_str()]
             .get(format!("ed25519:{alice_dev1}"))
             .is_some(),
         "ALICE_DEV1 signature missing on MSK1: {queried}"
+    );
+
+    // Re-uploading the queried `DeviceKeys` object (carrying self-signature + SSK1 signature
+    // + sibling device ALICE_DEV2 signature) alongside an OTK must succeed cleanly.
+    let queried_dev1_obj = queried["device_keys"][alice.as_str()][alice_dev1.as_str()].clone();
+    let reupload_queried = ok(
+        service,
+        "alice-token-1",
+        TestClient::post(format!("{CLIENT_V3}/keys/upload")).json(&json!({
+            "device_keys": queried_dev1_obj,
+            "one_time_keys": { "curve25519:reupload_otk": "cmV1cGxvYWRfb3Rr" }
+        })),
+    )
+    .await;
+    assert_eq!(
+        reupload_queried["one_time_key_counts"]["curve25519"],
+        json!(1),
+        "{reupload_queried}"
     );
 
     // 4. Idempotent re-upload of ALICE_DEV1 (only unsigned display_name changed)

@@ -257,7 +257,7 @@ fn canonical_object_for_sender_signature(
         .map_err(|_| Failure::invalid_signature("Signed key is not canonical JSON."))
 }
 
-async fn signing_public_keys(
+pub(super) async fn signing_public_keys(
     sender_id: &UserId,
     signing_key_ids: &[String],
 ) -> AppResult<PublicKeySet> {
