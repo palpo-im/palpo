@@ -259,6 +259,7 @@ jobs:
             routing::capability_contract_tests::review_thirdparty_queries_track_live_appservice_disable
             routing::thirdparty_peer_tests::review_thirdparty_queries_isolate_failed_peers_and_preserve_instances
             sync_v3::protocol_contract_tests::review_protocol_openid_full_state_filters_and_leave_retry
+            room::state::auth_batch_review_tests::review_compressed_state_auth_lookup_frame_batch_and_indexes
             routing::federation::tests::review_onbind_respects_disabled_federation
             media::preview::resource_tests::review_preview_requests_reclaim_failed_urls_and_deduplicate
             routing::client::profile_query::tests::review_batch_profiles_known_local_data_and_validation
