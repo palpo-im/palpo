@@ -27,6 +27,8 @@ use crate::sync_v3::{DEFAULT_BUMP_TYPES, TimelineData};
 use crate::{AppResult, data, extract_variant};
 
 #[cfg(test)]
+mod cache_coalesce_review_tests;
+#[cfg(test)]
 mod invitation_tests;
 #[cfg(test)]
 mod lazy_member_tests;
@@ -338,6 +340,8 @@ struct Connection {
     /// Serializes this process's writes and reloads of the connection, so that in-process
     /// requests never conflict with each other -- only with other instances.
     write: tokio::sync::Mutex<()>,
+    #[cfg(feature = "unstable-msc4559")]
+    staged_presence_queue: Mutex<Option<(BTreeSet<OwnedUserId>, BTreeMap<OwnedUserId, Seqnum>)>>,
 }
 
 impl Connection {
@@ -346,6 +350,8 @@ impl Connection {
             cache: Mutex::new(cache),
             last_access: AtomicI64::new(UnixMillis::now().get() as i64),
             write: tokio::sync::Mutex::new(()),
+            #[cfg(feature = "unstable-msc4559")]
+            staged_presence_queue: Mutex::new(None),
         }
     }
 
@@ -698,6 +704,61 @@ async fn update_connection<R>(
     }
 }
 
+/// Like [`update_connection`], but skips the database `UPDATE` when a row already exists and
+/// `mutate` left the serialized cache payload completely unchanged.
+async fn update_connection_if_changed<R>(
+    user_id: &UserId,
+    device_id: &DeviceId,
+    conn_id: &Option<String>,
+    mut mutate: impl FnMut(&mut SlidingSyncCache) -> R,
+) -> R {
+    let key = connection_key(user_id, device_id, conn_id);
+    let entry = load_or_create_connection(&key.0, &key.1, &key.2).await;
+    let _write = entry.write.lock().await;
+    let mut attempt = 1;
+    loop {
+        let (result, snapshot, should_write) = {
+            let mut cached = entry.lock().unwrap();
+            let before = cached
+                .db_version
+                .and_then(|_| serde_json::to_value(&*cached).ok());
+            let result = mutate(&mut cached);
+            let after = before
+                .as_ref()
+                .and_then(|_| serde_json::to_value(&*cached).ok());
+            let unchanged = before.is_some() && before == after;
+            (result, cached.clone(), !unchanged)
+        };
+        if !should_write {
+            return result;
+        }
+        match write_connection(&key, &snapshot).await {
+            Ok(Some(version)) => {
+                entry.lock().unwrap().db_version = Some(version);
+                return result;
+            }
+            Ok(None) if attempt < MAX_CONNECTION_WRITE_ATTEMPTS => {
+                if !reload_connection(&key, &entry).await {
+                    return result;
+                }
+                attempt += 1;
+            }
+            Ok(None) => {
+                tracing::warn!(
+                    "sliding sync connection kept changing on another instance; \
+                     dropping this instance's update"
+                );
+                reload_connection(&key, &entry).await;
+                return result;
+            }
+            Err(e) => {
+                tracing::warn!("failed to persist sliding sync connection: {e}");
+                return result;
+            }
+        }
+    }
+}
+
 /// Required-state delivery is part of a response's correctness. Unlike a
 /// best-effort cache refresh, an exhausted CAS retry must fail the response so
 /// its input cursor can be retried without acknowledging unsaved delivery.
@@ -875,6 +936,144 @@ async fn record_required_state(
     Ok(())
 }
 
+fn apply_acknowledgements(cached: &mut SlidingSyncCache, since: &crate::event::SyncPosition) {
+    if let Some(token) = since.original.as_deref()
+        && let Some(delivered) = cached.pending_required_state.remove(token)
+    {
+        merge_required_state(&mut cached.required_state_by_room, &delivered);
+        // Only this exact response is acknowledged. Other offers may have
+        // been prepared concurrently or lost in transit; replay is safe.
+        cached.pending_required_state.clear();
+    }
+    #[cfg(feature = "unstable-msc4494")]
+    {
+        require_list_window_acknowledgements(cached);
+        if let Some(token) = since.original.as_deref()
+            && let Some(windows) = cached.pending_list_windows.remove(token)
+        {
+            cached.list_windows.extend(windows);
+            cached.pending_list_windows.clear();
+        }
+    }
+    #[cfg(feature = "unstable-msc4262")]
+    acknowledge_profile_updates(cached, since.event_sn);
+    #[cfg(feature = "unstable-msc4559")]
+    if let Some(delivery) = since.presence_batch.as_deref() {
+        acknowledge_presence_updates(cached, delivery);
+    }
+}
+
+async fn acknowledge_connection_deliveries(
+    user_id: &UserId,
+    device_id: &DeviceId,
+    conn_id: &Option<String>,
+    since: &crate::event::SyncPosition,
+) -> AppResult<()> {
+    let entry =
+        load_or_create_connection(&user_id.to_owned(), &device_id.to_owned(), conn_id).await;
+    let (needs_required_state, needs_best_effort) = {
+        let cached = entry.lock().unwrap();
+        let needs_required_state = since
+            .original
+            .as_deref()
+            .is_some_and(|token| cached.pending_required_state.contains_key(token));
+        #[cfg(feature = "unstable-msc4494")]
+        let needs_list_windows = !cached.list_window_acknowledgements
+            || since
+                .original
+                .as_deref()
+                .is_some_and(|token| cached.pending_list_windows.contains_key(token));
+        #[cfg(not(feature = "unstable-msc4494"))]
+        let needs_list_windows = false;
+        #[cfg(feature = "unstable-msc4262")]
+        let needs_profiles = profile_acknowledgement_due(&cached, since.event_sn);
+        #[cfg(not(feature = "unstable-msc4262"))]
+        let needs_profiles = false;
+        #[cfg(feature = "unstable-msc4559")]
+        let needs_presence = since
+            .presence_batch
+            .as_deref()
+            .is_some_and(|delivery| cached.pending_presence_users.contains_key(delivery));
+        #[cfg(not(feature = "unstable-msc4559"))]
+        let needs_presence = false;
+        (
+            needs_required_state,
+            needs_list_windows || needs_profiles || needs_presence,
+        )
+    };
+    if needs_required_state {
+        update_required_state_cache(user_id, device_id, conn_id, |cached| {
+            apply_acknowledgements(cached, since);
+        })
+        .await?;
+    } else if needs_best_effort {
+        update_connection_if_changed(user_id, device_id, conn_id, |cached| {
+            apply_acknowledgements(cached, since);
+        })
+        .await;
+    }
+    Ok(())
+}
+
+fn needs_strict_required_state(
+    cached: &SlidingSyncCache,
+    requested: &RequiredStateMap,
+    sent: &RequiredStateMap,
+    request_config: &[u8],
+    request_generation: Option<u64>,
+) -> bool {
+    cached.required_state_config == request_config
+        && request_generation
+            .is_none_or(|generation| generation == cached.required_state_generation)
+        && (!sent.is_empty()
+            || cached.required_state_refresh
+            || !cached.required_state.is_empty()
+            || cached.required_state_by_room != *requested)
+}
+
+fn apply_required_state_sent(
+    cached: &mut SlidingSyncCache,
+    current_pos: &str,
+    fresh_state_suffix: &str,
+    requested: &RequiredStateMap,
+    sent: &RequiredStateMap,
+    request_config: &[u8],
+    request_generation: Option<u64>,
+) -> Option<String> {
+    if !needs_strict_required_state(cached, requested, sent, request_config, request_generation) {
+        return None;
+    }
+    cached.required_state.clear();
+    retain_required_state(&mut cached.required_state_by_room, requested);
+    for offer in cached.pending_required_state.values_mut() {
+        retain_required_state(offer, requested);
+    }
+    cached
+        .pending_required_state
+        .retain(|_, offer| !offer.is_empty());
+    let token = if sent.is_empty() {
+        current_pos.to_owned()
+    } else {
+        let base = current_pos
+            .split('_')
+            .filter(|part| !part.starts_with('w'))
+            .collect::<Vec<_>>()
+            .join("_");
+        let token = format!("{base}_w{fresh_state_suffix}");
+        if cached.pending_required_state.len() >= 16 {
+            cached.pending_required_state.clear();
+        }
+        cached
+            .pending_required_state
+            .insert(token.clone(), sent.clone());
+        if let Some(window) = cached.pending_list_windows.remove(current_pos) {
+            cached.pending_list_windows.insert(token.clone(), window);
+        }
+        token
+    };
+    cached.required_state_refresh = false;
+    Some(token)
+}
 /// Run connection cleanup at most once per hour.
 static LAST_CLEANUP: AtomicI64 = AtomicI64::new(0);
 
@@ -949,39 +1148,26 @@ async fn sync_events_at_position(
     // Another instance may have served this connection since this process last did --
     // including during the long poll that precedes a repeated call.
     refresh_connection(sender_id, device_id, &req_body.conn_id).await;
-    acknowledge_required_state(
-        sender_id,
-        device_id,
-        &req_body.conn_id,
-        since.original.as_deref(),
-    )
-    .await?;
+    #[cfg(feature = "unstable-msc4559")]
+    let _presence_stage_guard = {
+        struct PresenceStageGuard(Arc<Connection>);
+        impl Drop for PresenceStageGuard {
+            fn drop(&mut self) {
+                *self.0.staged_presence_queue.lock().unwrap() = None;
+            }
+        }
+        let entry = load_or_create_connection(
+            &sender_id.to_owned(),
+            &device_id.to_owned(),
+            &req_body.conn_id,
+        )
+        .await;
+        *entry.staged_presence_queue.lock().unwrap() = None;
+        PresenceStageGuard(entry)
+    };
+    acknowledge_connection_deliveries(sender_id, device_id, &req_body.conn_id, &since).await?;
     crate::membership::acknowledge_invite_delivery(sender_id, device_id, since.invite_batch)
         .await?;
-    #[cfg(feature = "unstable-msc4494")]
-    {
-        update_connection(sender_id, device_id, &req_body.conn_id, |cached| {
-            require_list_window_acknowledgements(cached);
-            if let Some(token) = since.original.as_deref()
-                && let Some(windows) = cached.pending_list_windows.remove(token)
-            {
-                cached.list_windows.extend(windows);
-                cached.pending_list_windows.clear();
-            }
-        })
-        .await;
-    }
-
-    #[cfg(feature = "unstable-msc4262")]
-    acknowledge_profile_delivery(sender_id, device_id, &req_body.conn_id, since_sn).await;
-    #[cfg(feature = "unstable-msc4559")]
-    acknowledge_presence_delivery(
-        sender_id,
-        device_id,
-        &req_body.conn_id,
-        since.presence_batch.as_deref(),
-    )
-    .await;
 
     if req_body.extensions.account_data.enabled.unwrap_or(false) {
         crate::user::get_push_rules(sender_id).await?;
@@ -1224,10 +1410,6 @@ async fn sync_events_at_position(
         },
     };
 
-    #[cfg_attr(
-        not(any(feature = "unstable-msc4262", feature = "unstable-msc4559")),
-        allow(unused_variables)
-    )]
     let listed_rooms = process_lists(
         sync_info,
         &all_invited_rooms,
@@ -1240,7 +1422,8 @@ async fn sync_events_at_position(
     )
     .await?;
 
-    fetch_subscriptions(sync_info, &all_invited_rooms, &mut todo_rooms, known_rooms).await?;
+    let known_subscription_rooms =
+        fetch_subscriptions(sync_info, &all_invited_rooms, &mut todo_rooms, known_rooms).await?;
     #[cfg(feature = "unstable-msc4480")]
     let sticky_offer = sticky::collect(
         sync_info,
@@ -1291,34 +1474,27 @@ async fn sync_events_at_position(
     res_body.rooms = rooms;
     // A room that the connection holds as an invitation or as a knock is not one it knows as
     // a joined room. A knock that stands is not in the response.
-    forget_invited_rooms(
-        sender_id,
-        device_id,
-        &req_body.conn_id,
-        res_body
-            .rooms
-            .iter()
-            .filter(|(_, room)| room.invite_state.is_some())
-            .map(|(room_id, _)| room_id.clone())
-            .chain(
-                all_knocked_rooms
-                    .iter()
-                    .filter(|room_id| {
-                        todo_rooms.contains_key(**room_id)
-                            && !res_body.rooms.contains_key(**room_id)
-                    })
-                    .map(|room_id| (**room_id).to_owned()),
-            )
-            .collect(),
-    )
-    .await;
+    let invited_or_knocked_rooms: BTreeSet<OwnedRoomId> = res_body
+        .rooms
+        .iter()
+        .filter(|(_, room)| room.invite_state.is_some())
+        .map(|(room_id, _)| room_id.clone())
+        .chain(
+            all_knocked_rooms
+                .iter()
+                .filter(|room_id| {
+                    todo_rooms.contains_key(**room_id) && !res_body.rooms.contains_key(**room_id)
+                })
+                .map(|room_id| (**room_id).to_owned()),
+        )
+        .collect();
     #[cfg(feature = "unstable-msc4480")]
     sticky::render(sync_info, &sticky_offer, &mut res_body).await?;
 
     // Profile delivery becomes durable only after the complete response was built and is
     // accepted only when the client returns with this response token.
     #[cfg(feature = "unstable-msc4262")]
-    let added_profile_users = res_body
+    let added_profile_users: BTreeSet<OwnedUserId> = res_body
         .extensions
         .profiles
         .users
@@ -1326,7 +1502,7 @@ async fn sync_events_at_position(
         .filter_map(|(user_id, update)| update.as_ref().map(|_| user_id.clone()))
         .collect();
     #[cfg(feature = "unstable-msc4262")]
-    let removed_profile_users = res_body
+    let removed_profile_users: BTreeSet<OwnedUserId> = res_body
         .extensions
         .profiles
         .users
@@ -1334,46 +1510,130 @@ async fn sync_events_at_position(
         .filter(|(_, update)| update.is_none())
         .map(|(user_id, _)| user_id.clone())
         .collect();
-    #[cfg(feature = "unstable-msc4262")]
-    record_profile_updates_sent(
-        sender_id,
-        device_id,
-        &req_body.conn_id,
-        &req_body.extensions.profiles.fields,
-        next_batch,
-        snapshotted_profile_rooms,
-        added_profile_users,
-        removed_profile_users,
-    )
-    .await;
+
+    let returned_invite_delivery = record_returned_invites(&invite_snapshot, &res_body).await?;
+    let list_counts: BTreeMap<String, usize> = res_body
+        .lists
+        .iter()
+        .map(|(list_id, list)| (list_id.clone(), list.count))
+        .collect();
+    let list_windows: Option<ListWindows> = (!res_body.lists.is_empty()).then(|| {
+        res_body
+            .lists
+            .iter()
+            .map(|(list_id, list)| (list_id.clone(), window_from_sync_ops(&list.ops)))
+            .collect()
+    });
+    let request_config = required_state_request_config(req_body);
+    let fresh_window_suffix = crate::utils::random_string(24);
+    let fresh_state_suffix = crate::utils::random_string(24);
     #[cfg(feature = "unstable-msc4559")]
-    record_presence_updates_sent(
-        sender_id,
-        device_id,
-        &req_body.conn_id,
-        &mut res_body,
-        sent_presence_users,
-        initial_presence_users,
-        visible_presence_users,
-    )
-    .await;
-    if let Some(delivery) = record_returned_invites(&invite_snapshot, &res_body).await? {
-        res_body.pos.push_str(&format!("_i{delivery}"));
+    let presence_delivery_id = crate::utils::random_string(24);
+    #[cfg(feature = "unstable-msc4559")]
+    let staged_presence_queue = {
+        let entry = load_or_create_connection(
+            &sender_id.to_owned(),
+            &device_id.to_owned(),
+            &req_body.conn_id,
+        )
+        .await;
+        entry.staged_presence_queue.lock().unwrap().take()
+    };
+
+    let apply_response_updates = |cached: &mut SlidingSyncCache| -> String {
+        for (list_id, new_cached_rooms) in &listed_rooms {
+            apply_known_rooms_update(cached, list_id, new_cached_rooms, since_sn);
+        }
+        apply_known_rooms_update(cached, "subscriptions", &known_subscription_rooms, since_sn);
+        apply_forget_invited_rooms(cached, &invited_or_knocked_rooms);
+        cached.list_counts.clone_from(&list_counts);
+
+        #[cfg(feature = "unstable-msc4262")]
+        apply_profile_updates_sent(
+            cached,
+            &req_body.extensions.profiles.fields,
+            next_batch,
+            &snapshotted_profile_rooms,
+            &added_profile_users,
+            &removed_profile_users,
+        );
+
+        #[cfg(feature = "unstable-msc4559")]
+        let presence_recorded = {
+            if let Some((visible, changed)) = &staged_presence_queue {
+                apply_presence_queue_updates(cached, visible, changed);
+            }
+            apply_presence_updates_sent(
+                cached,
+                &presence_delivery_id,
+                &sent_presence_users,
+                &initial_presence_users,
+                &visible_presence_users,
+            )
+        };
+        #[cfg(not(feature = "unstable-msc4559"))]
+        let presence_recorded = false;
+
+        let mut pos = next_batch.to_string();
+        #[cfg(feature = "unstable-msc4559")]
+        if presence_recorded {
+            pos.push_str(&format!("_p{presence_delivery_id}"));
+        }
+        #[cfg(not(feature = "unstable-msc4559"))]
+        let _ = presence_recorded;
+        if let Some(delivery) = returned_invite_delivery {
+            pos.push_str(&format!("_i{delivery}"));
+        }
+        if let Some(windows) = &list_windows {
+            pos = apply_list_windows_sent(cached, windows, &pos, &fresh_window_suffix);
+        }
+        if let Some(state_pos) = apply_required_state_sent(
+            cached,
+            &pos,
+            &fresh_state_suffix,
+            &requested_state,
+            &sent_state,
+            &request_config,
+            request_generation,
+        ) {
+            pos = state_pos;
+        }
+        pos
+    };
+
+    let strict_required_state = {
+        let entry = load_or_create_connection(
+            &sender_id.to_owned(),
+            &device_id.to_owned(),
+            &req_body.conn_id,
+        )
+        .await;
+        let cached = entry.lock().unwrap();
+        needs_strict_required_state(
+            &cached,
+            &requested_state,
+            &sent_state,
+            &request_config,
+            request_generation,
+        )
+    };
+    if strict_required_state {
+        res_body.pos = update_required_state_cache(
+            sender_id,
+            device_id,
+            &req_body.conn_id,
+            apply_response_updates,
+        )
+        .await?;
+    } else {
+        res_body.pos = update_connection_if_changed(
+            sender_id,
+            device_id,
+            &req_body.conn_id,
+            apply_response_updates,
+        )
+        .await;
     }
-    // Record positions only after the complete response and its invitation deliveries
-    // succeeded. Count-only responses must not replace the client's last window.
-    record_list_windows_sent(sender_id, device_id, &req_body.conn_id, &mut res_body).await;
-    record_required_state(
-        sender_id,
-        device_id,
-        &req_body.conn_id,
-        &mut res_body,
-        &requested_state,
-        &sent_state,
-        &required_state_request_config(req_body),
-        request_generation,
-    )
-    .await?;
     #[cfg(feature = "unstable-msc4480")]
     sticky::record(sync_info, sticky_offer, &mut res_body).await?;
     #[cfg(feature = "unstable-msc4360")]
@@ -1423,6 +1683,55 @@ pub(crate) fn has_list_window_updates(
     })
 }
 
+fn apply_list_windows_sent(
+    cached: &mut SlidingSyncCache,
+    windows: &ListWindows,
+    base: &str,
+    fresh_suffix: &str,
+) -> String {
+    #[cfg(feature = "unstable-msc4494")]
+    {
+        if windows
+            .iter()
+            .all(|(id, window)| cached.list_windows.get(id) == Some(window))
+        {
+            return base.to_owned();
+        }
+        let fresh = format!("{base}_w{fresh_suffix}");
+        let token = cached
+            .pending_list_windows
+            .iter()
+            .find(|(token, offered)| {
+                // State delivery certifies this exact response payload.
+                // Another response with the same list window must not
+                // borrow its token and acknowledge state it never sent.
+                !cached.pending_required_state.contains_key(*token)
+                    && token
+                        .strip_prefix(base)
+                        .is_some_and(|suffix| suffix.starts_with("_w"))
+                    && **offered == *windows
+            })
+            .map(|(token, _)| token.clone())
+            .unwrap_or(fresh);
+        // Eviction only causes a safe refresh, never an acknowledgement.
+        if cached.pending_list_windows.len() >= 16 {
+            cached.pending_list_windows.clear();
+        }
+        cached
+            .pending_list_windows
+            .insert(token.clone(), windows.clone());
+        token
+    }
+    #[cfg(not(feature = "unstable-msc4494"))]
+    {
+        let _ = fresh_suffix;
+        cached.list_window_acknowledgements = false;
+        cached.pending_list_windows.clear();
+        cached.list_windows.extend(windows.clone());
+        base.to_owned()
+    }
+}
+
 async fn record_list_windows_sent(
     user_id: &UserId,
     device_id: &DeviceId,
@@ -1437,50 +1746,10 @@ async fn record_list_windows_sent(
         .iter()
         .map(|(list_id, list)| (list_id.clone(), window_from_sync_ops(&list.ops)))
         .collect();
-    // Keep this field in every build so another instance's feature configuration
-    // cannot discard the actual positions already served on this connection.
-    #[cfg(feature = "unstable-msc4494")]
-    {
-        let base = response.pos.clone();
-        let fresh = format!("{base}_w{}", crate::utils::random_string(24));
-        response.pos = update_connection(user_id, device_id, conn_id, |cached| {
-            if windows
-                .iter()
-                .all(|(id, window)| cached.list_windows.get(id) == Some(window))
-            {
-                return base.clone();
-            }
-            let token = cached
-                .pending_list_windows
-                .iter()
-                .find(|(token, offered)| {
-                    // State delivery certifies this exact response payload.
-                    // Another response with the same list window must not
-                    // borrow its token and acknowledge state it never sent.
-                    !cached.pending_required_state.contains_key(*token)
-                        && token
-                            .strip_prefix(&base)
-                            .is_some_and(|suffix| suffix.starts_with("_w"))
-                        && **offered == windows
-                })
-                .map(|(token, _)| token.clone())
-                .unwrap_or_else(|| fresh.clone());
-            // Eviction only causes a safe refresh, never an acknowledgement.
-            if cached.pending_list_windows.len() >= 16 {
-                cached.pending_list_windows.clear();
-            }
-            cached
-                .pending_list_windows
-                .insert(token.clone(), windows.clone());
-            token
-        })
-        .await;
-    }
-    #[cfg(not(feature = "unstable-msc4494"))]
-    update_connection(user_id, device_id, conn_id, |cached| {
-        cached.list_window_acknowledgements = false;
-        cached.pending_list_windows.clear();
-        cached.list_windows.extend(windows.clone());
+    let base = response.pos.clone();
+    let fresh_suffix = crate::utils::random_string(24);
+    response.pos = update_connection(user_id, device_id, conn_id, |cached| {
+        apply_list_windows_sent(cached, &windows, &base, &fresh_suffix)
     })
     .await;
 }
@@ -1501,10 +1770,7 @@ async fn record_returned_invites(
 #[allow(clippy::too_many_arguments)]
 async fn process_lists(
     SyncInfo {
-        sender_id,
-        device_id,
-        since_sn,
-        req_body,
+        since_sn, req_body, ..
     }: SyncInfo<'_>,
     all_invited_rooms: &Vec<&RoomId>,
     all_joined_rooms: &Vec<&RoomId>,
@@ -1594,17 +1860,7 @@ async fn process_lists(
             .lists
             .insert(list_id.clone(), sync_events::v5::SyncList { count, ops });
 
-        selected.insert(list_id.clone(), new_known_rooms.clone());
-
-        crate::sync_v5::update_sync_known_rooms(
-            sender_id.to_owned(),
-            device_id.to_owned(),
-            req_body.conn_id.clone(),
-            list_id.clone(),
-            new_known_rooms,
-            since_sn,
-        )
-        .await;
+        selected.insert(list_id.clone(), new_known_rooms);
     }
     Ok(selected)
 }
@@ -1612,14 +1868,14 @@ async fn process_lists(
 async fn fetch_subscriptions(
     SyncInfo {
         sender_id,
-        device_id,
         since_sn,
         req_body,
+        ..
     }: SyncInfo<'_>,
     all_invited_rooms: &[&RoomId],
     todo_rooms: &mut TodoRooms,
     known_rooms: &KnownRooms,
-) -> AppResult<()> {
+) -> AppResult<BTreeSet<OwnedRoomId>> {
     let mut known_subscription_rooms = BTreeSet::new();
     for (room_id, room) in &req_body.room_subscriptions {
         match room::user::current_membership(sender_id, room_id).await? {
@@ -1669,16 +1925,7 @@ async fn fetch_subscriptions(
         known_subscription_rooms.remove(room_id);
     }
 
-    crate::sync_v5::update_sync_known_rooms(
-        sender_id.to_owned(),
-        device_id.to_owned(),
-        req_body.conn_id.clone(),
-        "subscriptions".to_owned(),
-        known_subscription_rooms,
-        since_sn,
-    )
-    .await;
-    Ok(())
+    Ok(known_subscription_rooms)
 }
 
 async fn process_rooms(
@@ -2340,7 +2587,7 @@ pub async fn update_sync_request_with_cache_and_generation(
     // write rebased onto another instance's newer cache merges against that cache.
     let original = req_body.clone();
     let (merged, known, list_counts, list_windows, generation) =
-        update_connection(&user_id, &device_id, &original.conn_id, |cached| {
+        update_connection_if_changed(&user_id, &device_id, &original.conn_id, |cached| {
             #[cfg(feature = "unstable-msc4494")]
             require_list_window_acknowledgements(cached);
             let mut req_body = original.clone();
@@ -2540,7 +2787,7 @@ pub async fn update_sync_list_counts(
     conn_id: Option<String>,
     list_counts: BTreeMap<String, usize>,
 ) {
-    update_connection(&user_id, &device_id, &conn_id, |cached| {
+    update_connection_if_changed(&user_id, &device_id, &conn_id, |cached| {
         cached.list_counts.clone_from(&list_counts);
     })
     .await;
@@ -2552,10 +2799,27 @@ pub async fn update_sync_subscriptions(
     conn_id: Option<String>,
     subscriptions: BTreeMap<OwnedRoomId, sync_events::v5::RoomSubscription>,
 ) {
-    update_connection(&user_id, &device_id, &conn_id, |cached| {
+    update_connection_if_changed(&user_id, &device_id, &conn_id, |cached| {
         cached.subscriptions.clone_from(&subscriptions);
     })
     .await;
+}
+
+fn apply_known_rooms_update(
+    cached: &mut SlidingSyncCache,
+    list_id: &str,
+    new_cached_rooms: &BTreeSet<OwnedRoomId>,
+    since_sn: i64,
+) {
+    let list = cached.known_rooms.entry(list_id.to_owned()).or_default();
+    for (room_id, last_since) in list.iter_mut() {
+        if !new_cached_rooms.contains(room_id) {
+            *last_since = 0;
+        }
+    }
+    for room_id in new_cached_rooms {
+        list.insert(room_id.clone(), since_sn);
+    }
 }
 
 pub async fn update_sync_known_rooms(
@@ -2566,23 +2830,22 @@ pub async fn update_sync_known_rooms(
     new_cached_rooms: BTreeSet<OwnedRoomId>,
     since_sn: i64,
 ) {
-    update_connection(&user_id, &device_id, &conn_id, |cached| {
-        for (roomid, last_since) in cached
-            .known_rooms
-            .entry(list_id.clone())
-            .or_default()
-            .iter_mut()
-        {
-            if !new_cached_rooms.contains(roomid) {
-                *last_since = 0;
-            }
-        }
-        let list = cached.known_rooms.entry(list_id.clone()).or_default();
-        for room_id in &new_cached_rooms {
-            list.insert(room_id.clone(), since_sn);
-        }
+    update_connection_if_changed(&user_id, &device_id, &conn_id, |cached| {
+        apply_known_rooms_update(cached, &list_id, &new_cached_rooms, since_sn);
     })
     .await;
+}
+
+fn apply_forget_invited_rooms(
+    cached: &mut SlidingSyncCache,
+    invited_rooms: &BTreeSet<OwnedRoomId>,
+) {
+    if invited_rooms.is_empty() {
+        return;
+    }
+    for rooms in cached.known_rooms.values_mut() {
+        rooms.retain(|room_id, _| !invited_rooms.contains(room_id));
+    }
 }
 
 /// Records that a response carried `invited_rooms` as invitations. A client holds such a
@@ -2598,10 +2861,8 @@ async fn forget_invited_rooms(
     if invited_rooms.is_empty() {
         return;
     }
-    update_connection(user_id, device_id, conn_id, |cached| {
-        for rooms in cached.known_rooms.values_mut() {
-            rooms.retain(|room_id, _| !invited_rooms.contains(room_id));
-        }
+    update_connection_if_changed(user_id, device_id, conn_id, |cached| {
+        apply_forget_invited_rooms(cached, &invited_rooms);
     })
     .await;
 }
@@ -2625,6 +2886,34 @@ pub async fn unsnapshotted_profile_rooms(
         .collect()
 }
 
+#[cfg(feature = "unstable-msc4262")]
+fn apply_profile_updates_sent(
+    cached: &mut SlidingSyncCache,
+    fields: &Option<Vec<crate::core::profile::ProfileFieldName>>,
+    response_sn: Seqnum,
+    rooms: &BTreeSet<OwnedRoomId>,
+    added_users: &BTreeSet<OwnedUserId>,
+    removed_users: &BTreeSet<OwnedUserId>,
+) {
+    if rooms.is_empty() && added_users.is_empty() && removed_users.is_empty() {
+        return;
+    }
+    // Only snapshots taken under the connection's current field filter count: if a
+    // concurrent request changed the filter after this response began, its cache
+    // reset must win over this response's narrower snapshot. User tracking is
+    // independent of the field filter and remains valid either way.
+    if cached.extensions.profiles.fields == *fields {
+        cached
+            .pending_profile_rooms
+            .entry(response_sn)
+            .or_default()
+            .extend(rooms.iter().cloned());
+    }
+    let pending_users = cached.pending_profile_users.entry(response_sn).or_default();
+    pending_users.added.extend(added_users.iter().cloned());
+    pending_users.removed.extend(removed_users.iter().cloned());
+}
+
 /// Records profile delivery as pending until the client acknowledges its response token.
 #[cfg(feature = "unstable-msc4262")]
 pub async fn record_profile_updates_sent(
@@ -2641,20 +2930,14 @@ pub async fn record_profile_updates_sent(
         return;
     }
     update_connection(user_id, device_id, conn_id, |cached| {
-        // Only snapshots taken under the connection's current field filter count: if a
-        // concurrent request changed the filter after this response began, its cache
-        // reset must win over this response's narrower snapshot. User tracking is
-        // independent of the field filter and remains valid either way.
-        if cached.extensions.profiles.fields == *fields {
-            cached
-                .pending_profile_rooms
-                .entry(response_sn)
-                .or_default()
-                .extend(rooms.iter().cloned());
-        }
-        let pending_users = cached.pending_profile_users.entry(response_sn).or_default();
-        pending_users.added.extend(added_users.iter().cloned());
-        pending_users.removed.extend(removed_users.iter().cloned());
+        apply_profile_updates_sent(
+            cached,
+            fields,
+            response_sn,
+            &rooms,
+            &added_users,
+            &removed_users,
+        );
     })
     .await;
 }
@@ -2716,6 +2999,56 @@ pub async fn tracked_presence_users(
     entry.lock().unwrap().presence_users.clone()
 }
 
+#[cfg(feature = "unstable-msc4559")]
+fn apply_presence_updates_sent(
+    cached: &mut SlidingSyncCache,
+    delivery: &str,
+    sent: &BTreeMap<OwnedUserId, Seqnum>,
+    initial: &BTreeSet<OwnedUserId>,
+    visible: &BTreeSet<OwnedUserId>,
+) -> bool {
+    let removed = cached
+        .presence_users
+        .difference(visible)
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    if sent.is_empty() && removed.is_empty() {
+        false
+    } else {
+        // Eviction only causes an initial-state refresh; it never acknowledges a batch.
+        if cached.pending_presence_users.len() >= 16 {
+            cached.pending_presence_users.clear();
+        }
+        cached.pending_presence_users.insert(
+            delivery.to_owned(),
+            PendingPresenceUsers {
+                sent: sent.clone(),
+                initial: initial.clone(),
+                removed,
+            },
+        );
+        true
+    }
+}
+
+#[cfg(feature = "unstable-msc4559")]
+fn apply_presence_queue_updates(
+    cached: &mut SlidingSyncCache,
+    visible: &BTreeSet<OwnedUserId>,
+    changed: &BTreeMap<OwnedUserId, Seqnum>,
+) {
+    cached
+        .presence_queue
+        .retain(|queued_user, _| visible.contains(queued_user));
+    for (changed_user, sn) in changed {
+        let queued = cached
+            .presence_queue
+            .entry(changed_user.clone())
+            .or_default();
+        *queued = (*queued).max(*sn);
+    }
+}
+
 /// Records initial presence states as pending until their response token is acknowledged.
 #[cfg(feature = "unstable-msc4559")]
 pub async fn record_presence_updates_sent(
@@ -2729,28 +3062,7 @@ pub async fn record_presence_updates_sent(
 ) {
     let delivery = crate::utils::random_string(24);
     let recorded = update_connection(user_id, device_id, conn_id, |cached| {
-        let removed = cached
-            .presence_users
-            .difference(&visible)
-            .cloned()
-            .collect::<BTreeSet<_>>();
-        if sent.is_empty() && removed.is_empty() {
-            false
-        } else {
-            // Eviction only causes an initial-state refresh; it never acknowledges a batch.
-            if cached.pending_presence_users.len() >= 16 {
-                cached.pending_presence_users.clear();
-            }
-            cached.pending_presence_users.insert(
-                delivery.clone(),
-                PendingPresenceUsers {
-                    sent: sent.clone(),
-                    initial: initial.clone(),
-                    removed,
-                },
-            );
-            true
-        }
+        apply_presence_updates_sent(cached, &delivery, &sent, &initial, &visible)
     })
     .await;
     if recorded {
@@ -2758,7 +3070,7 @@ pub async fn record_presence_updates_sent(
     }
 }
 
-/// Merge visible changes into the per-connection retry queue.
+/// Merge visible changes into the per-connection retry queue for this response's coalesced flush.
 #[cfg(feature = "unstable-msc4559")]
 pub async fn queue_presence_updates(
     user_id: &UserId,
@@ -2767,20 +3079,16 @@ pub async fn queue_presence_updates(
     visible: &BTreeSet<OwnedUserId>,
     changed: BTreeMap<OwnedUserId, Seqnum>,
 ) -> BTreeMap<OwnedUserId, Seqnum> {
-    update_connection(user_id, device_id, conn_id, |cached| {
-        cached
-            .presence_queue
-            .retain(|queued_user, _| visible.contains(queued_user));
-        for (changed_user, sn) in &changed {
-            let queued = cached
-                .presence_queue
-                .entry(changed_user.clone())
-                .or_default();
-            *queued = (*queued).max(*sn);
-        }
-        cached.presence_queue.clone()
-    })
-    .await
+    let entry =
+        load_or_create_connection(&user_id.to_owned(), &device_id.to_owned(), conn_id).await;
+    let mut preview = entry.lock().unwrap().presence_queue.clone();
+    preview.retain(|queued_user, _| visible.contains(queued_user));
+    for (changed_user, sn) in &changed {
+        let queued = preview.entry(changed_user.clone()).or_default();
+        *queued = (*queued).max(*sn);
+    }
+    *entry.staged_presence_queue.lock().unwrap() = Some((visible.clone(), changed));
+    preview
 }
 
 /// Accepts initial presence delivery only when a request returns its response token.

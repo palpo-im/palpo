@@ -962,8 +962,124 @@ pub async fn build_and_append_pdu(
     .await
 }
 
+const MAX_REMOTE_POLICY_APPEND_ATTEMPTS: usize = 4;
+
+struct PendingRemotePolicy {
+    pdu: PduEvent,
+    pdu_json: CanonicalJsonObject,
+    version_rules: RoomVersionRules,
+    snapshot: (Option<i64>, BTreeSet<OwnedEventId>),
+    policy: crate::core::events::room::policy::RoomPolicyEventContent,
+}
+
+enum AppendPhase {
+    Done((SnPduEvent, bool)),
+    NeedsRemotePolicy(Box<PendingRemotePolicy>),
+}
+
+fn clone_pdu_builder(builder: &PduBuilder) -> PduBuilder {
+    PduBuilder {
+        event_type: builder.event_type.clone(),
+        content: builder.content.clone(),
+        unsigned: builder.unsigned.clone(),
+        state_key: builder.state_key.clone(),
+        redacts: builder.redacts.clone(),
+        timestamp: builder.timestamp,
+        transaction_device: builder.transaction_device.clone(),
+        transaction_endpoint: builder.transaction_endpoint.clone(),
+        sticky_duration_ms: builder.sticky_duration_ms,
+    }
+}
+
+async fn snapshot_room_append_cursor(
+    room_id: &RoomId,
+) -> AppResult<(Option<i64>, BTreeSet<OwnedEventId>)> {
+    let frame = match state::get_room_frame_id(room_id, None).await {
+        Ok(frame) => Some(frame),
+        Err(error) if error.is_not_found() => None,
+        Err(error) => return Err(error),
+    };
+    let leaves = state::get_forward_extremities(room_id)
+        .await?
+        .into_iter()
+        .collect();
+    Ok((frame, leaves))
+}
+
+async fn lookup_existing_transaction_pdu(
+    pdu_builder: &PduBuilder,
+    sender: &UserId,
+    room_id: &RoomId,
+    room_version: &RoomVersionId,
+    transaction: Option<(&str, &TransactionId, Option<&DeviceId>)>,
+) -> AppResult<Option<(SnPduEvent, bool)>> {
+    let Some((endpoint, txn_id, device_id)) = transaction else {
+        return Ok(None);
+    };
+    if let Some(event_id) = data::room::transaction_id::get_scoped_event_id(
+        txn_id,
+        sender,
+        device_id,
+        Some(room_id),
+        endpoint,
+    )
+    .await?
+    {
+        return Ok(Some((get_pdu(&event_id).await?, false)));
+    }
+    let redacts_target = pdu_builder_redacts_id(pdu_builder, room_version);
+    if let Some(event_id) = data::room::transaction_id::find_published_transaction_event(
+        txn_id,
+        sender,
+        device_id,
+        room_id,
+        &pdu_builder.event_type.to_string(),
+        redacts_target.as_deref(),
+        endpoint,
+    )
+    .await?
+    {
+        data::room::transaction_id::add_scoped_txn_id(
+            txn_id,
+            sender,
+            device_id,
+            Some(room_id),
+            Some(&event_id),
+            endpoint,
+        )
+        .await?;
+        return Ok(Some((get_pdu(&event_id).await?, true)));
+    }
+    Ok(None)
+}
+
+async fn record_transaction_pdu(
+    sender: &UserId,
+    room_id: &RoomId,
+    event_id: &EventId,
+    transaction: Option<(&str, &TransactionId, Option<&DeviceId>)>,
+) -> AppResult<()> {
+    if let Some((endpoint, txn_id, device_id)) = transaction {
+        data::room::transaction_id::add_scoped_txn_id(
+            txn_id,
+            sender,
+            device_id,
+            Some(room_id),
+            Some(event_id),
+            endpoint,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 /// Build a local event while fencing both transaction lookup and event append
 /// across processes. A published event can be recovered if receipt recording fails.
+///
+/// When a room configures a remote MSC4284 Policy Server, the `COORDINATION_POOL`
+/// lease and PostgreSQL append lock are released before awaiting the external HTTP
+/// signing request, then re-acquired to verify the room's append cursor did not race
+/// across processes before persisting the signed PDU.
 pub(crate) async fn build_and_append_pdu_with_transaction(
     mut pdu_builder: PduBuilder,
     sender: &UserId,
@@ -978,80 +1094,160 @@ pub(crate) async fn build_and_append_pdu_with_transaction(
     }
     // The process-local state mutex held by the caller is not sufficient when several
     // Palpo processes serve the same database. Keep a transaction-scoped PostgreSQL lock
-    // from the first current-state/prev-event read through timeline publication.
-    //
-    // The coordination pool caps how many rooms can be in this section at once.
-    // The handle acquires its lease only for the scoped append transaction.
-    let mut fence = coordination_connect();
-    let (pdu, appended) = fence
-        .transaction::<_, AppError, _>(async |conn| {
-            crate::data::room::timeline::lock_event_append(conn, room_id)
-                .await
-                .map_err(|e| {
-                    AppError::internal(format!(
-                        "failed to acquire the event append lock for room {room_id}: {e}"
-                    ))
-                })?;
-            if let Some((endpoint, txn_id, device_id)) = transaction {
-                if let Some(event_id) = data::room::transaction_id::get_scoped_event_id(
-                    txn_id,
+    // from the first current-state/prev-event read through timeline publication, except
+    // across outbound Policy Server HTTP round trips which must never pin COORDINATION_POOL.
+    let mut resolved = None;
+    for _ in 0..MAX_REMOTE_POLICY_APPEND_ATTEMPTS {
+        let candidate_builder = clone_pdu_builder(&pdu_builder);
+        let mut fence = coordination_connect();
+        let phase = fence
+            .transaction::<_, AppError, _>(async |conn| {
+                crate::data::room::timeline::lock_event_append(conn, room_id)
+                    .await
+                    .map_err(|e| {
+                        AppError::internal(format!(
+                            "failed to acquire the event append lock for room {room_id}: {e}"
+                        ))
+                    })?;
+                if let Some(existing) = lookup_existing_transaction_pdu(
+                    &candidate_builder,
                     sender,
-                    device_id,
-                    Some(room_id),
-                    endpoint,
+                    room_id,
+                    room_version,
+                    transaction,
                 )
                 .await?
                 {
-                    return Ok((get_pdu(&event_id).await?, false));
+                    return Ok(AppendPhase::Done(existing));
                 }
-                let redacts_target = pdu_builder_redacts_id(&pdu_builder, room_version);
-                if let Some(event_id) =
-                    data::room::transaction_id::find_published_transaction_event(
-                        txn_id,
-                        sender,
-                        device_id,
-                        room_id,
-                        &pdu_builder.event_type.to_string(),
-                        redacts_target.as_deref(),
-                        endpoint,
-                    )
-                    .await?
-                {
-                    data::room::transaction_id::add_scoped_txn_id(
-                        txn_id,
-                        sender,
-                        device_id,
-                        Some(room_id),
-                        Some(&event_id),
-                        endpoint,
-                    )
+                let mut candidate_builder = candidate_builder;
+                membership::ensure_membership_invite_allowed(&candidate_builder, sender).await?;
+                #[cfg(feature = "unstable-msc1763")]
+                crate::retention::validate_local(
+                    &candidate_builder.event_type.to_string(),
+                    candidate_builder.state_key.as_deref(),
+                    candidate_builder.content.get(),
+                )?;
+                let version_rules = crate::room::get_version_rules(room_version)?;
+                validate_local_redaction(&mut candidate_builder, sender, room_id, &version_rules)
                     .await?;
-                    return Ok((get_pdu(&event_id).await?, true));
+                if let Some(state_key) = &candidate_builder.state_key
+                    && let Ok(curr_state) = super::get_state(
+                        room_id,
+                        &candidate_builder.event_type.to_string().into(),
+                        state_key,
+                        None,
+                    )
+                    .await
+                    && curr_state.content.get() == candidate_builder.content.get()
+                    && state_send_is_deduplicable(
+                        candidate_builder.sticky_duration_ms,
+                        curr_state.sticky_duration_ms(),
+                    )
+                {
+                    record_transaction_pdu(sender, room_id, &curr_state.event_id, transaction)
+                        .await?;
+                    return Ok(AppendPhase::Done((curr_state, false)));
                 }
-            }
-            let result = build_and_append_pdu_locked(
-                pdu_builder,
-                sender,
-                room_id,
-                room_version,
-                state_lock,
-                false,
-            )
-            .await?;
-            if let Some((endpoint, txn_id, device_id)) = transaction {
-                data::room::transaction_id::add_scoped_txn_id(
-                    txn_id,
-                    sender,
-                    device_id,
-                    Some(room_id),
-                    Some(&result.0.event_id),
-                    endpoint,
+
+                let snapshot = snapshot_room_append_cursor(room_id).await?;
+                let (pdu, mut pdu_json) = candidate_builder
+                    .hash_sign(sender, room_id, room_version)
+                    .await?;
+                let target_room_id = pdu.room_id.clone();
+                crate::room::ensure_room(&target_room_id, room_version).await?;
+                if crate::room::is_admin_room(&target_room_id).await? {
+                    check_pdu_for_admin_room(&pdu, sender).await?;
+                }
+
+                if let Some(policy) = crate::room::policy::prepare_local_event_check(
+                    &target_room_id,
+                    &mut pdu_json,
+                    &version_rules,
                 )
-                .await?;
+                .await?
+                {
+                    return Ok(AppendPhase::NeedsRemotePolicy(Box::new(
+                        PendingRemotePolicy {
+                            pdu,
+                            pdu_json,
+                            version_rules,
+                            snapshot,
+                            policy,
+                        },
+                    )));
+                }
+
+                let (pdu, pdu_json, _event_guard) =
+                    PduBuilder::save_as_outlier(pdu, pdu_json, sender).await?;
+                append_pdu_fenced(&pdu, pdu_json, state_lock).await?;
+                record_transaction_pdu(sender, room_id, &pdu.event_id, transaction).await?;
+                Ok(AppendPhase::Done((pdu, true)))
+            })
+            .await?;
+
+        let mut pending = match phase {
+            AppendPhase::Done(done) => {
+                resolved = Some(done);
+                break;
             }
-            Ok(result)
-        })
+            AppendPhase::NeedsRemotePolicy(pending) => *pending,
+        };
+
+        // External HTTP round trip runs with zero COORDINATION_POOL connections held.
+        crate::room::policy::sign_with_remote_policy(
+            &pending.policy,
+            &mut pending.pdu_json,
+            &pending.version_rules,
+        )
         .await?;
+
+        let mut fence = coordination_connect();
+        let committed = fence
+            .transaction::<_, AppError, _>(async |conn| {
+                crate::data::room::timeline::lock_event_append(conn, room_id)
+                    .await
+                    .map_err(|e| {
+                        AppError::internal(format!(
+                            "failed to acquire the event append lock for room {room_id}: {e}"
+                        ))
+                    })?;
+                if let Some(existing) = lookup_existing_transaction_pdu(
+                    &pdu_builder,
+                    sender,
+                    room_id,
+                    room_version,
+                    transaction,
+                )
+                .await?
+                {
+                    return Ok(Some(existing));
+                }
+                if snapshot_room_append_cursor(room_id).await? != pending.snapshot {
+                    return Ok(None);
+                }
+                if crate::room::is_admin_room(&pending.pdu.room_id).await? {
+                    check_pdu_for_admin_room(&pending.pdu, sender).await?;
+                }
+                let (pdu, pdu_json, _event_guard) =
+                    PduBuilder::save_as_outlier(pending.pdu, pending.pdu_json, sender).await?;
+                append_pdu_fenced(&pdu, pdu_json, state_lock).await?;
+                record_transaction_pdu(sender, room_id, &pdu.event_id, transaction).await?;
+                Ok(Some((pdu, true)))
+            })
+            .await?;
+
+        if let Some(done) = committed {
+            resolved = Some(done);
+            break;
+        }
+    }
+
+    let (pdu, appended) = resolved.ok_or_else(|| {
+        AppError::internal(
+            "room state changed concurrently during policy signing; retry event send",
+        )
+    })?;
 
     // Deliver to participating servers only after releasing the append fence. Queueing
     // unrelated destinations must not prevent another process from building the room's
