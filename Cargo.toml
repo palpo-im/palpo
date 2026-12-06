@@ -108,7 +108,7 @@ ring = "0.17.14"
 # Keep the facade and actual router core on the same exact version. Upgrades
 # must pass crates/server/tests/path_encoding_contract.rs before merging.
 salvo = { version = "=1.2.1", features = ["rustls"]}
-salvo_core = { version = "=1.2.1", default-features = false }
+salvo_core = { version = "=1.2.2", default-features = false }
 sanitize-filename = "0.6.0"
 scheduled-thread-pool = "0.2.7"
 secrecy = "0.10.3"
