@@ -520,16 +520,28 @@ async fn upgrade(
     let conf = config::get();
     let version_rules = crate::room::get_version_rules(&body.new_version)?;
 
-    // Create a replacement room
-    let new_room_id = if version_rules.authorization.room_create_event_id_as_room_id {
-        OwnedRoomId::try_from(format!("!placehold_{}", Ulid::generate()))
-            .expect("room id should be valid")
-    } else {
-        RoomId::new_v1(&conf.server_name)
-    };
-
     let state_lock = room::lock_state(&room_id).await;
-    room::ensure_room(&new_room_id, &body.new_version).await?;
+
+    if !room::room_exists(&room_id).await? {
+        return Err(MatrixError::not_found("Room does not exist.").into());
+    }
+
+    if !room::user::is_joined(sender_id, &room_id).await? {
+        return Err(
+            MatrixError::forbidden("You must be joined to the room to upgrade it.", None).into(),
+        );
+    }
+
+    let old_version = crate::room::get_version(&room_id).await?;
+    let old_version_rules = crate::room::get_version_rules(&old_version)?;
+    let old_power_levels = room::get_power_levels(&room_id).await?;
+    if !old_power_levels.user_can_send_state(sender_id, StateEventType::RoomTombstone) {
+        return Err(MatrixError::forbidden(
+            "You do not have permission to upgrade this room.",
+            None,
+        )
+        .into());
+    }
 
     // Use the m.room.tombstone event as the predecessor
     let predecessor = Some(events::room::create::PreviousRoom::new(room_id.clone()));
@@ -553,14 +565,22 @@ async fn upgrade(
         // "creator" key no longer exists in V11+ rooms
         create_event_content.remove("creator");
     }
-    if version_rules.authorization.additional_room_creators && !body.additional_creators.is_empty()
-    {
-        create_event_content.insert(
-            "additional_creators".into(),
-            json!(&body.additional_creators)
-                .try_into()
-                .map_err(|_| MatrixError::bad_json("error forming additional_creators"))?,
-        );
+    if version_rules.authorization.additional_room_creators {
+        if !body.additional_creators.is_empty() {
+            let mut additional_creators = body.additional_creators.clone();
+            additional_creators.sort();
+            additional_creators.dedup();
+            create_event_content.insert(
+                "additional_creators".into(),
+                json!(&additional_creators)
+                    .try_into()
+                    .map_err(|_| MatrixError::bad_json("error forming additional_creators"))?,
+            );
+        } else {
+            create_event_content.remove("additional_creators");
+        }
+    } else {
+        create_event_content.remove("additional_creators");
     }
 
     create_event_content.insert(
@@ -575,39 +595,50 @@ async fn upgrade(
             .try_into()
             .map_err(|_| MatrixError::bad_json("error forming creation event"))?,
     );
-    // Validate creation event content
-    let de_result = serde_json::from_str::<CanonicalJsonObject>(
-        to_raw_value(&create_event_content)
-            .expect("error forming creation event")
-            .get(),
-    );
-
-    if de_result.is_err() {
+    // Validate creation event content before creating the replacement room.
+    let create_content_raw = to_raw_value(&create_event_content)
+        .map_err(|_| MatrixError::bad_json("error forming creation event"))?;
+    if serde_json::from_str::<CanonicalJsonObject>(create_content_raw.get()).is_err() {
         return Err(MatrixError::bad_json("error forming creation event").into());
     }
+
+    // Create a replacement room (for V12+, `build_and_append_pdu` derives the real V2 room ID
+    // from the signed create event hash without persisting the temporary `!placehold_*` ID).
+    let initial_new_room_id = if version_rules.authorization.room_create_event_id_as_room_id {
+        OwnedRoomId::try_from(format!("!placehold_{}", Ulid::generate()))
+            .expect("room id should be valid")
+    } else {
+        RoomId::new_v1(&conf.server_name)
+    };
+    let initial_new_state_lock = room::lock_state(&initial_new_room_id).await;
 
     let new_create_event = timeline::build_and_append_pdu(
         PduBuilder {
             event_type: TimelineEventType::RoomCreate,
-            content: to_raw_value(&create_event_content)
-                .expect("event is valid, we just created it"),
+            content: create_content_raw,
             state_key: Some("".to_owned()),
             ..Default::default()
         },
         sender_id,
-        &new_room_id,
-        &crate::room::get_version(&new_room_id).await?,
-        &state_lock,
+        &initial_new_room_id,
+        &body.new_version,
+        &initial_new_state_lock,
     )
     .await?;
 
-    // Room Version 12+ use temp room id before.
+    // Room Version 12+ derives the final room ID from the create event hash.
     let new_room_id = new_create_event.room_id.clone();
+    let new_state_lock = if new_room_id == initial_new_room_id {
+        initial_new_state_lock
+    } else {
+        drop(initial_new_state_lock);
+        room::lock_state(&new_room_id).await
+    };
 
     let new_create_event = RoomCreateEvent::new(new_create_event.pdu);
 
     // Send a m.room.tombstone event to the old room to indicate that it is not intended to be used
-    // any further Fail if the sender does not have the required permissions
+    // any further.
     timeline::build_and_append_pdu(
         PduBuilder {
             event_type: TimelineEventType::RoomTombstone,
@@ -620,16 +651,10 @@ async fn upgrade(
         },
         sender_id,
         &room_id,
-        &crate::room::get_version(&room_id).await?,
+        &old_version,
         &state_lock,
     )
     .await?;
-
-    // // Use the m.room.tombstone event as the predecessor
-    // let predecessor = Some(crate::core::events::room::create::PreviousRoom::new(
-    //     room_id.clone(),
-    //     (*tombstone_event_id).to_owned(),
-    // ));
 
     // Join the new room
     timeline::build_and_append_pdu(
@@ -661,7 +686,7 @@ async fn upgrade(
         sender_id,
         &new_room_id,
         &body.new_version,
-        &state_lock,
+        &new_state_lock,
     )
     .await?;
 
@@ -704,7 +729,7 @@ async fn upgrade(
             sender_id,
             &new_room_id,
             &body.new_version,
-            &state_lock,
+            &new_state_lock,
         )
         .await?;
     }
@@ -714,38 +739,72 @@ async fn upgrade(
         room::alias::move_alias(&alias, &room_id, &new_room_id, sender_id).await?;
     }
 
-    // Get the old room power levels
-    let mut power_levels_event_content = room::get_state_content::<RoomPowerLevelsEventContent>(
+    // Load the old room power levels before mutating them so the replacement room retains
+    // the original `events_default` and `invite` permissions instead of the tombstoned lockdown.
+    let old_power_levels_content = match room::get_state_content::<RoomPowerLevelsEventContent>(
         &room_id,
         &StateEventType::RoomPowerLevels,
         "",
         None,
     )
-    .await?;
-
-    // Setting events_default and invite to the greater of 50 and users_default + 1
-    let restricted_level = max(50, power_levels_event_content.users_default + 1);
-    if power_levels_event_content.events_default < restricted_level {
-        power_levels_event_content.events_default = restricted_level;
-    }
-    if power_levels_event_content.invite < restricted_level {
-        power_levels_event_content.invite = restricted_level;
-    }
-    // Modify the power levels in the old room to prevent sending of events and inviting new users
-    let _ = timeline::build_and_append_pdu(
-        PduBuilder {
-            event_type: TimelineEventType::RoomPowerLevels,
-            content: to_raw_value(&power_levels_event_content)
-                .expect("event is valid, we just created it"),
-            state_key: Some("".to_owned()),
-            ..Default::default()
+    .await
+    {
+        Ok(content) => content,
+        Err(error) if error.is_not_found() => RoomPowerLevelsEventContent {
+            ban: old_power_levels.ban,
+            events: old_power_levels.events.clone(),
+            events_default: old_power_levels.events_default,
+            invite: old_power_levels.invite,
+            kick: old_power_levels.kick,
+            redact: old_power_levels.redact,
+            state_default: old_power_levels.state_default,
+            users: old_power_levels.users.clone(),
+            users_default: old_power_levels.users_default,
+            notifications: old_power_levels.notifications.clone(),
         },
-        sender_id,
-        &room_id,
-        &crate::room::get_version(&room_id).await?,
-        &state_lock,
-    )
-    .await?;
+        Err(error) => return Err(error),
+    };
+
+    let mut new_power_levels_event_content = old_power_levels_content.clone();
+
+    // Modify the power levels in the old room to prevent sending of events and inviting new users.
+    if old_power_levels.user_can_send_state(sender_id, StateEventType::RoomPowerLevels) {
+        let mut locked_power_levels_content = old_power_levels_content;
+        let desired_restricted_level = max(50, locked_power_levels_content.users_default + 1);
+        let sender_pl = old_power_levels.for_user(sender_id);
+        let restricted_level = match sender_pl {
+            crate::core::events::room::power_levels::UserPowerLevel::Infinite => {
+                desired_restricted_level
+            }
+            crate::core::events::room::power_levels::UserPowerLevel::Int(pl) => {
+                desired_restricted_level.min(pl)
+            }
+        };
+        if locked_power_levels_content.events_default < restricted_level
+            && sender_pl >= locked_power_levels_content.events_default
+        {
+            locked_power_levels_content.events_default = restricted_level;
+        }
+        if locked_power_levels_content.invite < restricted_level
+            && sender_pl >= locked_power_levels_content.invite
+        {
+            locked_power_levels_content.invite = restricted_level;
+        }
+        let _ = timeline::build_and_append_pdu(
+            PduBuilder {
+                event_type: TimelineEventType::RoomPowerLevels,
+                content: to_raw_value(&locked_power_levels_content)
+                    .expect("event is valid, we just created it"),
+                state_key: Some("".to_owned()),
+                ..Default::default()
+            },
+            sender_id,
+            &room_id,
+            &old_version,
+            &state_lock,
+        )
+        .await?;
+    }
 
     if version_rules
         .authorization
@@ -753,14 +812,24 @@ async fn upgrade(
     {
         let creators = new_create_event.creators()?;
         for creator in &creators {
-            power_levels_event_content.users.remove(creator);
+            new_power_levels_event_content.users.remove(creator);
         }
-        power_levels_event_content.users.remove(sender_id);
+        new_power_levels_event_content.users.remove(sender_id);
+    } else if old_power_levels.for_user(sender_id)
+        == crate::core::events::room::power_levels::UserPowerLevel::Infinite
+        || old_version_rules
+            .authorization
+            .explicitly_privilege_room_creators
+    {
+        new_power_levels_event_content
+            .users
+            .entry(sender_id.to_owned())
+            .or_insert(100);
     }
     let _ = timeline::build_and_append_pdu(
         PduBuilder {
             event_type: TimelineEventType::RoomPowerLevels,
-            content: to_raw_value(&power_levels_event_content)
+            content: to_raw_value(&new_power_levels_event_content)
                 .expect("event is valid, we just created it"),
             state_key: Some("".to_owned()),
             ..Default::default()
@@ -768,7 +837,7 @@ async fn upgrade(
         sender_id,
         &new_room_id,
         &body.new_version,
-        &state_lock,
+        &new_state_lock,
     )
     .await?;
 
@@ -1196,68 +1265,59 @@ async fn create_create_event_legacy(
     sender_id: &UserId,
     body: &CreateRoomReqBody,
     room_version: &RoomVersionId,
-    _version_rules: &RoomVersionRules,
+    version_rules: &RoomVersionRules,
 ) -> AppResult<(OwnedRoomId, RoomMutexGuard)> {
-    // let room_id: OwnedRoomId = match &body.room_id {
-    //     None => RoomId::new_v1(&config::get().server_name),
-    //     Some(custom_id) => custom_room_id_check(custom_id).await?,
-    // };
-    let room_id = RoomId::new_v1(&config::get().server_name);
-    let state_lock = room::lock_state(&room_id).await;
-    room::ensure_room(&room_id, room_version).await?;
-
-    let content = match &body.creation_content {
-        Some(content) => {
-            let mut content = content
-                .deserialize_as::<CanonicalJsonObject>()
-                .expect("Invalid creation content");
-            content.insert(
-                "creator".into(),
-                json!(sender_id)
-                    .try_into()
-                    .map_err(|_| MatrixError::bad_json("Invalid creation content"))?,
-            );
-            content.insert(
-                "room_version".into(),
-                json!(room_version.as_str())
-                    .try_into()
-                    .map_err(|_| MatrixError::bad_json("Invalid creation content"))?,
-            );
-            content
-        }
+    let mut content = match &body.creation_content {
+        Some(content) => content
+            .deserialize_as::<CanonicalJsonObject>()
+            .map_err(|_| MatrixError::bad_json("Invalid creation content"))?,
         None => {
-            // TODO: Add correct value for v11
-            let mut content = serde_json::from_str::<CanonicalJsonObject>(
-                to_raw_value(&RoomCreateEventContent::new_v1(sender_id.to_owned()))
+            let content = if version_rules.authorization.use_room_create_sender {
+                RoomCreateEventContent::new_v11()
+            } else {
+                RoomCreateEventContent::new_v1(sender_id.to_owned())
+            };
+            serde_json::from_str::<CanonicalJsonObject>(
+                to_raw_value(&content)
                     .map_err(|_| MatrixError::bad_json("Invalid creation content"))?
                     .get(),
-            )?;
-            content.insert(
-                "room_version".into(),
-                json!(room_version.as_str())
-                    .try_into()
-                    .map_err(|_| MatrixError::bad_json("Invalid creation content"))?,
-            );
-            content
+            )
+            .map_err(|_| MatrixError::bad_json("Invalid creation content"))?
         }
     };
 
-    // Validate creation content
-    let de_result = serde_json::from_str::<CanonicalJsonObject>(
-        to_raw_value(&content)
-            .expect("Invalid creation content")
-            .get(),
+    if version_rules.authorization.use_room_create_sender {
+        content.remove("creator");
+    } else {
+        content.insert(
+            "creator".into(),
+            json!(sender_id)
+                .try_into()
+                .map_err(|_| MatrixError::bad_json("Invalid creation content"))?,
+        );
+    }
+    content.insert(
+        "room_version".into(),
+        json!(room_version.as_str())
+            .try_into()
+            .map_err(|_| MatrixError::bad_json("Invalid creation content"))?,
     );
 
-    if de_result.is_err() {
+    // Validate creation content before creating the room row.
+    let raw_content =
+        to_raw_value(&content).map_err(|_| MatrixError::bad_json("Invalid creation content"))?;
+    if serde_json::from_str::<CanonicalJsonObject>(raw_content.get()).is_err() {
         return Err(MatrixError::bad_json("Invalid creation content").into());
     }
+
+    let room_id = RoomId::new_v1(&config::get().server_name);
+    let state_lock = room::lock_state(&room_id).await;
 
     // 1. The room create event
     timeline::build_and_append_pdu(
         PduBuilder {
             event_type: TimelineEventType::RoomCreate,
-            content: to_raw_value(&content)?,
+            content: raw_content,
             state_key: Some("".to_owned()),
             ..Default::default()
         },
@@ -1280,7 +1340,13 @@ async fn create_create_event(
 ) -> AppResult<(OwnedRoomId, RoomMutexGuard)> {
     let mut create_content = match &body.creation_content {
         Some(content) => {
-            let mut content = content.deserialize_as::<CanonicalJsonObject>()?;
+            let mut content = content
+                .deserialize_as::<CanonicalJsonObject>()
+                .map_err(|_| MatrixError::bad_json("Invalid creation content"))?;
+
+            if version_rules.authorization.use_room_create_sender {
+                content.remove("creator");
+            }
 
             content.insert(
                 "room_version".into(),
@@ -1294,12 +1360,18 @@ async fn create_create_event(
         None => {
             let content = RoomCreateEventContent::new_v11();
 
-            let mut content =
-                serde_json::from_str::<CanonicalJsonObject>(to_raw_value(&content)?.get())?;
+            let mut content = serde_json::from_str::<CanonicalJsonObject>(
+                to_raw_value(&content)
+                    .map_err(|_| MatrixError::bad_json("Invalid creation content"))?
+                    .get(),
+            )
+            .map_err(|_| MatrixError::bad_json("Invalid creation content"))?;
 
             content.insert(
                 "room_version".into(),
-                json!(room_version.as_str()).try_into()?,
+                json!(room_version.as_str())
+                    .try_into()
+                    .map_err(|_| MatrixError::bad_json("Invalid creation content"))?,
             );
             content
         }
@@ -1322,29 +1394,35 @@ async fn create_create_event(
         if !additional_creators.is_empty() {
             create_content.insert(
                 "additional_creators".into(),
-                json!(additional_creators).try_into()?,
+                json!(additional_creators)
+                    .try_into()
+                    .map_err(|_| MatrixError::bad_json("Invalid creation content"))?,
             );
         }
     }
 
-    // 1. The room create event, using a placeholder room_id
-    let temp_room_id = OwnedRoomId::try_from("!placehold").expect("invalid room id");
-    let state_lock = room::lock_state(&temp_room_id).await;
-    room::ensure_room(&temp_room_id, room_version).await?;
+    let raw_content = to_raw_value(&create_content)
+        .map_err(|_| MatrixError::bad_json("Invalid creation content"))?;
+
+    // 1. The room create event, using a unique non-persisted placeholder room_id until the V2
+    // room_id is derived from the signed create event hash inside `PduBuilder::hash_sign`.
+    let temp_room_id = OwnedRoomId::try_from(format!("!placehold_{}", Ulid::generate()))
+        .expect("placeholder room id should be valid");
+    let temp_state_lock = room::lock_state(&temp_room_id).await;
     let create_event = timeline::build_and_append_pdu(
         PduBuilder {
             event_type: TimelineEventType::RoomCreate,
-            content: to_raw_value(&create_content)?,
+            content: raw_content,
             state_key: Some("".to_owned()),
             ..Default::default()
         },
         sender_id,
         &temp_room_id,
         room_version,
-        &state_lock,
+        &temp_state_lock,
     )
     .await?;
-    drop(state_lock);
+    drop(temp_state_lock);
 
     let state_lock = room::lock_state(&create_event.room_id).await;
 
@@ -1454,3 +1532,7 @@ fn default_power_levels_content(
 
     Ok(power_levels_content)
 }
+
+#[cfg(test)]
+#[path = "room_upgrade_review_tests.rs"]
+mod room_upgrade_review_tests;
