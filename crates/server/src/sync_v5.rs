@@ -201,6 +201,9 @@ struct SlidingSyncCache {
     /// `None` when no row was known to exist. Stored in its own column, not in the blob.
     #[serde(skip)]
     db_version: Option<i64>,
+    /// Last persisted `sliding_sync_connections.updated_at` timestamp observed for this row.
+    #[serde(skip)]
+    db_updated_at: i64,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -340,8 +343,6 @@ struct Connection {
     /// Serializes this process's writes and reloads of the connection, so that in-process
     /// requests never conflict with each other -- only with other instances.
     write: tokio::sync::Mutex<()>,
-    #[cfg(feature = "unstable-msc4559")]
-    staged_presence_queue: Mutex<Option<(BTreeSet<OwnedUserId>, BTreeMap<OwnedUserId, Seqnum>)>>,
 }
 
 impl Connection {
@@ -350,8 +351,6 @@ impl Connection {
             cache: Mutex::new(cache),
             last_access: AtomicI64::new(UnixMillis::now().get() as i64),
             write: tokio::sync::Mutex::new(()),
-            #[cfg(feature = "unstable-msc4559")]
-            staged_presence_queue: Mutex::new(None),
         }
     }
 
@@ -421,28 +420,66 @@ async fn read_connection(key: &ConnectionKey) -> DataResult<Option<SlidingSyncCa
         .select((
             sliding_sync_connections::cache_data,
             sliding_sync_connections::version,
+            sliding_sync_connections::updated_at,
         ))
-        .first::<(serde_json::Value, i64)>(&mut crate::data::db())
+        .first::<(serde_json::Value, i64, i64)>(&mut crate::data::db())
         .await
         .optional()?;
-    Ok(row.map(|(json, version)| {
+    Ok(row.map(|(json, version, updated_at)| {
         let mut cache = serde_json::from_value::<SlidingSyncCache>(json).unwrap_or_default();
         cache.db_version = Some(version);
+        cache.db_updated_at = updated_at;
         cache
     }))
 }
 
+#[cfg(test)]
 async fn read_connection_version(key: &ConnectionKey) -> DataResult<Option<i64>> {
+    Ok(read_connection_version_and_updated_at(key)
+        .await?
+        .map(|(version, _)| version))
+}
+
+async fn read_connection_version_and_updated_at(
+    key: &ConnectionKey,
+) -> DataResult<Option<(i64, i64)>> {
     let (user_id, device_id, conn_id) = key;
     sliding_sync_connections::table
         .filter(sliding_sync_connections::user_id.eq(user_id.as_str()))
         .filter(sliding_sync_connections::device_id.eq(device_id.as_str()))
         .filter(sliding_sync_connections::conn_id.eq(conn_id.as_deref().unwrap_or("")))
-        .select(sliding_sync_connections::version)
-        .first::<i64>(&mut crate::data::db())
+        .select((
+            sliding_sync_connections::version,
+            sliding_sync_connections::updated_at,
+        ))
+        .first::<(i64, i64)>(&mut crate::data::db())
         .await
         .optional()
         .map_err(Into::into)
+}
+
+/// Minimum interval between expiry-only refreshes of `sliding_sync_connections.updated_at`
+/// when a polling connection's serialized `cache_data` remains unchanged (15 minutes).
+const CONNECTION_TOUCH_INTERVAL_MS: i64 = 15 * 60 * 1000;
+
+/// Refreshes `sliding_sync_connections.updated_at` without rewriting `cache_data` or bumping
+/// `version`, keeping active connections alive across `cleanup_expired_connections` while
+/// preserving no-op JSONB write coalescing.
+async fn touch_connection_updated_at(key: &ConnectionKey, now: i64) {
+    let (user_id, device_id, conn_id) = key;
+    if let Err(e) = diesel::update(
+        sliding_sync_connections::table
+            .filter(sliding_sync_connections::user_id.eq(user_id.as_str()))
+            .filter(sliding_sync_connections::device_id.eq(device_id.as_str()))
+            .filter(sliding_sync_connections::conn_id.eq(conn_id.as_deref().unwrap_or("")))
+            .filter(sliding_sync_connections::updated_at.lt(now)),
+    )
+    .set(sliding_sync_connections::updated_at.eq(now))
+    .execute(&mut crate::data::db())
+    .await
+    {
+        tracing::warn!("failed to refresh sliding sync connection expiry: {e}");
+    }
 }
 
 /// Load a connection cache from the database if not present in memory.
@@ -520,11 +557,30 @@ async fn refresh_connection(user_id: &UserId, device_id: &DeviceId, conn_id: &Op
     let entry = load_or_create_connection(&key.0, &key.1, &key.2).await;
     let _write = entry.write.lock().await;
     let cached_version = entry.lock().unwrap().db_version;
-    match read_connection_version(&key).await {
-        Ok(db_version) if connection_needs_reload(cached_version, db_version) => {
+    let now = UnixMillis::now().get() as i64;
+    match read_connection_version_and_updated_at(&key).await {
+        Ok(db_state)
+            if connection_needs_reload(cached_version, db_state.map(|(version, _)| version)) =>
+        {
             reload_connection(&key, &entry).await;
+            let needs_touch = {
+                let cached = entry.lock().unwrap();
+                cached.db_version.is_some()
+                    && now.saturating_sub(cached.db_updated_at) >= CONNECTION_TOUCH_INTERVAL_MS
+            };
+            if needs_touch {
+                touch_connection_updated_at(&key, now).await;
+                entry.lock().unwrap().db_updated_at = now;
+            }
         }
-        Ok(_) => {}
+        Ok(Some((_, db_updated_at))) => {
+            entry.lock().unwrap().db_updated_at = db_updated_at;
+            if now.saturating_sub(db_updated_at) >= CONNECTION_TOUCH_INTERVAL_MS {
+                touch_connection_updated_at(&key, now).await;
+                entry.lock().unwrap().db_updated_at = now;
+            }
+        }
+        Ok(None) => {}
         Err(e) => tracing::warn!("failed to check sliding sync connection version: {e}"),
     }
 }
@@ -602,7 +658,7 @@ struct WrittenVersion {
 async fn write_connection(
     key: &ConnectionKey,
     cached: &SlidingSyncCache,
-) -> DataResult<Option<i64>> {
+) -> DataResult<Option<(i64, i64)>> {
     use diesel::sql_types::{BigInt, Jsonb, Text};
 
     let (user_id, device_id, conn_id) = key;
@@ -644,7 +700,7 @@ async fn write_connection(
             .await
         }
     };
-    Ok(written.optional()?.map(|written| written.version))
+    Ok(written.optional()?.map(|written| (written.version, now)))
 }
 
 /// Applies `mutate` to a connection's cache and persists it for cross-instance access.
@@ -675,8 +731,10 @@ async fn update_connection<R>(
             (result, cached.clone())
         };
         match write_connection(&key, &snapshot).await {
-            Ok(Some(version)) => {
-                entry.lock().unwrap().db_version = Some(version);
+            Ok(Some((version, written_at))) => {
+                let mut cached = entry.lock().unwrap();
+                cached.db_version = Some(version);
+                cached.db_updated_at = written_at;
                 return result;
             }
             Ok(None) if attempt < MAX_CONNECTION_WRITE_ATTEMPTS => {
@@ -730,11 +788,18 @@ async fn update_connection_if_changed<R>(
             (result, cached.clone(), !unchanged)
         };
         if !should_write {
+            let now = UnixMillis::now().get() as i64;
+            if now.saturating_sub(snapshot.db_updated_at) >= CONNECTION_TOUCH_INTERVAL_MS {
+                touch_connection_updated_at(&key, now).await;
+                entry.lock().unwrap().db_updated_at = now;
+            }
             return result;
         }
         match write_connection(&key, &snapshot).await {
-            Ok(Some(version)) => {
-                entry.lock().unwrap().db_version = Some(version);
+            Ok(Some((version, written_at))) => {
+                let mut cached = entry.lock().unwrap();
+                cached.db_version = Some(version);
+                cached.db_updated_at = written_at;
                 return result;
             }
             Ok(None) if attempt < MAX_CONNECTION_WRITE_ATTEMPTS => {
@@ -774,8 +839,9 @@ async fn update_required_state_cache<R>(
     for _ in 0..MAX_CONNECTION_WRITE_ATTEMPTS {
         let mut snapshot = entry.lock().unwrap().clone();
         let result = mutate(&mut snapshot);
-        if let Some(version) = write_connection(&key, &snapshot).await? {
+        if let Some((version, written_at)) = write_connection(&key, &snapshot).await? {
             snapshot.db_version = Some(version);
+            snapshot.db_updated_at = written_at;
             *entry.lock().unwrap() = snapshot;
             return Ok(result);
         }
@@ -1143,28 +1209,11 @@ async fn sync_events_at_position(
     let since_sn = since.event_sn;
     #[cfg(feature = "unstable-msc4480")]
     sticky::acknowledge(sender_id, device_id, req_body, since.original.as_deref()).await?;
+    // Refresh (and touch expiry if due) before periodic cleanup so an actively polling
+    // connection that crossed the 7-day mark during a long poll is never deleted mid-request.
+    refresh_connection(sender_id, device_id, &req_body.conn_id).await;
     // Periodically clean up expired connections
     maybe_cleanup_connections().await;
-    // Another instance may have served this connection since this process last did --
-    // including during the long poll that precedes a repeated call.
-    refresh_connection(sender_id, device_id, &req_body.conn_id).await;
-    #[cfg(feature = "unstable-msc4559")]
-    let _presence_stage_guard = {
-        struct PresenceStageGuard(Arc<Connection>);
-        impl Drop for PresenceStageGuard {
-            fn drop(&mut self) {
-                *self.0.staged_presence_queue.lock().unwrap() = None;
-            }
-        }
-        let entry = load_or_create_connection(
-            &sender_id.to_owned(),
-            &device_id.to_owned(),
-            &req_body.conn_id,
-        )
-        .await;
-        *entry.staged_presence_queue.lock().unwrap() = None;
-        PresenceStageGuard(entry)
-    };
     acknowledge_connection_deliveries(sender_id, device_id, &req_body.conn_id, &since).await?;
     crate::membership::acknowledge_invite_delivery(sender_id, device_id, since.invite_batch)
         .await?;
@@ -1452,11 +1501,16 @@ async fn sync_events_at_position(
     };
 
     #[cfg(feature = "unstable-msc4559")]
-    let (sent_presence_users, initial_presence_users, visible_presence_users) = {
-        let (presence, sent_users, initial_users, visible_users) =
+    let (
+        sent_presence_users,
+        initial_presence_users,
+        visible_presence_users,
+        staged_presence_queue,
+    ) = {
+        let (presence, sent_users, initial_users, visible_users, staged_queue) =
             presence::collect(sync_info, &listed_rooms, curr_sn).await?;
         res_body.extensions.presence = presence;
-        (sent_users, initial_users, visible_users)
+        (sent_users, initial_users, visible_users, staged_queue)
     };
 
     let (rooms, requested_state, sent_state) = process_rooms(
@@ -1529,16 +1583,6 @@ async fn sync_events_at_position(
     let fresh_state_suffix = crate::utils::random_string(24);
     #[cfg(feature = "unstable-msc4559")]
     let presence_delivery_id = crate::utils::random_string(24);
-    #[cfg(feature = "unstable-msc4559")]
-    let staged_presence_queue = {
-        let entry = load_or_create_connection(
-            &sender_id.to_owned(),
-            &device_id.to_owned(),
-            &req_body.conn_id,
-        )
-        .await;
-        entry.staged_presence_queue.lock().unwrap().take()
-    };
 
     let apply_response_updates = |cached: &mut SlidingSyncCache| -> String {
         for (list_id, new_cached_rooms) in &listed_rooms {
@@ -3070,24 +3114,27 @@ pub async fn record_presence_updates_sent(
     }
 }
 
-/// Merge visible changes into the per-connection retry queue for this response's coalesced flush.
+/// Compute a request-local preview of the connection's retry queue merged with `changed`.
+///
+/// The staged `(visible, changed)` update stays local to the calling request and is committed
+/// atomically during its end-of-response cache flush, so overlapping requests on the same
+/// connection cannot overwrite or clear each other's staged presence changes.
 #[cfg(feature = "unstable-msc4559")]
-pub async fn queue_presence_updates(
+pub async fn preview_presence_updates(
     user_id: &UserId,
     device_id: &DeviceId,
     conn_id: &Option<String>,
     visible: &BTreeSet<OwnedUserId>,
-    changed: BTreeMap<OwnedUserId, Seqnum>,
+    changed: &BTreeMap<OwnedUserId, Seqnum>,
 ) -> BTreeMap<OwnedUserId, Seqnum> {
     let entry =
         load_or_create_connection(&user_id.to_owned(), &device_id.to_owned(), conn_id).await;
     let mut preview = entry.lock().unwrap().presence_queue.clone();
     preview.retain(|queued_user, _| visible.contains(queued_user));
-    for (changed_user, sn) in &changed {
+    for (changed_user, sn) in changed {
         let queued = preview.entry(changed_user.clone()).or_default();
         *queued = (*queued).max(*sn);
     }
-    *entry.staged_presence_queue.lock().unwrap() = Some((visible.clone(), changed));
     preview
 }
 

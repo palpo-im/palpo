@@ -782,10 +782,15 @@ async fn run_review() {
         "steady-state incremental sync_v5 must coalesce into 1 single UPDATE sliding_sync_connections, got {msg_sync_updates}"
     );
 
-    // Idle re-poll (`since_sn > curr_sn`): 0 UPDATEs!
+    // Idle re-poll (`since_sn > curr_sn`): 0 UPDATEs when `updated_at` is still fresh!
     spy.reset();
-    let (idle_status, idle_sync) =
-        sliding_sync(&service, &alice_token, sync_req, msg_sync["pos"].as_str()).await;
+    let (idle_status, idle_sync) = sliding_sync(
+        &service,
+        &alice_token,
+        sync_req.clone(),
+        msg_sync["pos"].as_str(),
+    )
+    .await;
     assert_eq!(idle_status, StatusCode::OK, "{idle_sync}");
     let idle_updates = spy
         .snapshot()
@@ -796,6 +801,136 @@ async fn run_review() {
         idle_updates, 0,
         "idle re-poll with unchanged counts/windows must execute 0 UPDATE sliding_sync_connections"
     );
+
+    // Review regression #1 (`4817114451`): an actively polling connection whose serialized
+    // `cache_data` stays unchanged must still refresh `sliding_sync_connections.updated_at`
+    // periodically without rewriting JSONB or bumping `version`, surviving 7-day expiry cleanup.
+    let stale_updated_at = (UnixMillis::now().get() as i64) - (8 * 24 * 60 * 60 * 1000);
+    let version_before_touch: i64 = sliding_sync_connections::table
+        .filter(sliding_sync_connections::conn_id.eq("coalesce-check"))
+        .select(sliding_sync_connections::version)
+        .first(&mut crate::data::db())
+        .await
+        .unwrap();
+    diesel::update(
+        sliding_sync_connections::table
+            .filter(sliding_sync_connections::conn_id.eq("coalesce-check")),
+    )
+    .set(sliding_sync_connections::updated_at.eq(stale_updated_at))
+    .execute(&mut crate::data::db())
+    .await
+    .unwrap();
+
+    let (touch_status, touch_sync) = sliding_sync(
+        &service,
+        &alice_token,
+        sync_req.clone(),
+        idle_sync["pos"].as_str(),
+    )
+    .await;
+    assert_eq!(touch_status, StatusCode::OK, "{touch_sync}");
+    let (version_after_touch, refreshed_updated_at): (i64, i64) = sliding_sync_connections::table
+        .filter(sliding_sync_connections::conn_id.eq("coalesce-check"))
+        .select((
+            sliding_sync_connections::version,
+            sliding_sync_connections::updated_at,
+        ))
+        .first(&mut crate::data::db())
+        .await
+        .unwrap();
+    assert_eq!(
+        version_after_touch, version_before_touch,
+        "expiry refresh on unchanged payload must not rewrite cache_data or bump version"
+    );
+    assert!(
+        refreshed_updated_at > stale_updated_at,
+        "unchanged polling request must refresh stale updated_at ({refreshed_updated_at} <= {stale_updated_at})"
+    );
+    cleanup_expired_connections().await;
+    let surviving_rows: i64 = sliding_sync_connections::table
+        .filter(sliding_sync_connections::conn_id.eq("coalesce-check"))
+        .count()
+        .get_result(&mut crate::data::db())
+        .await
+        .unwrap();
+    assert_eq!(
+        surviving_rows, 1,
+        "actively polling unchanged connection must survive cleanup_expired_connections"
+    );
+
+    // Review regression #2 (`4817114457`): under `unstable-msc4559`, staged presence changes
+    // are kept local to each request so overlapping requests cannot clobber unsent >500 backlog.
+    #[cfg(feature = "unstable-msc4559")]
+    {
+        let mut visible_many = BTreeSet::new();
+        let mut changed_req1 = BTreeMap::new();
+        for idx in 0..520_usize {
+            let uid: OwnedUserId = format!("@presence_u{idx}:{LOCAL_SERVER}")
+                .try_into()
+                .unwrap();
+            visible_many.insert(uid.clone());
+            changed_req1.insert(uid, (10_000 + idx) as i64);
+        }
+        let alice_uid: OwnedUserId = format!("@alice:{LOCAL_SERVER}").try_into().unwrap();
+        let alice_dev: OwnedDeviceId = "ALICE_DEV".into();
+        let conn_name = Some("presence-local-stage".to_owned());
+
+        // Request 1 previews 520 presence updates; before Request 1 flushes, overlapping
+        // Request 2 previews 0 new changes on the same connection.
+        let preview_1 = preview_presence_updates(
+            &alice_uid,
+            &alice_dev,
+            &conn_name,
+            &visible_many,
+            &changed_req1,
+        )
+        .await;
+        assert_eq!(preview_1.len(), 520);
+        let preview_2 = preview_presence_updates(
+            &alice_uid,
+            &alice_dev,
+            &conn_name,
+            &visible_many,
+            &BTreeMap::new(),
+        )
+        .await;
+        assert!(preview_2.is_empty());
+
+        // Request 1 sends the first 500 and flushes its own request-local `(visible_many,
+        // changed_req1)`: the remaining 20 unsent users must stay durable in `presence_queue`!
+        let sent_first_batch: BTreeMap<OwnedUserId, Seqnum> = preview_1
+            .iter()
+            .take(500)
+            .map(|(u, sn)| (u.clone(), *sn))
+            .collect();
+        let initial_first_batch: BTreeSet<OwnedUserId> = sent_first_batch.keys().cloned().collect();
+        let delivery_tok = "tok_req1";
+        update_connection(&alice_uid, &alice_dev, &conn_name, |cached| {
+            apply_presence_queue_updates(cached, &visible_many, &changed_req1);
+            apply_presence_updates_sent(
+                cached,
+                delivery_tok,
+                &sent_first_batch,
+                &initial_first_batch,
+                &visible_many,
+            );
+        })
+        .await;
+        acknowledge_presence_delivery(&alice_uid, &alice_dev, &conn_name, Some(delivery_tok)).await;
+        let remaining_after_ack = preview_presence_updates(
+            &alice_uid,
+            &alice_dev,
+            &conn_name,
+            &visible_many,
+            &BTreeMap::new(),
+        )
+        .await;
+        assert_eq!(
+            remaining_after_ack.len(),
+            20,
+            "the 20 unsent presence updates beyond the 500-user batch limit must remain queued after overlapping preview"
+        );
+    }
 
     spy.assert_coverage().await;
     spy.uninstall().await;
