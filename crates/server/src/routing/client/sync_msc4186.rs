@@ -84,7 +84,8 @@ pub(super) async fn sync_events_v5(
     let profile_updates = req_body.extensions.profiles.enabled.unwrap_or(false);
     #[cfg(not(feature = "unstable-msc4262"))]
     let profile_updates = false;
-    let watch_baseline = if long_poll_timeout(args.timeout).is_zero() {
+    let duration = long_poll_timeout(args.timeout);
+    let watch_baseline = if duration.is_zero() {
         None
     } else {
         Some(crate::watcher::load_watch_snapshot(sender_id, device_id, profile_updates).await?)
@@ -107,8 +108,8 @@ pub(super) async fn sync_events_v5(
         &res_body,
         &previous_list_counts,
         &previous_list_windows,
-    ) {
-        let duration = long_poll_timeout(args.timeout);
+    ) && let Some(watch_baseline) = watch_baseline
+    {
         #[cfg(feature = "unstable-msc4262")]
         let profile_after_sn = res_body
             .pos
@@ -117,28 +118,27 @@ pub(super) async fn sync_events_v5(
             .map(|pos| pos.event_sn);
         #[cfg(not(feature = "unstable-msc4262"))]
         let profile_after_sn = None;
-        if let Some(watch_baseline) = watch_baseline {
-            let watcher = crate::watcher::watch_from(
-                sender_id,
-                device_id,
-                profile_updates,
-                profile_after_sn,
-                watch_baseline,
-            );
-            // Elapsing is the normal end of a long-poll; a watcher failure is not.
-            if let Ok(result) = tokio::time::timeout(duration, watcher).await {
-                result?;
-            }
-        }
-        res_body = crate::sync_v5::sync_events_for_request(
+        let watcher = crate::watcher::watch_from(
             sender_id,
             device_id,
-            since,
-            &req_body,
-            &known_rooms,
-            generation,
-        )
-        .await?;
+            profile_updates,
+            profile_after_sn,
+            watch_baseline,
+        );
+        // Elapsing is the normal end of a long-poll; a watcher failure is not.
+        if let Ok(result) = tokio::time::timeout(duration, watcher).await
+            && result?
+        {
+            res_body = crate::sync_v5::sync_events_for_request(
+                sender_id,
+                device_id,
+                since,
+                &req_body,
+                &known_rooms,
+                generation,
+            )
+            .await?;
+        }
     }
 
     crate::sync_v5::update_sync_list_counts(

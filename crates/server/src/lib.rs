@@ -318,11 +318,47 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
     }
 
-    Server::new(DynTcpAcceptors::new(acceptors))
+    let server = Server::new(DynTcpAcceptors::new(acceptors));
+    let handle = server.handle();
+    let shutdown_timeout = Duration::from_millis(conf.client_shutdown_timeout);
+    tokio::spawn(async move {
+        wait_for_shutdown_signal().await;
+        trigger_graceful_shutdown(&handle, shutdown_timeout);
+    });
+
+    server
         .serve(service)
         .instrument(tracing::info_span!("server.serve"))
         .await;
     Ok(())
+}
+
+pub(crate) fn trigger_graceful_shutdown(
+    handle: &salvo::server::ServerHandle,
+    grace_period: Duration,
+) {
+    crate::shutdown();
+    handle.stop_graceful(Some(grace_period));
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        if let Ok(mut terminate) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = terminate.recv() => {}
+            }
+        } else {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 #[cfg(test)]

@@ -74,22 +74,18 @@ pub(super) async fn sync_events_v3(
         && body.account_data.is_empty()
         && body.device_lists.is_empty()
         && body.to_device.is_empty()
+        && let Some(watch_baseline) = watch_baseline
     {
         // Clients opt in to long polling; omitted timeout means an immediate response.
         let max_wait = Duration::from_secs(30);
         let duration = std::cmp::min(args.timeout.unwrap_or(Duration::ZERO), max_wait);
-        // Setup watchers, so if there's no response, we can wait for them
-        if let Some(watch_baseline) = watch_baseline {
-            let watcher =
-                crate::watcher::watch_from(sender_id, device_id, false, None, watch_baseline);
-            // Elapsing is the normal end of a long-poll; a watcher failure is not.
-            if let Ok(result) = tokio::time::timeout(duration, watcher).await {
-                result?;
-            }
+        let watcher = crate::watcher::watch_from(sender_id, device_id, false, None, watch_baseline);
+        // Elapsing is the normal end of a long-poll; a watcher failure is not.
+        if let Ok(result) = tokio::time::timeout(duration, watcher).await
+            && result?
+        {
+            body = crate::sync_v3::sync_events(sender_id, device_id, &args).await?;
         }
-
-        // Retry returning data
-        body = crate::sync_v3::sync_events(sender_id, device_id, &args).await?;
     }
     #[cfg(feature = "unstable-msc4532")]
     {

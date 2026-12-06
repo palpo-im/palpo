@@ -224,6 +224,7 @@ jobs:
             concurrency_review_tests::review_purge_preserves_tips_and_resumes_committed_batches
             concurrency_review_tests::review_receipt_latest_projection_retains_log_and_threads
             watcher::review_tests::review_watch_receipts_presence_and_pre_response_baseline
+            watcher::shutdown_and_index_review_tests::review_sync_timeout_rotate_sn_indexes_and_incremental_state_diff
             routing::admin::contract_tests::review_admin_operations_report_committed_results_and_failures
             sync_v3::to_device_batch_tests::to_device_batches_retry_and_ack_without_skipping_backlog
             routing::client::room::state::state_snapshot_tests::review_state_gets_share_departure_snapshot_and_rejoin_boundary

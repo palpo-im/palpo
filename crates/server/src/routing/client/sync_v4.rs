@@ -173,10 +173,10 @@ pub(super) async fn sync(
             crate::watcher::watch_from(user, device, false, None, baseline),
         )
         .await
+            && wake?
         {
-            wake?;
+            (result, next) = compute(user, device, &body, &prior).await?;
         }
-        (result, next) = compute(user, device, &body, &prior).await?;
     }
     conn.offered = Some((result.pos.clone(), Arc::new(next)));
     json_ok(result)

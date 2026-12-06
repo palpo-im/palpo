@@ -72,13 +72,7 @@ pub(crate) async fn load_watch_snapshot(
           COALESCE((SELECT MAX(live_published_sn) FROM event_points WHERE live_published_sn IS NOT NULL AND room_id IN (SELECT room_id FROM joined_rooms)), 0) AS event_sn,
           COALESCE((SELECT MAX(occur_sn) FROM user_datas WHERE user_id = $1), 0) AS account_data_sn,
           CASE WHEN $3 THEN COALESCE((
-            SELECT MAX(occur_sn) FROM user_profile_changes WHERE user_id = $1 OR user_id IN (
-                SELECT user_id FROM (
-                    SELECT DISTINCT ON (user_id, room_id) user_id, room_id, membership
-                    FROM room_users WHERE room_id IN (SELECT room_id FROM joined_rooms)
-                    ORDER BY user_id, room_id, id DESC
-                ) AS shared_members WHERE membership = 'join'
-            )
+            SELECT MAX(occur_sn) FROM user_profile_changes WHERE user_id = $1 OR user_id IN (SELECT user_id FROM shared_users)
           ), 0) ELSE 0 END AS profile_sn",
     )
     .bind::<diesel::sql_types::Text, _>(user_id.as_str())
@@ -113,20 +107,20 @@ pub(crate) async fn watch_from(
     profile_updates: bool,
     profile_after_sn: Option<Seqnum>,
     baseline: WatchSnapshot,
-) -> AppResult<()> {
+) -> AppResult<bool> {
     if profile_change_is_ready(profile_updates, profile_after_sn, baseline.profile_sn) {
-        return Ok(());
+        return Ok(true);
     }
     tokio::select! {
-        _ = crate::ROTATE.watch() => Ok(()),
+        _ = crate::ROTATE.watch() => Ok(false),
         result = async {
             for _ in 0..10 {
                 if load_watch_snapshot(user_id, device_id, profile_updates).await?.has_updates_since(&baseline) {
-                    return Ok(());
+                    return Ok(true);
                 }
                 tokio::time::sleep(Duration::from_secs(3)).await;
             }
-            Ok(())
+            Ok(false)
         } => result,
     }
 }
@@ -226,23 +220,27 @@ mod review_tests {
         // A receipt committed after the response starts and before watch registration.
         diesel::sql_query("INSERT INTO event_receipts(sn,ty,room_id,user_id,event_id,event_sn,json_data,receipt_at) VALUES (3,'m.read','!watch:example.org','@peer:example.org','$read',2,'{}',0)")
             .execute(&mut crate::data::db()).await.unwrap();
-        tokio::time::timeout(
-            Duration::from_secs(1),
-            watch_from(user, device, false, None, before),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                watch_from(user, device, false, None, before),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+        );
         let before = load_watch_snapshot(user, device, false).await.unwrap();
         diesel::sql_query("INSERT INTO user_presences(user_id,occur_sn,updated_at) VALUES ('@peer:example.org',4,4)")
             .execute(&mut crate::data::db()).await.unwrap();
-        tokio::time::timeout(
-            Duration::from_secs(1),
-            watch_from(user, device, false, None, before),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                watch_from(user, device, false, None, before),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+        );
         let before = load_watch_snapshot(user, device, false).await.unwrap();
         diesel::sql_query("INSERT INTO user_presences(user_id,occur_sn,updated_at) VALUES ('@stranger:example.org',999,999)")
             .execute(&mut crate::data::db()).await.unwrap();
@@ -252,5 +250,399 @@ mod review_tests {
                 .unwrap()
                 .has_updates_since(&before)
         );
+    }
+}
+
+#[cfg(test)]
+mod shutdown_and_index_review_tests {
+    use std::collections::BTreeSet;
+    use std::time::Duration;
+
+    use salvo::prelude::*;
+    use salvo::test::{RequestBuilder, ResponseExt, TestClient};
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::core::UnixMillis;
+
+    async fn authed_json(builder: RequestBuilder, service: &Service) -> Value {
+        let router = service.router();
+        let mut response = tokio::spawn(async move { builder.send(router).await })
+            .await
+            .unwrap();
+        let body = response.take_json::<Value>().await.unwrap();
+        assert_eq!(response.status_code, Some(StatusCode::OK), "{body}");
+        body
+    }
+
+    #[test]
+    #[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL; run alone"]
+    fn review_sync_timeout_rotate_sn_indexes_and_incremental_state_diff() {
+        std::thread::Builder::new()
+            .name("pr4-review-test".into())
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(4)
+                    .thread_stack_size(16 * 1024 * 1024)
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(run());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    async fn run() {
+        crate::test_database::init();
+        crate::config::CONFIG
+            .set(
+                serde_json::from_value(json!({
+                    "server_name": "pr4.example",
+                    "db": { "url": "unused-test-config" },
+                    "auto_join_rooms": []
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+
+        // 1. Verify leading sn / event_sn btree indexes exist in pg_indexes.
+        #[derive(diesel::QueryableByName)]
+        struct IndexRow {
+            #[diesel(sql_type = diesel::sql_types::Text)]
+            indexname: String,
+        }
+        let rows: Vec<IndexRow> = diesel::sql_query(
+            "SELECT indexname FROM pg_indexes
+             WHERE schemaname = 'public'
+               AND indexname IN (
+                 'event_points_event_sn_idx',
+                 'events_sn_idx',
+                 'event_datas_event_sn_idx'
+               )",
+        )
+        .load(&mut crate::data::db())
+        .await
+        .unwrap();
+        let found: BTreeSet<String> = rows.into_iter().map(|r| r.indexname).collect();
+        for expected in [
+            "event_points_event_sn_idx",
+            "events_sn_idx",
+            "event_datas_event_sn_idx",
+        ] {
+            assert!(
+                found.contains(expected),
+                "missing expected index {expected} in pg_indexes: {found:?}"
+            );
+        }
+
+        // 2. Verify ensure_event_sn handles concurrent races and existing rows without NotFound.
+        let race_room: OwnedRoomId = "!race:pr4.example".try_into().unwrap();
+        let race_event: OwnedEventId = "$race-event:pr4.example".try_into().unwrap();
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let barrier = std::sync::Arc::clone(&barrier);
+            let room = race_room.clone();
+            let event = race_event.clone();
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                crate::event::ensure_event_sn(&room, &event).await.unwrap()
+            }));
+        }
+        let mut sns = BTreeSet::new();
+        let mut guards = Vec::new();
+        for handle in handles {
+            let (sn, guard) = handle.await.unwrap();
+            sns.insert(sn);
+            if let Some(guard) = guard {
+                guards.push(guard);
+            }
+        }
+        assert_eq!(sns.len(), 1, "all racing callers must observe the same sn");
+        assert_eq!(
+            guards.len(),
+            1,
+            "only the winning INSERT should own the SeqnumQueueGuard"
+        );
+        let winning_sn = *sns.iter().next().unwrap();
+        drop(guards);
+
+        let (idempotent_sn, idempotent_guard) =
+            crate::event::ensure_event_sn(&race_room, &race_event)
+                .await
+                .unwrap();
+        assert_eq!(idempotent_sn, winning_sn);
+        assert!(idempotent_guard.is_none());
+
+        // 3. Set up users & room to verify incremental sync_v3 CompressedState diff and timeout
+        //    skip.
+        for name in ["alice", "bob"] {
+            let user = UserId::parse(format!("@{name}:pr4.example")).unwrap();
+            crate::data::user::create_user(&crate::data::user::NewDbUser {
+                id: user.clone(),
+                ty: None,
+                is_admin: false,
+                is_guest: false,
+                is_local: true,
+                localpart: name.into(),
+                server_name: user.server_name().to_owned(),
+                appservice_id: None,
+                created_at: UnixMillis::now(),
+            })
+            .await
+            .unwrap();
+            crate::data::user::device::create_device(
+                &user,
+                &OwnedDeviceId::from("D"),
+                name,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+
+        let service = Service::new(crate::routing::root());
+        let created = authed_json(
+            TestClient::post("http://localhost/_matrix/client/v3/createRoom")
+                .add_header("Authorization", "Bearer alice", true)
+                .json(&json!({
+                    "room_version": "11",
+                    "preset": "public_chat",
+                    "name": "Initial Room Name"
+                })),
+            &service,
+        )
+        .await;
+        let room: OwnedRoomId = created["room_id"].as_str().unwrap().try_into().unwrap();
+        authed_json(
+            TestClient::post(format!("http://localhost/_matrix/client/v3/join/{room}"))
+                .add_header("Authorization", "Bearer bob", true)
+                .json(&json!({})),
+            &service,
+        )
+        .await;
+        authed_json(
+            TestClient::put(format!(
+                "http://localhost/_matrix/client/v3/rooms/{room}/send/m.room.message/txn-warmup"
+            ))
+            .add_header("Authorization", "Bearer bob", true)
+            .json(&json!({ "msgtype": "m.text", "body": "warmup" })),
+            &service,
+        )
+        .await;
+        for idx in 0..20 {
+            authed_json(
+                TestClient::put(format!(
+                    "http://localhost/_matrix/client/v3/rooms/{room}/state/org.example.custom/k{idx}"
+                ))
+                .add_header("Authorization", "Bearer alice", true)
+                .json(&json!({ "idx": idx })),
+                &service,
+            )
+            .await;
+        }
+
+        let filter = serde_json::to_string(&json!({
+            "room": {
+                "timeline": { "limit": 1 }
+            }
+        }))
+        .unwrap();
+
+        let initial_sync = authed_json(
+            TestClient::get("http://localhost/_matrix/client/v3/sync")
+                .query("filter", &filter)
+                .add_header("Authorization", "Bearer alice", true),
+            &service,
+        )
+        .await;
+        let since = initial_sync["next_batch"].as_str().unwrap().to_owned();
+
+        // Update room topic (state change) followed by a message so topic is in state.events
+        // when timeline.limit = 1.
+        let topic_res = authed_json(
+            TestClient::put(format!(
+                "http://localhost/_matrix/client/v3/rooms/{room}/state/m.room.topic/"
+            ))
+            .add_header("Authorization", "Bearer alice", true)
+            .json(&json!({ "topic": "Updated Topic" })),
+            &service,
+        )
+        .await;
+        let topic_event_id = topic_res["event_id"].as_str().unwrap().to_owned();
+
+        let msg_res = authed_json(
+            TestClient::put(format!(
+                "http://localhost/_matrix/client/v3/rooms/{room}/send/m.room.message/txn-pr4"
+            ))
+            .add_header("Authorization", "Bearer bob", true)
+            .json(&json!({ "msgtype": "m.text", "body": "after topic" })),
+            &service,
+        )
+        .await;
+        let msg_event_id = msg_res["event_id"].as_str().unwrap().to_owned();
+
+        let spy = crate::test_database::sql_spy::SqlSpy::install().await;
+        let inc_sync = authed_json(
+            TestClient::get("http://localhost/_matrix/client/v3/sync")
+                .query("since", &since)
+                .query("filter", &filter)
+                .add_header("Authorization", "Bearer alice", true),
+            &service,
+        )
+        .await;
+        let state_diff_queries = spy.snapshot();
+        let joined_room = &inc_sync["rooms"]["join"][room.as_str()];
+        let timeline_events = joined_room["timeline"]["events"].as_array().unwrap();
+        assert_eq!(timeline_events.len(), 1);
+        assert_eq!(timeline_events[0]["event_id"], msg_event_id);
+
+        let state_events = joined_room["state"]["events"].as_array().unwrap();
+        assert_eq!(
+            state_events.len(),
+            1,
+            "incremental state diff must emit only the changed topic event: {state_events:?}"
+        );
+        assert_eq!(state_events[0]["event_id"], topic_event_id);
+
+        // CompressedEvent::split queries event_points by event_sn. The room holds 28+ state
+        // entries (including 20 unchanged org.example.custom/k0..k19 keys), which previously
+        // caused >= 56 split() queries across current + since frames. With in-memory
+        // CompressedState diffing, all 20 unchanged custom entries are skipped with 0 SQL
+        // lookups, keeping total split() calls across timeline/visibility/diff strictly <= 12.
+        let split_lookups = state_diff_queries
+            .iter()
+            .filter(|q| {
+                q.contains("SELECT \"event_points\".\"event_id\" FROM \"event_points\"")
+                    && q.contains("\"event_points\".\"event_sn\"")
+            })
+            .count();
+        assert!(
+            (1..=12).contains(&split_lookups),
+            "unchanged state entries must not trigger get_event_id_by_sn lookups, got {split_lookups}"
+        );
+
+        // 4. Verify idle long-poll timeout does NOT execute sync_events a second time.
+        let idle_since = inc_sync["next_batch"].as_str().unwrap().to_owned();
+        spy.reset();
+        let timeout_sync = authed_json(
+            TestClient::get("http://localhost/_matrix/client/v3/sync")
+                .query("since", &idle_since)
+                .query("timeout", "50")
+                .add_header("Authorization", "Bearer alice", true),
+            &service,
+        )
+        .await;
+        assert!(
+            timeout_sync["rooms"]["join"]
+                .as_object()
+                .is_none_or(|m| m.is_empty())
+        );
+        let otk_queries = spy
+            .snapshot()
+            .iter()
+            .filter(|q| q.contains("e2e_one_time_keys"))
+            .count();
+        assert_eq!(
+            otk_queries, 1,
+            "idle long-poll timeout must not re-run sync_events (expected 1 OTK count query, got {otk_queries})"
+        );
+        spy.assert_coverage().await;
+        spy.uninstall().await;
+
+        // 5. Verify graceful shutdown: /ready -> 200 before shutdown, then
+        //    trigger_graceful_shutdown
+        // transitions /ready -> 503 (shutting_down: true), wakes watch_from with Ok(false),
+        // wakes in-flight long-poll /sync immediately, and stops Salvo Server cleanly.
+        crate::sending::guard::init().start();
+        crate::readiness::mark_startup_complete();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !crate::sending::guard::is_ready() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let mut ready_before = TestClient::get("http://localhost/ready")
+            .send(&service)
+            .await;
+        assert_eq!(ready_before.status_code, Some(StatusCode::OK));
+        let ready_before_json = ready_before.take_json::<Value>().await.unwrap();
+        assert_eq!(ready_before_json["ready"], true);
+        assert_eq!(ready_before_json["shutting_down"], false);
+
+        let acceptor = TcpListener::new("127.0.0.1:0").bind().await;
+        let server = Server::new(acceptor);
+        let handle = server.handle();
+        let server_service = Service::new(crate::routing::root());
+        let server_task = tokio::spawn(async move {
+            server.serve(server_service).await;
+        });
+
+        let alice = UserId::parse("@alice:pr4.example").unwrap();
+        let baseline = load_watch_snapshot(&alice, "D".into(), false)
+            .await
+            .unwrap();
+        let watch_task =
+            tokio::spawn(
+                async move { watch_from(&alice, "D".into(), false, None, baseline).await },
+            );
+
+        let router = service.router();
+        let sync_since = idle_since.clone();
+        let inflight_sync = tokio::spawn(async move {
+            TestClient::get("http://localhost/_matrix/client/v3/sync")
+                .query("since", &sync_since)
+                .query("timeout", "30000")
+                .add_header("Authorization", "Bearer alice", true)
+                .send(router)
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!watch_task.is_finished());
+        assert!(!inflight_sync.is_finished());
+
+        crate::trigger_graceful_shutdown(
+            &handle,
+            Duration::from_millis(crate::config::get().client_shutdown_timeout),
+        );
+
+        let watch_res = tokio::time::timeout(Duration::from_secs(2), watch_task)
+            .await
+            .expect("ROTATE on shutdown must wake watch_from immediately")
+            .unwrap()
+            .unwrap();
+        assert!(
+            !watch_res,
+            "watch_from woken by ROTATE must return Ok(false)"
+        );
+
+        let sync_res = tokio::time::timeout(Duration::from_secs(2), inflight_sync)
+            .await
+            .expect("in-flight 30s /sync must return immediately on shutdown")
+            .unwrap();
+        assert_eq!(sync_res.status_code, Some(StatusCode::OK));
+
+        let mut ready_after = TestClient::get("http://localhost/ready")
+            .send(&service)
+            .await;
+        assert_eq!(
+            ready_after.status_code,
+            Some(StatusCode::SERVICE_UNAVAILABLE)
+        );
+        let ready_after_json = ready_after.take_json::<Value>().await.unwrap();
+        assert_eq!(ready_after_json["ready"], false);
+        assert_eq!(ready_after_json["shutting_down"], true);
+
+        tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("Salvo Server must exit promptly after stop_graceful")
+            .unwrap();
     }
 }

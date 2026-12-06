@@ -60,16 +60,18 @@ pub async fn ensure_event_sn(
         .optional()?
     {
         Ok((sn, None))
-    } else {
-        let sn = diesel::insert_into(event_points::table)
-            .values((
-                event_points::event_id.eq(event_id),
-                event_points::room_id.eq(room_id),
-            ))
-            .on_conflict_do_nothing()
-            .returning(event_points::event_sn)
-            .get_result::<Seqnum>(&mut crate::data::db())
-            .await?;
+    } else if let Some(sn) = diesel::insert_into(event_points::table)
+        .values((
+            event_points::event_id.eq(event_id),
+            event_points::room_id.eq(room_id),
+        ))
+        .on_conflict_do_nothing()
+        .returning(event_points::event_sn)
+        .get_result::<Seqnum>(&mut crate::data::db())
+        .await
+        .optional()?
+    {
+        let guard = crate::queue_seqnum(sn);
 
         diesel::update(events::table.find(event_id))
             .set(events::sn.eq(sn))
@@ -81,7 +83,14 @@ pub async fn ensure_event_sn(
             .execute(&mut crate::data::db())
             .await?;
 
-        Ok((sn, Some(crate::queue_seqnum(sn))))
+        Ok((sn, Some(guard)))
+    } else {
+        let sn = event_points::table
+            .find(event_id)
+            .select(event_points::event_sn)
+            .first::<Seqnum>(&mut crate::data::db())
+            .await?;
+        Ok((sn, None))
     }
 }
 /// Returns the `count` of this pdu's id.
