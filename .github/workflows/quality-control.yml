@@ -294,7 +294,7 @@ jobs:
             cargo test --locked -p palpo --lib "${features[@]}" --no-run
             # These resource lifecycle cases need no database and must also run
             # with default features (the workspace suite uses all features).
-            for module in federation::error_response_tests::review_federation_error_ media::remote::download_budget_tests:: media::preview::resource_tests::review_preview_ hoops::rate_limit_tests::review_rate_limit_ readiness::tests::review_readiness_; do
+            for module in federation::error_response_tests::review_federation_error_ media::remote::download_budget_tests:: media::preview::resource_tests::review_preview_ hoops::rate_limit_tests::review_rate_limit_ readiness::tests::review_readiness_ sending::resolver::tests::review_outbound_; do
               cargo test --locked -p palpo --lib "${features[@]}" "$module"
             done
             index=0
