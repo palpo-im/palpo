@@ -217,6 +217,7 @@ jobs:
             delayed_event::deactivation_tests::scheduling_races_deactivation
             delayed_event::deactivation_tests::interrupted_dispatch_preserves_delivery
             routing::client::oidc::tests::review_security_receipts_sessions_and_oidc_bindings
+            routing::client::session::auth_ratelimit_security_review_tests::review_rate_limiter_token_hashing_argon2_uiaa_and_delegated_sso
             routing::federation::user::review_tests::review_federation_keys_reject_relay_spoofing_and_client_panics
             sync_v3::resource_review_tests::review_live_promotion_and_purge_share_fence_and_atomic_tips
             sync_v3::resource_review_tests::review_filtered_room_skips_payloads_and_keeps_independent_membership

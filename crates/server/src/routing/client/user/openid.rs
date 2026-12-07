@@ -39,12 +39,13 @@ pub(super) async fn request_token(
     let expires_at = UnixMillis::now().get() as i64 + (expires_in_secs as i64 * 1000);
 
     let access_token = utils::random_string(OPENID_TOKEN_LENGTH);
+    let hashed_token = crate::data::user::hash_secret_token(&access_token);
 
-    // Store the token in the database
+    // Store the SHA-256 digest in the database while returning the raw token to the client
     diesel::insert_into(user_openid_tokens::table)
         .values((
             user_openid_tokens::user_id.eq(authed.user_id()),
-            user_openid_tokens::token.eq(&access_token),
+            user_openid_tokens::token.eq(&hashed_token),
             user_openid_tokens::expires_at.eq(expires_at),
         ))
         .execute(&mut crate::data::db())

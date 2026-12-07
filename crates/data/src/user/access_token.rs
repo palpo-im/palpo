@@ -40,6 +40,38 @@ pub struct NewDbAccessToken {
     pub created_at: UnixMillis,
 }
 
+pub const SECRET_TOKEN_HASH_PREFIX: &str = "sha256:";
+
+/// Compute the canonical SHA-256 digest representation (`"sha256:<lowercase-64-hex>"`)
+/// for storing or looking up a secret token at rest.
+///
+/// Always hashes `raw` unconditionally (even when `raw` starts with `"sha256:"`),
+/// ensuring stolen database digests cannot be replayed directly during lookup.
+pub fn hash_secret_token(raw: &str) -> String {
+    use std::fmt::Write as _;
+    let digest = chksum::sha2_256::chksum(raw.as_bytes()).expect("in-memory sha256 cannot fail");
+    let bytes = digest.as_bytes();
+    let mut out = String::with_capacity(SECRET_TOKEN_HASH_PREFIX.len() + bytes.len() * 2);
+    out.push_str(SECRET_TOKEN_HASH_PREFIX);
+    for b in bytes {
+        write!(out, "{b:02x}").expect("writing hex to String cannot fail");
+    }
+    out
+}
+
+/// Candidate database values to match when looking up a presented token:
+/// - Always includes `hash_secret_token(presented)`.
+/// - Includes `presented` as a legacy pre-upgrade plaintext fallback ONLY when
+///   `!presented.starts_with("sha256:")`, blocking pass-the-hash attacks.
+pub fn secret_token_lookup_candidates(presented: &str) -> Vec<String> {
+    let digest = hash_secret_token(presented);
+    if presented.starts_with(SECRET_TOKEN_HASH_PREFIX) {
+        vec![digest]
+    } else {
+        vec![digest, presented.to_owned()]
+    }
+}
+
 impl NewDbAccessToken {
     pub fn new(
         user_id: OwnedUserId,
@@ -50,7 +82,7 @@ impl NewDbAccessToken {
         Self {
             user_id,
             device_id,
-            token,
+            token: hash_secret_token(&token),
             puppets_user_id: None,
             last_validated: None,
             refresh_token_id,
@@ -163,17 +195,19 @@ pub fn invalidate_user(user_id: &UserId) {
 /// Returns `Ok(None)` when `token` is not a known user access token, so the
 /// caller can fall through to other schemes (e.g. appservice tokens).
 pub async fn authenticate_token(token: &str, cache_ttl: Duration) -> DataResult<Option<TokenAuth>> {
+    let cache_key = hash_secret_token(token);
     let caching = !cache_ttl.is_zero();
-    if caching && let Some(hit) = cache_get(token, cache_ttl) {
+    if caching && let Some(hit) = cache_get(&cache_key, cache_ttl) {
         return Ok(Some(hit));
     }
 
     // Capture the generation before reading the database; `cache_put` will
     // refuse to store the result if an invalidation raced these reads.
     let generation = AtomicU64::load(&GENERATION, Ordering::Acquire);
+    let candidates = secret_token_lookup_candidates(token);
 
     let access_token = match user_access_tokens::table
-        .filter(user_access_tokens::token.eq(token))
+        .filter(user_access_tokens::token.eq_any(&candidates))
         .first::<DbAccessToken>(&mut crate::db())
         .await
     {
@@ -216,7 +250,7 @@ pub async fn authenticate_token(token: &str, cache_ttl: Duration) -> DataResult<
         expires_at: access_token.expires_at,
     };
     if caching {
-        cache_put(token, auth.clone(), generation);
+        cache_put(&cache_key, auth.clone(), generation);
     }
     Ok(Some(auth))
 }
