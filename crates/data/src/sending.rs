@@ -415,6 +415,22 @@ pub async fn verify_destination_lease_in_tx(
     Ok(matched == 1)
 }
 
+/// Check whether `lease` is still actively owned before dispatching outbound I/O.
+pub async fn is_destination_lease_active(lease: &DestinationLease) -> DataResult<bool> {
+    let matched = diesel::sql_query(
+        "SELECT 1 \
+         FROM outgoing_destination_leases \
+         WHERE destination_key = $1 \
+           AND lease_token = $2 \
+           AND lease_until > (floor(extract(epoch FROM clock_timestamp()) * 1000))::bigint",
+    )
+    .bind::<Text, _>(&lease.destination_key)
+    .bind::<Text, _>(&lease.lease_token)
+    .execute(&mut crate::db())
+    .await?;
+    Ok(matched == 1)
+}
+
 /// Atomically verify lease ownership, release the lease, and reset destination
 /// retry backoff inside the delivery acknowledgement transaction.
 pub async fn complete_destination_lease_in_tx(

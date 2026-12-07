@@ -1308,6 +1308,10 @@ async fn queued_kinds() -> AppResult<Vec<OutgoingKind>> {
                 ) <= c.now_ms \
          ) \
            AND ( \
+               l.lease_until IS NULL \
+               OR l.lease_until <= c.now_ms \
+           ) \
+           AND ( \
                l.last_failed_at IS NULL \
                OR l.last_failed_at + LEAST( \
                       86400000::bigint, \

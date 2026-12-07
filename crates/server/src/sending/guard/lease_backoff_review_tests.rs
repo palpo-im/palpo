@@ -71,10 +71,12 @@ impl MockAppserviceServer {
                     };
                     let mut bytes = Vec::new();
                     let mut buf = [0_u8; 4096];
+                    let mut aborted_early = false;
                     let (head_end, content_len) = loop {
                         let n = socket.read(&mut buf).await.unwrap_or(0);
                         if n == 0 {
-                            return;
+                            aborted_early = true;
+                            break (0, 0);
                         }
                         bytes.extend_from_slice(&buf[..n]);
                         if let Some(pos) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -92,6 +94,9 @@ impl MockAppserviceServer {
                             break (pos + 4, len);
                         }
                     };
+                    if aborted_early {
+                        continue;
+                    }
                     while bytes.len() < head_end + content_len {
                         let n = socket.read(&mut buf).await.unwrap_or(0);
                         if n == 0 {
@@ -764,6 +769,89 @@ async fn run_review() {
     );
     assert!(
         super::super::queued_requests(&as_kind, 30)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // =========================================================================
+    // 4. Review regressions: a) Lease loss during an in-flight HTTP send immediately cancels the
+    //    destination future before the remote HTTP call finishes (`4821845701`). b) Sweep status
+    //    reconciliation clears stale 24h `Deferred` deadlines once administrative
+    //    `reset_destination_retry` clears DB backoff (`4821845707`).
+    // =========================================================================
+    {
+        let mut statuses = HashMap::new();
+        let mut queue = VecDeque::new();
+        let mut queued = HashSet::new();
+        let mut pending_wakeups = HashSet::new();
+        statuses.insert(
+            normal_kind.clone(),
+            TransactionStatus::Deferred(Instant::now() + Duration::from_secs(86_400)),
+        );
+        clear_stale_sweep_status(&normal_kind, &mut statuses);
+        enqueue_destination(
+            normal_kind.clone(),
+            &mut queue,
+            &mut queued,
+            &statuses,
+            &mut pending_wakeups,
+        );
+        assert!(!statuses.contains_key(&normal_kind));
+        assert_eq!(queue.pop_front(), Some(normal_kind.clone()));
+    }
+
+    server.set_mode(MockHttpMode::HoldUntilReleasedOk);
+    let _preempt_row = super::super::queue_request(&as_kind, &SendingEventType::Pdu(event_1))
+        .await
+        .unwrap();
+    let entered_preempt = server.entered_hold.notified();
+    let preempt_kind = as_kind.clone();
+    let in_flight_preempted = tokio::spawn(async move {
+        destination_transaction_with_lease_options(
+            &preempt_kind,
+            "preempted-instance-a",
+            Duration::from_millis(180),
+            0,
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered_preempt)
+        .await
+        .expect("worker must enter in-flight HTTP send");
+
+    // Preempt the lease in PostgreSQL WITHOUT releasing the held HTTP response:
+    // heartbeat renewal (`Ok(false)`) must immediately cancel the in-flight send!
+    diesel::sql_query(
+        "UPDATE outgoing_destination_leases \
+         SET owner_id = 'instance-b', lease_token = 'preempted-tok', lease_until = 0 \
+         WHERE destination_key = $1",
+    )
+    .bind::<diesel::sql_types::Text, _>(as_kind.destination_key())
+    .execute(&mut crate::data::db())
+    .await
+    .unwrap();
+
+    let cancelled_outcome = tokio::time::timeout(Duration::from_secs(2), in_flight_preempted)
+        .await
+        .expect("lease-lost heartbeat must cancel stalled in-flight HTTP future promptly")
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(cancelled_outcome, DestinationOutcome::Deferred(_)),
+        "preempted worker must stop immediately and defer without incrementing retry count"
+    );
+    server.release_hold.notify_waiters();
+
+    // Pending row remains intact so instance-b can deliver and acknowledge it cleanly.
+    server.set_mode(MockHttpMode::ImmediateOk);
+    let delivered_after_preempt =
+        destination_transaction_with_lease_options(&as_kind, "instance-b", DEFAULT_LEASE_TTL, 0)
+            .await
+            .unwrap();
+    assert_eq!(delivered_after_preempt, DestinationOutcome::Sent);
+    assert!(
+        super::super::active_requests_for(&as_kind)
             .await
             .unwrap()
             .is_empty()

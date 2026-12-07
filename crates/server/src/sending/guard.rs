@@ -307,12 +307,10 @@ async fn process(receiver: &mut mpsc::Receiver<super::WakeupMessage>) -> AppResu
                         WORKER_READY.store(true, Ordering::Release);
                         crate::observability::worker_ready();
                         for kind in kinds {
-                            // `queued_kinds` already excludes destinations whose persisted
-                            // backoff is active; clear stale in-memory Failed entries if
-                            // an admin reset_destination_retry cleared DB backoff.
-                            if matches!(statuses.get(&kind), Some(TransactionStatus::Failed(_, _))) {
-                                statuses.remove(&kind);
-                            }
+                            // `queued_kinds` excludes destinations with an active lease or
+                            // active persisted backoff; clear stale Failed or Deferred entries
+                            // once persisted backoff elapses or is reset via admin API.
+                            clear_stale_sweep_status(&kind, &mut statuses);
                             enqueue_destination(kind, &mut queue, &mut queued, &statuses, &mut pending_wakeups);
                         }
                     }
@@ -329,6 +327,18 @@ async fn process(receiver: &mut mpsc::Receiver<super::WakeupMessage>) -> AppResu
                 else { pending::<()>().await; }
             } => {}
         }
+    }
+}
+
+fn clear_stale_sweep_status(
+    kind: &OutgoingKind,
+    statuses: &mut HashMap<OutgoingKind, TransactionStatus>,
+) {
+    if matches!(
+        statuses.get(kind),
+        Some(TransactionStatus::Failed(_, _) | TransactionStatus::Deferred(_))
+    ) {
+        statuses.remove(kind);
     }
 }
 
@@ -358,39 +368,86 @@ enum AckOutcome {
 
 struct LeaseHeartbeatGuard {
     handle: tokio::task::JoinHandle<()>,
+    lost_rx: tokio::sync::watch::Receiver<bool>,
 }
 
 impl LeaseHeartbeatGuard {
     fn spawn(lease: data::sending::DestinationLease, lease_ttl: Duration) -> Self {
         let ttl_ms = (lease_ttl.as_millis().min(i64::MAX as u128) as i64).max(3);
+        let effective_ttl = Duration::from_millis(ttl_ms as u64);
         let renew_every = Duration::from_millis(((ttl_ms / 3).max(15)) as u64);
+        let (lost_tx, lost_rx) = tokio::sync::watch::channel(false);
         let handle = tokio::spawn(async move {
+            let mut valid_until = tokio::time::Instant::now() + effective_ttl;
             let mut ticker =
                 tokio::time::interval_at(tokio::time::Instant::now() + renew_every, renew_every);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
-                ticker.tick().await;
-                match data::sending::renew_destination_lease(&lease, ttl_ms).await {
-                    Ok(true) => {}
-                    Ok(false) => {
+                tokio::select! {
+                    biased;
+                    _ = tokio::time::sleep_until(valid_until) => {
                         debug!(
                             destination = %lease.destination_key,
                             owner = %lease.owner_id,
-                            "destination lease expired or was preempted; stopping heartbeat"
+                            "destination lease reached local TTL deadline before renewal; signalling lease loss"
                         );
+                        let _ = lost_tx.send(true);
                         break;
                     }
-                    Err(error) => {
-                        warn!(
-                            destination = %lease.destination_key,
-                            ?error,
-                            "destination lease heartbeat renewal failed"
-                        );
+                    _ = ticker.tick() => {
+                        let renew_started = tokio::time::Instant::now();
+                        let renew_outcome = tokio::select! {
+                            biased;
+                            _ = tokio::time::sleep_until(valid_until) => None,
+                            res = data::sending::renew_destination_lease(&lease, ttl_ms) => Some(res),
+                        };
+                        match renew_outcome {
+                            Some(Ok(true)) => {
+                                let next_deadline = renew_started + effective_ttl;
+                                if tokio::time::Instant::now() >= next_deadline {
+                                    let _ = lost_tx.send(true);
+                                    break;
+                                }
+                                valid_until = next_deadline;
+                            }
+                            Some(Ok(false)) | None => {
+                                debug!(
+                                    destination = %lease.destination_key,
+                                    owner = %lease.owner_id,
+                                    "destination lease expired or was preempted; cancelling destination work"
+                                );
+                                let _ = lost_tx.send(true);
+                                break;
+                            }
+                            Some(Err(error)) => {
+                                warn!(
+                                    destination = %lease.destination_key,
+                                    ?error,
+                                    "destination lease heartbeat renewal failed"
+                                );
+                                if tokio::time::Instant::now() >= valid_until {
+                                    let _ = lost_tx.send(true);
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
             }
         });
-        Self { handle }
+        Self { handle, lost_rx }
+    }
+
+    async fn wait_lost(&mut self) {
+        if *self.lost_rx.borrow_and_update() {
+            return;
+        }
+        while self.lost_rx.changed().await.is_ok() {
+            if *self.lost_rx.borrow_and_update() {
+                return;
+            }
+        }
+        pending::<()>().await;
     }
 }
 
@@ -448,8 +505,12 @@ async fn destination_transaction_with_lease_options(
         }
     };
 
-    let heartbeat = LeaseHeartbeatGuard::spawn(lease.clone(), lease_ttl);
-    let step_result = run_leased_destination_transaction(kind, &lease).await;
+    let mut heartbeat = LeaseHeartbeatGuard::spawn(lease.clone(), lease_ttl);
+    let step_result = tokio::select! {
+        biased;
+        _ = heartbeat.wait_lost() => Ok(LeasedStepOutcome::LeaseLost),
+        res = run_leased_destination_transaction(kind, &lease) => res,
+    };
     drop(heartbeat);
 
     match step_result {
@@ -548,6 +609,9 @@ async fn run_leased_destination_transaction(
     let (ids, mut events): (Vec<_>, Vec<_>) = claimed.into_iter().unzip();
     if let Some(window) = &window {
         events.extend(window.events.iter().cloned().map(SendingEventType::Edu));
+    }
+    if !data::sending::is_destination_lease_active(lease).await? {
+        return Ok(LeasedStepOutcome::LeaseLost);
     }
     let rejected = super::send_events(kind.clone(), events, *ids.last().unwrap())
         .await
