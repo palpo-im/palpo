@@ -7,6 +7,7 @@
 //!   and third-party signature stripping
 //! - `GET /_matrix/client/v3/notifications` pagination, `only=highlight`, redactions, and receipts
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use diesel::prelude::*;
@@ -783,6 +784,42 @@ async fn run_review_case() {
     let mut expected_visible = visible_ids.clone();
     expected_visible.sort();
     assert_eq!(returned_visible, expected_visible);
+
+    // A full terminal page still has a cursor. Following it must terminate
+    // with an empty page, without repeating the final result (including limit=1).
+    for limit in [1, 3] {
+        let request_body = json!({
+            "search_categories": {"room_events": {
+                "search_term": "classifiedneedle", "filter": {"limit": limit}
+            }}
+        });
+        let mut cursor = None;
+        let mut seen = BTreeSet::new();
+        for _ in 0..=3 {
+            let url = cursor.as_ref().map_or_else(
+                || "http://localhost/_matrix/client/v3/search".to_owned(),
+                |token| format!("http://localhost/_matrix/client/v3/search?next_batch={token}"),
+            );
+            let page = client_ok(&service, "bob", TestClient::post(url).json(&request_body)).await;
+            let events = page["search_categories"]["room_events"]["results"]
+                .as_array()
+                .unwrap();
+            let next = page["search_categories"]["room_events"]["next_batch"].as_str();
+            if events.is_empty() {
+                assert!(next.is_none());
+                break;
+            }
+            assert_eq!(events.len(), limit);
+            for event in events {
+                assert!(seen.insert(event["result"]["event_id"].as_str().unwrap().to_owned()));
+            }
+            cursor = Some(
+                next.expect("a full page must retain its continuation cursor")
+                    .to_owned(),
+            );
+        }
+        assert_eq!(seen.len(), 3);
+    }
 
     // `m.replace` edit re-indexing and sender authorization check.
     let orig_msg = send_msg(

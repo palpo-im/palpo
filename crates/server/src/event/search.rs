@@ -409,7 +409,9 @@ pub async fn search_pdus(
     if has_more {
         visible_items.truncate(limit);
     }
-    let next_batch = if has_more {
+    // A full page keeps its continuation cursor even if the lookahead found
+    // no further visible hit. Clients may request one final empty page.
+    let next_batch = if visible_items.len() == limit {
         visible_items.last().map(|last| {
             SearchCursor {
                 rank: ranked.then_some(last.0),
