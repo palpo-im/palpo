@@ -259,6 +259,7 @@ jobs:
             observability::tests::review_outbound_diagnostics_tracks_queue_pool_failures_and_restored_rows
             observability::tests::review_outbound_process_restart_preserves_requests_and_reports_recovery
             routing::capability_contract_tests::review_threepid_capabilities_and_rejections_match_routes
+            routing::client::oidc::security_review_tests::review_oidc_jwks_nonce_ssrf_and_github_verified_email
             routing::capability_contract_tests::review_thirdparty_queries_track_live_appservice_disable
             routing::thirdparty_peer_tests::review_thirdparty_queries_isolate_failed_peers_and_preserve_instances
             sync_v3::protocol_contract_tests::review_protocol_openid_full_state_filters_and_leave_retry

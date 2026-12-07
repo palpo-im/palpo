@@ -109,15 +109,21 @@
 //! - No username/email → `@user_123456:server`
 
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 
 use cookie::time::Duration;
+use jsonwebtoken::jwk::{
+    AlgorithmParameters, EllipticCurve, Jwk, JwkSet, KeyOperations, PublicKeyUse,
+};
+use lru_cache::LruCache;
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
+use subtle::ConstantTimeEq as _;
 use url::Url;
 
 use crate::config::{self, OidcProviderConfig};
+use crate::core::error::ErrorKind;
 use crate::core::{MatrixError, OwnedDeviceId, OwnedMxcUri, UnixMillis};
 use crate::data::user::DbUser;
 use crate::exts::*;
@@ -129,14 +135,44 @@ const OIDC_SESSION_COOKIE_PATH: &str = "/_matrix/client";
 const OIDC_SESSION_COOKIE_KEY_LABEL: &[u8] = b"palpo/oidc-session-cookie/hmac-sha256/v1";
 const MAX_OIDC_SESSION_COOKIE_BYTES: usize = 8192;
 
+const OIDC_HTTP_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const OIDC_HTTP_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const OIDC_HTTP_TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const OIDC_HTTP_MAX_REDIRECTS: usize = 2;
+const OIDC_JSON_RESPONSE_MAX_BYTES: usize = 256 * 1024;
+const OIDC_ERROR_RESPONSE_MAX_BYTES: usize = 16 * 1024;
+const OIDC_ERROR_LOG_MAX_BYTES: usize = 512;
+
+const OIDC_JWKS_CACHE_CAPACITY: usize = 128;
+const OIDC_JWKS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+const OIDC_JWKS_MIN_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+const OIDC_JWKS_MAX_KEYS: usize = 64;
+const OIDC_MAX_JWK_CANDIDATES: usize = 4;
+const OIDC_CLOCK_SKEW_LEEWAY_SECS: u64 = 30;
+
+const ALLOWED_OIDC_JWS_ALGORITHMS: &[jsonwebtoken::Algorithm] = &[
+    jsonwebtoken::Algorithm::RS256,
+    jsonwebtoken::Algorithm::RS384,
+    jsonwebtoken::Algorithm::RS512,
+    jsonwebtoken::Algorithm::PS256,
+    jsonwebtoken::Algorithm::PS384,
+    jsonwebtoken::Algorithm::PS512,
+    jsonwebtoken::Algorithm::ES256,
+    jsonwebtoken::Algorithm::ES384,
+    jsonwebtoken::Algorithm::EdDSA,
+];
+
 #[cfg(test)]
 #[path = "oidc_redirect_tests.rs"]
 mod redirect_tests;
+#[cfg(test)]
+mod security_review_tests;
 
 /// OIDC session state for tracking authentication flow
 ///
 /// This structure holds temporary data during the OAuth flow:
 /// - CSRF protection via state parameter
+/// - OIDC replay-protection nonce bound to the browser session
 /// - PKCE code verifier for enhanced security
 /// - Provider selection for multi-provider setups
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -144,6 +180,9 @@ mod redirect_tests;
 pub struct OidcSession {
     /// CSRF protection state parameter
     pub state: String,
+    /// OIDC ID token replay-protection nonce
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonce: Option<String>,
     /// PKCE code verifier (if PKCE is enabled)
     pub code_verifier: Option<String>,
     /// Selected provider name
@@ -156,6 +195,8 @@ pub struct OidcSession {
     pub created_at: u64,
 }
 
+pub type OidcAuthSession = OidcSession;
+
 /// OIDC authorization-server metadata shared by legacy Matrix SSO and the
 /// custom OIDC flow.
 #[derive(Debug, Clone, Deserialize)]
@@ -163,6 +204,8 @@ pub(super) struct OidcMetadata {
     pub authorization_endpoint: String,
     pub token_endpoint: String,
     pub userinfo_endpoint: Option<String>,
+    #[serde(default)]
+    pub jwks_uri: Option<String>,
     pub issuer: String,
 }
 
@@ -174,6 +217,8 @@ pub struct OidcProviderInfo {
     pub authorization_endpoint: String,
     pub token_endpoint: String,
     pub userinfo_endpoint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwks_uri: Option<String>,
     pub issuer: String,
 }
 
@@ -193,6 +238,27 @@ impl ProviderType {
             _ => Self::Generic,
         }
     }
+
+    fn from_config(provider_config: &OidcProviderConfig) -> Self {
+        let by_issuer = Self::from_issuer(&provider_config.issuer);
+        if by_issuer != Self::Generic {
+            return by_issuer;
+        }
+        let requests_openid = provider_config.scopes.iter().any(|s| s == "openid");
+        let requests_github_scopes = provider_config
+            .scopes
+            .iter()
+            .any(|s| s == "read:user" || s == "user:email");
+        if !requests_openid && requests_github_scopes {
+            return Self::GitHub;
+        }
+        Self::Generic
+    }
+}
+
+fn provider_uses_oidc(provider_config: &OidcProviderConfig) -> bool {
+    ProviderType::from_config(provider_config) != ProviderType::GitHub
+        && provider_config.scopes.iter().any(|scope| scope == "openid")
 }
 
 /// JWT Claims structure for OIDC
@@ -487,6 +553,464 @@ fn get_provider_config(provider_name: &str) -> Result<&'static OidcProviderConfi
         .ok_or_else(|| MatrixError::not_found("Unknown OIDC provider"))
 }
 
+fn oidc_http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        let tls_name_override = Arc::new(RwLock::new(crate::TlsNameMap::new()));
+        let allow_invalid_tls = config::CONFIG
+            .get()
+            .is_some_and(|conf| conf.allow_invalid_tls_certificates);
+        reqwest::Client::builder()
+            .no_proxy()
+            .user_agent("Palpo-Matrix-Server")
+            .connect_timeout(OIDC_HTTP_CONNECT_TIMEOUT)
+            .read_timeout(OIDC_HTTP_READ_TIMEOUT)
+            .timeout(OIDC_HTTP_TOTAL_TIMEOUT)
+            .redirect(crate::utils::url_guard::safe_redirect_policy(
+                OIDC_HTTP_MAX_REDIRECTS,
+            ))
+            .danger_accept_invalid_certs(allow_invalid_tls)
+            .dns_resolver(Arc::new(
+                crate::sending::resolver::Resolver::new_with_cidr_denylist(tls_name_override),
+            ))
+            .build()
+            .expect("OIDC HTTP client configuration is valid")
+    })
+}
+
+fn validate_oidc_outbound_url(raw_url: &str, label: &str) -> Result<Url, MatrixError> {
+    validate_oidc_outbound_url_with(raw_url, label, crate::config::cidr_range_denylist())
+}
+
+fn validate_oidc_outbound_url_with(
+    raw_url: &str,
+    label: &str,
+    denied: &[ipaddress::IPAddress],
+) -> Result<Url, MatrixError> {
+    let url =
+        Url::parse(raw_url).map_err(|e| MatrixError::unknown(format!("Invalid {label}: {e}")))?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(MatrixError::forbidden(
+            format!("{label} must not embed URL credentials"),
+            None,
+        ));
+    }
+    crate::utils::url_guard::ensure_safe_outbound_url_with(&url, denied).map_err(
+        |err| match err {
+            AppError::Matrix(matrix_err) => matrix_err,
+            other => MatrixError::forbidden(other.to_string(), None),
+        },
+    )?;
+    Ok(url)
+}
+
+fn ensure_remote_addr_allowed(
+    response: &reqwest::Response,
+    denied: &[ipaddress::IPAddress],
+) -> Result<(), MatrixError> {
+    if !denied.is_empty()
+        && let Some(remote_addr) = response.remote_addr()
+        && !crate::config::ip_is_allowed_by_cidrs(remote_addr.ip(), denied)
+    {
+        return Err(MatrixError::forbidden(
+            "Requesting from this address is forbidden.",
+            None,
+        ));
+    }
+    Ok(())
+}
+
+async fn read_oidc_error_text_bounded(response: reqwest::Response) -> String {
+    match crate::utils::read_response_limited(response, OIDC_ERROR_RESPONSE_MAX_BYTES).await {
+        Ok(bytes) => {
+            let text = String::from_utf8_lossy(&bytes);
+            truncate_str(&text, OIDC_ERROR_LOG_MAX_BYTES).to_owned()
+        }
+        Err(_) => format!("<error body exceeded {OIDC_ERROR_RESPONSE_MAX_BYTES} byte limit>"),
+    }
+}
+
+async fn read_oidc_json_bounded<T: serde::de::DeserializeOwned>(
+    response: reqwest::Response,
+    context: &str,
+) -> Result<T, MatrixError> {
+    read_oidc_json_bounded_with_limit(response, OIDC_JSON_RESPONSE_MAX_BYTES, context).await
+}
+
+async fn read_oidc_json_bounded_with_limit<T: serde::de::DeserializeOwned>(
+    response: reqwest::Response,
+    max_bytes: usize,
+    context: &str,
+) -> Result<T, MatrixError> {
+    let bytes = crate::utils::read_response_limited(response, max_bytes)
+        .await
+        .map_err(|err| match err {
+            AppError::Matrix(matrix_err) => matrix_err,
+            other => MatrixError::unknown(format!("{context}: {other}")),
+        })?;
+    serde_json::from_slice(&bytes)
+        .map_err(|e| MatrixError::unknown(format!("Failed to parse {context}: {e}")))
+}
+
+#[derive(Debug, Clone)]
+struct CachedJwks {
+    jwk_set: Arc<JwkSet>,
+    fetched_at: std::time::Instant,
+    last_forced_refresh: Option<std::time::Instant>,
+}
+
+static JWKS_CACHE: LazyLock<Mutex<LruCache<String, CachedJwks>>> =
+    LazyLock::new(|| Mutex::new(LruCache::new(OIDC_JWKS_CACHE_CAPACITY)));
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum OidcAudience {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+impl OidcAudience {
+    fn contains(&self, expected: &str) -> bool {
+        match self {
+            Self::Single(aud) => aud == expected,
+            Self::Multiple(auds) => auds.iter().any(|aud| aud == expected),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Single(_) => 1,
+            Self::Multiple(auds) => auds.len(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct VerifiedIdTokenClaims {
+    iss: String,
+    sub: String,
+    aud: OidcAudience,
+    #[allow(dead_code)]
+    exp: i64,
+    #[serde(default)]
+    nonce: Option<String>,
+    #[serde(default)]
+    azp: Option<String>,
+    #[serde(default)]
+    email: Option<String>,
+    #[serde(default)]
+    email_verified: Option<bool>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    picture: Option<String>,
+    #[serde(default)]
+    preferred_username: Option<String>,
+}
+
+async fn fetch_jwks_with(
+    jwks_uri: &str,
+    client: &reqwest::Client,
+    denied: &[ipaddress::IPAddress],
+) -> Result<JwkSet, MatrixError> {
+    let jwks_url = validate_oidc_outbound_url_with(jwks_uri, "OIDC jwks_uri", denied)?;
+    let response = client
+        .get(jwks_url.clone())
+        .send()
+        .await
+        .map_err(|e| MatrixError::unknown(format!("OIDC JWKS request failed: {e}")))?;
+    ensure_remote_addr_allowed(&response, denied)?;
+
+    if !response.status().is_success() {
+        let status = response.status();
+        let error_text = read_oidc_error_text_bounded(response).await;
+        tracing::warn!("OIDC JWKS endpoint {jwks_url} returned {status}: {error_text}");
+        return Err(MatrixError::unknown(format!(
+            "OIDC JWKS endpoint returned HTTP {status}"
+        )));
+    }
+
+    let jwk_set: JwkSet = read_oidc_json_bounded(response, "OIDC JWKS document").await?;
+    if jwk_set.keys.is_empty() {
+        return Err(MatrixError::unknown("OIDC JWKS document contains no keys"));
+    }
+    if jwk_set.keys.len() > OIDC_JWKS_MAX_KEYS {
+        return Err(MatrixError::too_large(format!(
+            "OIDC JWKS document exceeds maximum key count ({OIDC_JWKS_MAX_KEYS})"
+        )));
+    }
+    Ok(jwk_set)
+}
+
+async fn get_cached_or_fetch_jwks_with(
+    jwks_uri: &str,
+    client: &reqwest::Client,
+    denied: &[ipaddress::IPAddress],
+) -> Result<(Arc<JwkSet>, bool), MatrixError> {
+    {
+        let mut cache = JWKS_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = cache.get_mut(jwks_uri)
+            && entry.fetched_at.elapsed() < OIDC_JWKS_CACHE_TTL
+        {
+            return Ok((entry.jwk_set.clone(), false));
+        }
+    }
+
+    let fetched = Arc::new(fetch_jwks_with(jwks_uri, client, denied).await?);
+    {
+        let mut cache = JWKS_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.insert(
+            jwks_uri.to_owned(),
+            CachedJwks {
+                jwk_set: fetched.clone(),
+                fetched_at: std::time::Instant::now(),
+                last_forced_refresh: None,
+            },
+        );
+    }
+    Ok((fetched, true))
+}
+
+async fn maybe_refresh_jwks_on_unknown_kid(
+    jwks_uri: &str,
+    client: &reqwest::Client,
+    denied: &[ipaddress::IPAddress],
+) -> Result<Option<Arc<JwkSet>>, MatrixError> {
+    let now = std::time::Instant::now();
+    let may_refresh = {
+        let mut cache = JWKS_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match cache.get_mut(jwks_uri) {
+            Some(entry) => {
+                let allowed = entry.last_forced_refresh.is_none_or(|last| {
+                    now.saturating_duration_since(last) >= OIDC_JWKS_MIN_REFRESH_INTERVAL
+                });
+                if allowed {
+                    entry.last_forced_refresh = Some(now);
+                }
+                allowed
+            }
+            None => true,
+        }
+    };
+
+    if !may_refresh {
+        return Ok(None);
+    }
+
+    let refreshed = Arc::new(fetch_jwks_with(jwks_uri, client, denied).await?);
+    {
+        let mut cache = JWKS_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.insert(
+            jwks_uri.to_owned(),
+            CachedJwks {
+                jwk_set: refreshed.clone(),
+                fetched_at: std::time::Instant::now(),
+                last_forced_refresh: Some(std::time::Instant::now()),
+            },
+        );
+    }
+    Ok(Some(refreshed))
+}
+
+fn jwk_matches_algorithm(jwk: &Jwk, alg: jsonwebtoken::Algorithm) -> bool {
+    if let Some(ref key_use) = jwk.common.public_key_use
+        && *key_use != PublicKeyUse::Signature
+    {
+        return false;
+    }
+    if let Some(ref ops) = jwk.common.key_operations
+        && !ops.contains(&KeyOperations::Verify)
+    {
+        return false;
+    }
+    if let Some(key_alg) = jwk.common.key_algorithm {
+        let Ok(mapped) = jsonwebtoken::Algorithm::try_from(key_alg) else {
+            return false;
+        };
+        if mapped != alg {
+            return false;
+        }
+    }
+
+    match (&jwk.algorithm, alg) {
+        (
+            AlgorithmParameters::RSA(_),
+            jsonwebtoken::Algorithm::RS256
+            | jsonwebtoken::Algorithm::RS384
+            | jsonwebtoken::Algorithm::RS512
+            | jsonwebtoken::Algorithm::PS256
+            | jsonwebtoken::Algorithm::PS384
+            | jsonwebtoken::Algorithm::PS512,
+        ) => true,
+        (AlgorithmParameters::EllipticCurve(ec), jsonwebtoken::Algorithm::ES256) => {
+            ec.curve == EllipticCurve::P256
+        }
+        (AlgorithmParameters::EllipticCurve(ec), jsonwebtoken::Algorithm::ES384) => {
+            ec.curve == EllipticCurve::P384
+        }
+        (AlgorithmParameters::OctetKeyPair(okp), jsonwebtoken::Algorithm::EdDSA) => {
+            okp.curve == EllipticCurve::Ed25519
+        }
+        _ => false,
+    }
+}
+
+async fn verify_oidc_id_token(
+    id_token: &str,
+    jwks_uri: &str,
+    expected_issuer: &str,
+    expected_client_id: &str,
+    expected_nonce: Option<&str>,
+) -> Result<VerifiedIdTokenClaims, MatrixError> {
+    verify_oidc_id_token_with(
+        id_token,
+        jwks_uri,
+        expected_issuer,
+        expected_client_id,
+        expected_nonce,
+        oidc_http_client(),
+        crate::config::cidr_range_denylist(),
+    )
+    .await
+}
+
+async fn verify_oidc_id_token_with(
+    id_token: &str,
+    jwks_uri: &str,
+    expected_issuer: &str,
+    expected_client_id: &str,
+    expected_nonce: Option<&str>,
+    client: &reqwest::Client,
+    denied: &[ipaddress::IPAddress],
+) -> Result<VerifiedIdTokenClaims, MatrixError> {
+    let mut segments = id_token.split('.');
+    let (Some(h), Some(p), Some(s), None) = (
+        segments.next(),
+        segments.next(),
+        segments.next(),
+        segments.next(),
+    ) else {
+        return Err(MatrixError::unauthorized("Malformed OIDC id_token"));
+    };
+    if h.is_empty() || p.is_empty() || s.is_empty() {
+        return Err(MatrixError::unauthorized(
+            "Unsigned or incomplete OIDC id_token",
+        ));
+    }
+
+    let header = jsonwebtoken::decode_header(id_token)
+        .map_err(|_| MatrixError::unauthorized("Invalid OIDC id_token header"))?;
+    if !ALLOWED_OIDC_JWS_ALGORITHMS.contains(&header.alg) {
+        return Err(MatrixError::unauthorized(format!(
+            "Forbidden OIDC id_token signing algorithm: {:?}",
+            header.alg
+        )));
+    }
+
+    let (mut jwk_set, freshly_fetched) =
+        get_cached_or_fetch_jwks_with(jwks_uri, client, denied).await?;
+
+    if let Some(kid) = header.kid.as_deref() {
+        let has_kid = jwk_set
+            .keys
+            .iter()
+            .any(|jwk| jwk.common.key_id.as_deref() == Some(kid));
+        if !has_kid
+            && !freshly_fetched
+            && let Some(refreshed) =
+                maybe_refresh_jwks_on_unknown_kid(jwks_uri, client, denied).await?
+        {
+            jwk_set = refreshed;
+        }
+    }
+
+    let candidates: Vec<&Jwk> = jwk_set
+        .keys
+        .iter()
+        .filter(|jwk| match header.kid.as_deref() {
+            Some(kid) => jwk.common.key_id.as_deref() == Some(kid),
+            None => true,
+        })
+        .filter(|jwk| jwk_matches_algorithm(jwk, header.alg))
+        .collect();
+
+    if candidates.is_empty() || candidates.len() > OIDC_MAX_JWK_CANDIDATES {
+        return Err(MatrixError::unauthorized(
+            "No matching public JWK found for OIDC id_token",
+        ));
+    }
+
+    let mut validation = jsonwebtoken::Validation::new(header.alg);
+    validation.leeway = OIDC_CLOCK_SKEW_LEEWAY_SECS;
+    validation.validate_exp = true;
+    validation.validate_nbf = true;
+    validation.validate_aud = true;
+    validation.set_issuer(&[expected_issuer]);
+    validation.set_audience(&[expected_client_id]);
+    validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
+
+    let mut verified_claims: Option<VerifiedIdTokenClaims> = None;
+    for jwk in candidates {
+        let Ok(decoding_key) = jsonwebtoken::DecodingKey::from_jwk(jwk) else {
+            continue;
+        };
+        if let Ok(token_data) =
+            jsonwebtoken::decode::<VerifiedIdTokenClaims>(id_token, &decoding_key, &validation)
+        {
+            verified_claims = Some(token_data.claims);
+            break;
+        }
+    }
+
+    let claims = verified_claims.ok_or_else(|| {
+        MatrixError::unauthorized("OIDC id_token signature or claim verification failed")
+    })?;
+
+    if claims.sub.is_empty() {
+        return Err(MatrixError::unauthorized("OIDC id_token subject is empty"));
+    }
+    if claims.iss != expected_issuer {
+        return Err(MatrixError::unauthorized("OIDC id_token issuer mismatch"));
+    }
+    if !claims.aud.contains(expected_client_id) {
+        return Err(MatrixError::unauthorized("OIDC id_token audience mismatch"));
+    }
+    if claims.aud.len() > 1 && claims.azp.as_deref() != Some(expected_client_id) {
+        return Err(MatrixError::unauthorized(
+            "OIDC id_token azp claim missing or mismatched for multi-audience token",
+        ));
+    }
+    if let Some(azp) = claims.azp.as_deref()
+        && azp != expected_client_id
+    {
+        return Err(MatrixError::unauthorized(
+            "OIDC id_token azp claim mismatch",
+        ));
+    }
+
+    match (expected_nonce, claims.nonce.as_deref()) {
+        (Some(expected), Some(actual))
+            if !expected.is_empty() && bool::from(actual.as_bytes().ct_eq(expected.as_bytes())) => {
+        }
+        (None, None) => {}
+        _ => {
+            return Err(MatrixError::unauthorized(
+                "OIDC id_token nonce verification failed",
+            ));
+        }
+    }
+
+    Ok(claims)
+}
+
 /// Discover OIDC endpoints for a provider
 ///
 /// Attempts to fetch the .well-known/openid-configuration endpoint.
@@ -494,34 +1018,84 @@ fn get_provider_config(provider_name: &str) -> Result<&'static OidcProviderConfi
 async fn discover_provider_endpoints(
     provider_config: &OidcProviderConfig,
 ) -> Result<OidcProviderInfo, MatrixError> {
+    let uses_oidc = provider_uses_oidc(provider_config);
     match discover_oidc_metadata(&provider_config.issuer).await {
-        Ok(metadata) => Ok(OidcProviderInfo {
-            authorization_endpoint: metadata.authorization_endpoint,
-            token_endpoint: metadata.token_endpoint,
-            userinfo_endpoint: metadata.userinfo_endpoint.ok_or_else(|| {
-                MatrixError::unknown("Missing userinfo_endpoint in OIDC discovery metadata")
-            })?,
-            issuer: metadata.issuer,
-        }),
+        Ok(metadata) => {
+            if uses_oidc && metadata.jwks_uri.is_none() {
+                return Err(MatrixError::unknown(
+                    "Missing jwks_uri in OIDC discovery metadata",
+                ));
+            }
+            Ok(OidcProviderInfo {
+                authorization_endpoint: metadata.authorization_endpoint,
+                token_endpoint: metadata.token_endpoint,
+                userinfo_endpoint: metadata.userinfo_endpoint.ok_or_else(|| {
+                    MatrixError::unknown("Missing userinfo_endpoint in OIDC discovery metadata")
+                })?,
+                jwks_uri: metadata.jwks_uri,
+                issuer: metadata.issuer,
+            })
+        }
         Err(discovery_error) => {
+            // Never bypass SSRF blocks or response-size rejections via provider fallbacks.
+            if matches!(
+                discovery_error.kind,
+                ErrorKind::Forbidden { .. } | ErrorKind::TooLarge
+            ) {
+                return Err(discovery_error);
+            }
+
             // Fallback to common patterns for known providers
-            let provider_type = ProviderType::from_issuer(&provider_config.issuer);
-            match provider_type {
-                ProviderType::Google => Ok(OidcProviderInfo {
+            let provider_type = ProviderType::from_config(provider_config);
+            let fallback = match provider_type {
+                ProviderType::Google => OidcProviderInfo {
                     authorization_endpoint: "https://accounts.google.com/o/oauth2/v2/auth"
                         .to_string(),
                     token_endpoint: "https://oauth2.googleapis.com/token".to_string(),
                     userinfo_endpoint: "https://www.googleapis.com/oauth2/v2/userinfo".to_string(),
+                    jwks_uri: Some("https://www.googleapis.com/oauth2/v3/certs".to_string()),
                     issuer: provider_config.issuer.clone(),
-                }),
-                ProviderType::GitHub => Ok(OidcProviderInfo {
-                    authorization_endpoint: "https://github.com/login/oauth/authorize".to_string(),
-                    token_endpoint: "https://github.com/login/oauth/access_token".to_string(),
-                    userinfo_endpoint: "https://api.github.com/user".to_string(),
-                    issuer: provider_config.issuer.clone(),
-                }),
-                ProviderType::Generic => Err(discovery_error),
+                },
+                ProviderType::GitHub => {
+                    let base = provider_config.issuer.trim_end_matches('/');
+                    let (authorization_endpoint, token_endpoint, userinfo_endpoint) =
+                        if base == "https://github.com" {
+                            (
+                                "https://github.com/login/oauth/authorize".to_string(),
+                                "https://github.com/login/oauth/access_token".to_string(),
+                                "https://api.github.com/user".to_string(),
+                            )
+                        } else {
+                            (
+                                format!("{base}/login/oauth/authorize"),
+                                format!("{base}/login/oauth/access_token"),
+                                format!("{base}/user"),
+                            )
+                        };
+                    OidcProviderInfo {
+                        authorization_endpoint,
+                        token_endpoint,
+                        userinfo_endpoint,
+                        jwks_uri: None,
+                        issuer: provider_config.issuer.clone(),
+                    }
+                }
+                ProviderType::Generic => return Err(discovery_error),
+            };
+
+            let auth_url = Url::parse(&fallback.authorization_endpoint).map_err(|e| {
+                MatrixError::unknown(format!("Invalid authorization_endpoint: {e}"))
+            })?;
+            crate::utils::url_guard::ensure_http_scheme(&auth_url).map_err(|err| match err {
+                AppError::Matrix(matrix_err) => matrix_err,
+                other => MatrixError::forbidden(other.to_string(), None),
+            })?;
+            validate_oidc_outbound_url(&fallback.token_endpoint, "token_endpoint")?;
+            validate_oidc_outbound_url(&fallback.userinfo_endpoint, "userinfo_endpoint")?;
+            if let Some(ref jwks_uri) = fallback.jwks_uri {
+                validate_oidc_outbound_url(jwks_uri, "jwks_uri")?;
             }
+            Ok(fallback)
         }
     }
 }
@@ -543,23 +1117,40 @@ fn oidc_discovery_url(issuer: &str) -> Result<Url, MatrixError> {
 /// Fetch authorization and token endpoints exactly as advertised by the
 /// provider's OpenID Connect Discovery document.
 pub(super) async fn discover_oidc_metadata(issuer: &str) -> Result<OidcMetadata, MatrixError> {
+    discover_oidc_metadata_with(
+        issuer,
+        oidc_http_client(),
+        crate::config::cidr_range_denylist(),
+    )
+    .await
+}
+
+async fn discover_oidc_metadata_with(
+    issuer: &str,
+    client: &reqwest::Client,
+    denied: &[ipaddress::IPAddress],
+) -> Result<OidcMetadata, MatrixError> {
     let discovery_url = oidc_discovery_url(issuer)?;
-    let response = reqwest::Client::new()
+    validate_oidc_outbound_url_with(discovery_url.as_str(), "OIDC discovery URL", denied)?;
+
+    let response = client
         .get(discovery_url.clone())
         .send()
         .await
         .map_err(|e| MatrixError::unknown(format!("OIDC discovery request failed: {e}")))?;
+    ensure_remote_addr_allowed(&response, denied)?;
 
     if !response.status().is_success() {
+        let status = response.status();
+        let error_text = read_oidc_error_text_bounded(response).await;
+        tracing::debug!("OIDC discovery endpoint {discovery_url} returned {status}: {error_text}");
         return Err(MatrixError::unknown(format!(
-            "OIDC discovery endpoint {discovery_url} returned {}",
-            response.status()
+            "OIDC discovery endpoint {discovery_url} returned {status}"
         )));
     }
 
-    let metadata = response.json::<OidcMetadata>().await.map_err(|e| {
-        MatrixError::unknown(format!("Failed to parse OIDC discovery document: {e}"))
-    })?;
+    let metadata: OidcMetadata =
+        read_oidc_json_bounded(response, "OIDC discovery document").await?;
     if metadata.issuer != issuer {
         return Err(MatrixError::unknown(format!(
             "OIDC discovery issuer mismatch: expected {issuer}, got {}",
@@ -567,12 +1158,21 @@ pub(super) async fn discover_oidc_metadata(issuer: &str) -> Result<OidcMetadata,
         )));
     }
 
-    // Parse endpoint URLs eagerly so malformed discovery data fails before a
-    // login session is created.
-    Url::parse(&metadata.authorization_endpoint)
+    // Parse and SSRF-check endpoint URLs eagerly so malformed or internal
+    // discovery targets fail before a login session is created.
+    let auth_url = Url::parse(&metadata.authorization_endpoint)
         .map_err(|e| MatrixError::unknown(format!("Invalid authorization_endpoint: {e}")))?;
-    Url::parse(&metadata.token_endpoint)
-        .map_err(|e| MatrixError::unknown(format!("Invalid token_endpoint: {e}")))?;
+    crate::utils::url_guard::ensure_http_scheme(&auth_url).map_err(|err| match err {
+        AppError::Matrix(matrix_err) => matrix_err,
+        other => MatrixError::forbidden(other.to_string(), None),
+    })?;
+    validate_oidc_outbound_url_with(&metadata.token_endpoint, "token_endpoint", denied)?;
+    if let Some(ref userinfo_endpoint) = metadata.userinfo_endpoint {
+        validate_oidc_outbound_url_with(userinfo_endpoint, "userinfo_endpoint", denied)?;
+    }
+    if let Some(ref jwks_uri) = metadata.jwks_uri {
+        validate_oidc_outbound_url_with(jwks_uri, "jwks_uri", denied)?;
+    }
 
     Ok(metadata)
 }
@@ -635,6 +1235,7 @@ pub async fn oidc_auth(req: &mut Request, res: &mut Response) -> AppResult<()> {
 
     // Step 4: Generate security tokens
     let state = generate_random_string(32);
+    let nonce = provider_uses_oidc(provider_config).then(|| generate_random_string(32));
     let (code_verifier, code_challenge) = if oidc_config.enable_pkce {
         let (verifier, challenge) = generate_pkce_challenge();
         (Some(verifier), Some(challenge))
@@ -645,6 +1246,7 @@ pub async fn oidc_auth(req: &mut Request, res: &mut Response) -> AppResult<()> {
     // Step 5: Create OIDC session for tracking
     let session = OidcSession {
         state: state.clone(),
+        nonce: nonce.clone(),
         code_verifier,
         provider: provider_name.clone(),
         redirect_url,
@@ -683,6 +1285,10 @@ pub async fn oidc_auth(req: &mut Request, res: &mut Response) -> AppResult<()> {
             .append_pair("redirect_uri", &provider_config.redirect_uri)
             .append_pair("response_type", "code")
             .append_pair("state", &state);
+
+        if let Some(ref nonce) = nonce {
+            query_pairs.append_pair("nonce", nonce);
+        }
 
         // Add requested scopes
         let scopes = provider_config.scopes.join(" ");
@@ -793,8 +1399,8 @@ pub async fn oidc_callback(req: &mut Request, res: &mut Response) -> AppResult<(
 
     let session = decode_oidc_session_cookie(session_cookie.value())?;
 
-    // Step 4: Validate CSRF state parameter
-    if state != session.state {
+    // Step 4: Validate CSRF state parameter in constant time
+    if !bool::from(state.as_bytes().ct_eq(session.state.as_bytes())) {
         tracing::warn!(
             "OIDC state mismatch: received '{}', expected '{}'",
             truncate_str(&state, 8),
@@ -836,6 +1442,11 @@ pub async fn oidc_callback(req: &mut Request, res: &mut Response) -> AppResult<(
             ))
         })?;
 
+    let uses_oidc = provider_uses_oidc(provider_config);
+    if uses_oidc && session.nonce.as_deref().is_none_or(str::is_empty) {
+        return Err(MatrixError::unauthorized("OIDC session is missing required nonce").into());
+    }
+
     // Step 7: Discover provider endpoints (may be cached in production)
     let provider_info = discover_provider_endpoints(provider_config).await?;
 
@@ -848,13 +1459,61 @@ pub async fn oidc_callback(req: &mut Request, res: &mut Response) -> AppResult<(
     )
     .await?;
 
+    // Step 8b: Verify OIDC ID token signature, claims, and replay-protection nonce
+    let verified_id_token = if uses_oidc || token_response.id_token.is_some() {
+        let raw_id_token = token_response
+            .id_token
+            .as_deref()
+            .ok_or_else(|| MatrixError::unauthorized("Missing id_token in OIDC token response"))?;
+        let jwks_uri = provider_info
+            .jwks_uri
+            .as_deref()
+            .ok_or_else(|| MatrixError::unauthorized("Missing jwks_uri for OIDC id_token"))?;
+        Some(
+            verify_oidc_id_token(
+                raw_id_token,
+                jwks_uri,
+                &provider_info.issuer,
+                &provider_config.client_id,
+                session.nonce.as_deref(),
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+
     // Step 9: Fetch user information from provider
-    let user_info = get_user_info_from_provider(
+    let mut user_info = get_user_info_from_provider(
         &token_response.access_token,
         &provider_info,
         provider_config,
     )
     .await?;
+
+    if let Some(ref id_claims) = verified_id_token {
+        if user_info.sub != id_claims.sub {
+            return Err(MatrixError::unauthorized(
+                "OIDC userinfo subject does not match verified id_token subject",
+            )
+            .into());
+        }
+        if user_info.email.is_none() {
+            user_info.email = id_claims.email.clone();
+        }
+        if user_info.email_verified.is_none() {
+            user_info.email_verified = id_claims.email_verified;
+        }
+        if user_info.name.is_none() {
+            user_info.name = id_claims.name.clone();
+        }
+        if user_info.picture.is_none() {
+            user_info.picture = id_claims.picture.clone();
+        }
+        if user_info.preferred_username.is_none() {
+            user_info.preferred_username = id_claims.preferred_username.clone();
+        }
+    }
 
     // Step 10: Validate user according to configured policies
     validate_user_info(&user_info, oidc_config)?;
@@ -1014,7 +1673,27 @@ async fn exchange_code_for_tokens(
     provider_info: &OidcProviderInfo,
     code_verifier: Option<&str>,
 ) -> Result<OAuthTokenResponse, MatrixError> {
-    let client = reqwest::Client::new();
+    exchange_code_for_tokens_with(
+        code,
+        provider_config,
+        provider_info,
+        code_verifier,
+        oidc_http_client(),
+        crate::config::cidr_range_denylist(),
+    )
+    .await
+}
+
+async fn exchange_code_for_tokens_with(
+    code: &str,
+    provider_config: &OidcProviderConfig,
+    provider_info: &OidcProviderInfo,
+    code_verifier: Option<&str>,
+    client: &reqwest::Client,
+    denied: &[ipaddress::IPAddress],
+) -> Result<OAuthTokenResponse, MatrixError> {
+    let token_url =
+        validate_oidc_outbound_url_with(&provider_info.token_endpoint, "token_endpoint", denied)?;
 
     // Build token exchange request parameters
     let mut params = vec![
@@ -1036,12 +1715,10 @@ async fn exchange_code_for_tokens(
     );
 
     // Build request with provider-specific headers
-    let provider_type = ProviderType::from_issuer(&provider_config.issuer);
+    let provider_type = ProviderType::from_config(provider_config);
     let request = match provider_type {
-        ProviderType::GitHub => client
-            .post(&provider_info.token_endpoint)
-            .header("Accept", "application/json"),
-        _ => client.post(&provider_info.token_endpoint),
+        ProviderType::GitHub => client.post(token_url).header("Accept", "application/json"),
+        _ => client.post(token_url),
     };
 
     let response = request
@@ -1049,10 +1726,11 @@ async fn exchange_code_for_tokens(
         .send()
         .await
         .map_err(|e| MatrixError::unknown(format!("Token exchange request failed: {}", e)))?;
+    ensure_remote_addr_allowed(&response, denied)?;
 
     if !response.status().is_success() {
         let status = response.status();
-        let error_text = response.text().await.unwrap_or_default();
+        let error_text = read_oidc_error_text_bounded(response).await;
         tracing::error!(
             "Token exchange failed with status {}: {}",
             status,
@@ -1064,13 +1742,111 @@ async fn exchange_code_for_tokens(
         )));
     }
 
-    let token_response: OAuthTokenResponse = response
-        .json()
-        .await
-        .map_err(|e| MatrixError::unknown(format!("Failed to parse token response: {}", e)))?;
+    let token_response: OAuthTokenResponse =
+        read_oidc_json_bounded(response, "token response").await?;
 
     tracing::debug!("Successfully exchanged authorization code for access token");
     Ok(token_response)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct GitHubEmailEntry {
+    email: String,
+    #[serde(default)]
+    primary: bool,
+    #[serde(default)]
+    verified: bool,
+}
+
+fn github_emails_endpoint(userinfo_endpoint: &str) -> Result<Url, MatrixError> {
+    let mut url = Url::parse(userinfo_endpoint)
+        .map_err(|e| MatrixError::unknown(format!("Invalid GitHub userinfo_endpoint: {e}")))?;
+    let base_path = url.path().trim_end_matches('/');
+    let emails_path = if base_path.is_empty() {
+        "/user/emails".to_owned()
+    } else {
+        format!("{base_path}/emails")
+    };
+    url.set_path(&emails_path);
+    url.set_query(None);
+    url.set_fragment(None);
+    Ok(url)
+}
+
+fn select_github_email(
+    profile_email: Option<&str>,
+    entries: &[GitHubEmailEntry],
+) -> (Option<String>, Option<bool>) {
+    let non_empty: Vec<&GitHubEmailEntry> = entries
+        .iter()
+        .filter(|entry| !entry.email.trim().is_empty())
+        .collect();
+
+    if let Some(primary_verified) = non_empty
+        .iter()
+        .find(|entry| entry.primary && entry.verified)
+    {
+        return (Some(primary_verified.email.clone()), Some(true));
+    }
+
+    if let Some(profile) = profile_email
+        .map(str::trim)
+        .filter(|email| !email.is_empty())
+        && let Some(matched_verified) = non_empty
+            .iter()
+            .find(|entry| entry.verified && entry.email.eq_ignore_ascii_case(profile))
+    {
+        return (Some(matched_verified.email.clone()), Some(true));
+    }
+
+    if let Some(any_verified) = non_empty.iter().find(|entry| entry.verified) {
+        return (Some(any_verified.email.clone()), Some(true));
+    }
+
+    // Never mark an unverified GitHub email as verified, and never retain an
+    // arbitrary `/user` public profile string that is not backed by `/user/emails`.
+    let unverified_email = non_empty
+        .iter()
+        .find(|entry| entry.primary)
+        .or_else(|| non_empty.first())
+        .map(|entry| entry.email.clone());
+    (unverified_email, Some(false))
+}
+
+async fn fetch_github_verified_email_with(
+    access_token: &str,
+    userinfo_endpoint: &str,
+    profile_email: Option<&str>,
+    client: &reqwest::Client,
+    denied: &[ipaddress::IPAddress],
+) -> Result<(Option<String>, Option<bool>), MatrixError> {
+    let emails_url = github_emails_endpoint(userinfo_endpoint)?;
+    validate_oidc_outbound_url_with(emails_url.as_str(), "GitHub emails endpoint", denied)?;
+
+    let response = client
+        .get(emails_url.clone())
+        .bearer_auth(access_token)
+        .header("User-Agent", "Palpo-Matrix-Server")
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| MatrixError::unknown(format!("GitHub user emails request failed: {e}")))?;
+    ensure_remote_addr_allowed(&response, denied)?;
+
+    if !response.status().is_success() {
+        let status = response.status();
+        let error_text = read_oidc_error_text_bounded(response).await;
+        tracing::warn!(
+            "GitHub /user/emails returned status {}: {}; treating email as unverified",
+            status,
+            error_text
+        );
+        return Ok((None, Some(false)));
+    }
+
+    let entries: Vec<GitHubEmailEntry> =
+        read_oidc_json_bounded(response, "GitHub user emails response").await?;
+    Ok(select_github_email(profile_email, &entries))
 }
 
 /// **User Information Retrieval - Step 3 of OAuth Flow**
@@ -1086,20 +1862,39 @@ async fn get_user_info_from_provider(
     provider_info: &OidcProviderInfo,
     provider_config: &OidcProviderConfig,
 ) -> Result<OidcUserInfo, MatrixError> {
-    let client = reqwest::Client::new();
+    get_user_info_from_provider_with(
+        access_token,
+        provider_info,
+        provider_config,
+        oidc_http_client(),
+        crate::config::cidr_range_denylist(),
+    )
+    .await
+}
+
+async fn get_user_info_from_provider_with(
+    access_token: &str,
+    provider_info: &OidcProviderInfo,
+    provider_config: &OidcProviderConfig,
+    client: &reqwest::Client,
+    denied: &[ipaddress::IPAddress],
+) -> Result<OidcUserInfo, MatrixError> {
+    let userinfo_url = validate_oidc_outbound_url_with(
+        &provider_info.userinfo_endpoint,
+        "userinfo_endpoint",
+        denied,
+    )?;
 
     tracing::debug!("Fetching user info from provider: {}", provider_info.issuer);
 
     // Build request with provider-specific headers
-    let provider_type = ProviderType::from_issuer(&provider_config.issuer);
+    let provider_type = ProviderType::from_config(provider_config);
     let request = match provider_type {
         ProviderType::GitHub => client
-            .get(&provider_info.userinfo_endpoint)
+            .get(userinfo_url)
             .bearer_auth(access_token)
             .header("User-Agent", "Palpo-Matrix-Server"),
-        _ => client
-            .get(&provider_info.userinfo_endpoint)
-            .bearer_auth(access_token),
+        _ => client.get(userinfo_url).bearer_auth(access_token),
     };
 
     // Configure TLS verification based on settings
@@ -1116,10 +1911,11 @@ async fn get_user_info_from_provider(
         .send()
         .await
         .map_err(|e| MatrixError::unknown(format!("User info request failed: {}", e)))?;
+    ensure_remote_addr_allowed(&response, denied)?;
 
     if !response.status().is_success() {
         let status = response.status();
-        let error_text = response.text().await.unwrap_or_default();
+        let error_text = read_oidc_error_text_bounded(response).await;
         tracing::error!(
             "User info request failed with status {}: {}",
             status,
@@ -1131,39 +1927,54 @@ async fn get_user_info_from_provider(
         )));
     }
 
-    let user_info_response: serde_json::Value = response
-        .json()
-        .await
-        .map_err(|e| MatrixError::unknown(format!("Failed to parse user info response: {}", e)))?;
-    let claims = user_info_response
+    let user_info_response: serde_json::Value =
+        read_oidc_json_bounded(response, "user info response").await?;
+    let mut claims = user_info_response
         .as_object()
         .cloned()
         .ok_or_else(|| MatrixError::unknown("OIDC user info response must be a JSON object"))?;
 
     // Parse user info based on provider type
-    let provider_type = ProviderType::from_issuer(&provider_config.issuer);
     let user_info = match provider_type {
         ProviderType::GitHub => {
-            // GitHub OAuth response format differs from OIDC standard:
-            // - Uses 'id' (integer) instead of 'sub' (string) for user identifier
-            // - Uses 'avatar_url' instead of 'picture' for profile image
-            // - Email may be null if user has set email to private in GitHub settings
-            //
-            // Important: GitHub users often have private emails, so:
-            // 1. Set user_mapping = "sub" in config to use GitHub ID instead of email
-            // 2. Set require_email_verified = false to allow users without public emails
+            // GitHub `/user` exposes an arbitrary user-editable public profile email that
+            // is NOT guaranteed to be verified. Always resolve verification status from
+            // `/user/emails` instead of trusting `/user`'s `email` field.
             let id = user_info_response["id"].as_i64().ok_or_else(|| {
                 MatrixError::unknown("Missing required 'id' field in GitHub user info")
             })?;
+            let profile_email = user_info_response["email"].as_str();
+            let (resolved_email, email_verified) = fetch_github_verified_email_with(
+                access_token,
+                &provider_info.userinfo_endpoint,
+                profile_email,
+                client,
+                denied,
+            )
+            .await?;
+
+            match &resolved_email {
+                Some(email) => {
+                    claims.insert("email".to_owned(), serde_json::Value::String(email.clone()));
+                }
+                None => {
+                    claims.insert("email".to_owned(), serde_json::Value::Null);
+                }
+            }
+            if let Some(verified) = email_verified {
+                claims.insert(
+                    "email_verified".to_owned(),
+                    serde_json::Value::Bool(verified),
+                );
+            }
 
             OidcUserInfo {
                 sub: id.to_string(),
-                email: user_info_response["email"].as_str().map(String::from), /* May be None for private emails */
+                email: resolved_email,
                 name: user_info_response["name"].as_str().map(String::from),
                 picture: user_info_response["avatar_url"].as_str().map(String::from),
-                email_verified: Some(true), /* GitHub verifies primary email, but it may not be
-                                             * visible */
-                preferred_username: user_info_response["login"].as_str().map(String::from), /* GitHub username */
+                email_verified,
+                preferred_username: user_info_response["login"].as_str().map(String::from),
                 claims,
             }
         }
@@ -1417,6 +2228,8 @@ fn oidc_avatar_client() -> &'static reqwest::Client {
     CLIENT.get_or_init(|| {
         let tls_name_override = Arc::new(RwLock::new(crate::TlsNameMap::new()));
         reqwest::Client::builder()
+            .connect_timeout(OIDC_HTTP_CONNECT_TIMEOUT)
+            .read_timeout(OIDC_HTTP_READ_TIMEOUT)
             .timeout(std::time::Duration::from_secs(20))
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
@@ -2223,6 +3036,7 @@ mod tests {
     fn oidc_session_cookie_hmac_and_utf8_truncation_preserve_integrity_and_char_boundaries() {
         let session = OidcSession {
             state: "éaaaaaaa-state".to_owned(),
+            nonce: Some("nonce-123456".to_owned()),
             code_verifier: Some("pkce-verifier".to_owned()),
             provider: "test".to_owned(),
             redirect_url: Some("https://client.example/callback".to_owned()),
@@ -2234,6 +3048,7 @@ mod tests {
 
         let decoded = decode_oidc_session_cookie_with_key(&encoded, &[7; 32]).unwrap();
         assert_eq!(decoded.state, session.state);
+        assert_eq!(decoded.nonce, session.nonce);
         assert_eq!(decoded.code_verifier, session.code_verifier);
         assert_eq!(decoded.provider, session.provider);
         assert_eq!(decoded.redirect_url, session.redirect_url);
@@ -2405,6 +3220,17 @@ mod tests {
 
     #[tokio::test]
     async fn discovery_preserves_issuer_and_uses_advertised_endpoints() {
+        let test_client = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(OIDC_HTTP_CONNECT_TIMEOUT)
+            .read_timeout(OIDC_HTTP_READ_TIMEOUT)
+            .timeout(OIDC_HTTP_TOTAL_TIMEOUT)
+            .redirect(crate::utils::url_guard::safe_redirect_policy_with(
+                OIDC_HTTP_MAX_REDIRECTS,
+                Arc::from([]),
+            ))
+            .build()
+            .unwrap();
         for (configured_suffix, advertised_suffix, should_match) in [
             ("", "", true),
             ("/", "/", true),
@@ -2429,7 +3255,8 @@ mod tests {
                     "issuer": advertised_issuer,
                     "authorization_endpoint": "https://idm.example.com/ui/oauth2",
                     "token_endpoint": "https://idm.example.com/oauth2/token",
-                    "userinfo_endpoint": "https://idm.example.com/oauth2/userinfo"
+                    "userinfo_endpoint": "https://idm.example.com/oauth2/userinfo",
+                    "jwks_uri": "https://idm.example.com/oauth2/jwks"
                 })
                 .to_string();
                 let response = format!(
@@ -2439,7 +3266,7 @@ mod tests {
                 stream.write_all(response.as_bytes()).await.unwrap();
             });
 
-            let metadata = discover_oidc_metadata(&issuer).await;
+            let metadata = discover_oidc_metadata_with(&issuer, &test_client, &[]).await;
             server.await.unwrap();
 
             if should_match {
@@ -2452,6 +3279,10 @@ mod tests {
                 assert_eq!(
                     metadata.token_endpoint,
                     "https://idm.example.com/oauth2/token"
+                );
+                assert_eq!(
+                    metadata.jwks_uri.as_deref(),
+                    Some("https://idm.example.com/oauth2/jwks")
                 );
             } else {
                 assert!(

@@ -91,6 +91,19 @@ async fn run() {
     let exchanges = Arc::new(AtomicUsize::new(0));
     let seen = exchanges.clone();
     let idp_origin = issuer.clone();
+    let rng = ring::rand::SystemRandom::new();
+    let pkcs8 = ring::signature::EcdsaKeyPair::generate_pkcs8(
+        &ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+        &rng,
+    )
+    .unwrap();
+    let encoding_key = jsonwebtoken::EncodingKey::from_ec_der(pkcs8.as_ref());
+    let mut jwk =
+        jsonwebtoken::jwk::Jwk::from_encoding_key(&encoding_key, jsonwebtoken::Algorithm::ES256)
+            .unwrap();
+    jwk.common.key_id = Some("redirect-test-kid".to_owned());
+    jwk.common.public_key_use = Some(jsonwebtoken::jwk::PublicKeyUse::Signature);
+    let jwks_doc = serde_json::to_value(jsonwebtoken::jwk::JwkSet { keys: vec![jwk] }).unwrap();
     let peer = tokio::spawn(async move {
         loop {
             let (mut stream, _) = listener.accept().await.unwrap();
@@ -123,11 +136,44 @@ async fn run() {
                     "authorization_endpoint": format!("{idp_origin}/authorize"),
                     "token_endpoint": format!("{idp_origin}/token"),
                     "userinfo_endpoint": format!("{idp_origin}/userinfo"),
+                    "jwks_uri": format!("{idp_origin}/jwks"),
                 })
+            } else if request.starts_with("GET /jwks ") {
+                jwks_doc.clone()
             } else if request.starts_with("POST /token ") {
                 assert!(request.contains("code_verifier="), "{request}");
+                let (_, body) = request.split_once("\r\n\r\n").unwrap();
+                let code = url::form_urlencoded::parse(body.as_bytes())
+                    .find(|(k, _)| k == "code")
+                    .map(|(_, v)| v.into_owned())
+                    .unwrap_or_default();
+                let nonce = code.strip_prefix("valid-code:").unwrap_or("");
+                let now_secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs();
+                let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
+                header.kid = Some("redirect-test-kid".to_owned());
+                let id_token = jsonwebtoken::encode(
+                    &header,
+                    &json!({
+                        "iss": idp_origin,
+                        "sub": "subject-1",
+                        "aud": "palpo-test",
+                        "exp": now_secs + 300,
+                        "iat": now_secs,
+                        "nonce": nonce,
+                    }),
+                    &encoding_key,
+                )
+                .unwrap();
                 seen.fetch_add(1, Ordering::SeqCst);
-                json!({"access_token":"idp-token", "token_type":"Bearer", "expires_in":300})
+                json!({
+                    "access_token": "idp-token",
+                    "token_type": "Bearer",
+                    "expires_in": 300,
+                    "id_token": id_token,
+                })
             } else {
                 assert!(request.starts_with("GET /userinfo "), "{request}");
                 assert!(request.to_ascii_lowercase().contains("authorization: bearer idp-token"));
@@ -142,7 +188,7 @@ async fn run() {
         }
     });
     crate::config::CONFIG.set(serde_json::from_value(json!({
-        "server_name":"oidc-redirect.example", "db":{"url":"unused"},
+        "server_name":"oidc-redirect.example", "db":{"url":"unused"}, "ip_range_denylist":[],
         "oidc": {
             "enable":true,
             "sso_allowed_redirect_origins":["https://client.example", "http://127.0.0.1", "element://vector/webapp"],
@@ -202,6 +248,7 @@ async fn run() {
         .as_secs();
     let trusted_session = OidcSession {
         state: "state-for-trusted-client".to_owned(),
+        nonce: Some("nonce-for-trusted-client".to_owned()),
         code_verifier: Some("verifier".to_owned()),
         provider: "test".to_owned(),
         redirect_url: Some("https://client.example/callback".to_owned()),
@@ -258,6 +305,7 @@ async fn run() {
     // after login began; it must still not reach the IdP token endpoint.
     let session = OidcSession {
         state: "state-for-denied-client".to_owned(),
+        nonce: Some("nonce-for-denied-client".to_owned()),
         code_verifier: Some("verifier".to_owned()),
         provider: "test".to_owned(),
         redirect_url: Some("https://evil.example/callback".to_owned()),
@@ -290,6 +338,13 @@ async fn run() {
             .unwrap()
             .1
             .into_owned();
+        let nonce = authorization
+            .query_pairs()
+            .find(|(key, _)| key == "nonce")
+            .unwrap()
+            .1
+            .into_owned();
+        assert!(!nonce.is_empty());
         assert!(
             authorization
                 .query_pairs()
@@ -302,7 +357,7 @@ async fn run() {
         let mut callback = Url::parse("http://localhost/_matrix/client/oidc/callback").unwrap();
         callback
             .query_pairs_mut()
-            .append_pair("code", "valid-code")
+            .append_pair("code", &format!("valid-code:{nonce}"))
             .append_pair("state", &state);
         let response = send(
             TestClient::get(callback).add_header("Cookie", cookie, true),
