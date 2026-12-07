@@ -1,4 +1,5 @@
 use std::iter::once;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ops::Deref;
 use std::path::Path;
 use std::sync::{LazyLock, OnceLock};
@@ -394,20 +395,156 @@ pub fn keypair() -> &'static Ed25519KeyPair {
     })
 }
 
+/// Extract an embedded IPv4 address from IPv6 transition/translation prefixes
+/// so custom IPv4-only `ip_range_denylist` rules cannot be bypassed via
+/// IPv4-mapped (`::ffff:0:0/96`), SIIT (`::ffff:0:0:0/96`), NAT64
+/// (`64:ff9b::/96`, `64:ff9b:1::/48`), 6to4 (`2002::/16`), or deprecated
+/// IPv4-compatible (`::w.x.y.z`, excluding `::` and `::1`) addresses.
+pub(crate) fn embedded_ipv4_from_ipv6(v6: Ipv6Addr) -> Option<Ipv4Addr> {
+    if let Some(v4) = v6.to_ipv4_mapped() {
+        return Some(v4);
+    }
+    match v6.segments() {
+        // RFC 2765 SIIT IPv4-translated: ::ffff:0:w.x.y.z/96
+        [0, 0, 0, 0, 0xffff, 0, hi, lo]
+        // RFC 6052 NAT64 well-known prefix: 64:ff9b::w.x.y.z/96
+        | [0x0064, 0xff9b, 0, 0, 0, 0, hi, lo]
+        // RFC 8215 NAT64 local-use prefix (/96 form): 64:ff9b:1::w.x.y.z
+        | [0x0064, 0xff9b, 0x0001, 0, 0, 0, hi, lo]
+        // RFC 3056 6to4: 2002:wwxx:yyzz::/48
+        | [0x2002, hi, lo, _, _, _, _, _] => {
+            Some(Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo)))
+        }
+        // RFC 6052 Section 2.2 /48 embedding under RFC 8215 64:ff9b:1::/48
+        [0x0064, 0xff9b, 0x0001, s3, s4, s5, _, _] if (s4 & 0xff00) == 0 => {
+            let lo = ((s4 & 0x00ff) << 8) | ((s5 & 0xff00) >> 8);
+            Some(Ipv4Addr::from((u32::from(s3) << 16) | u32::from(lo)))
+        }
+        // Deprecated RFC 4291 IPv4-compatible ::w.x.y.z, excluding :: and ::1
+        [0, 0, 0, 0, 0, 0, hi, lo] if (hi, lo) != (0, 0) && (hi, lo) != (0, 1) => {
+            Some(Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo)))
+        }
+        _ => None,
+    }
+}
+
+fn ipv4_matches_cidr(ip: Ipv4Addr, cidr: &IPAddress) -> bool {
+    if !cidr.is_ipv4() {
+        return false;
+    }
+    let prefix = cidr.prefix.num;
+    if prefix == 0 {
+        return true;
+    }
+    if prefix > 32 {
+        // Fail closed on malformed prefix length.
+        return true;
+    }
+    let bytes = cidr.host_address.to_bytes_be();
+    if bytes.len() > 4 {
+        return true;
+    }
+    let mut buf = [0_u8; 4];
+    buf[4 - bytes.len()..].copy_from_slice(&bytes);
+    let mask = u32::MAX << (32 - prefix);
+    (u32::from(ip) & mask) == (u32::from_be_bytes(buf) & mask)
+}
+
+fn ipv6_matches_cidr(ip: Ipv6Addr, cidr: &IPAddress) -> bool {
+    if !cidr.is_ipv6() {
+        return false;
+    }
+    let prefix = cidr.prefix.num;
+    if prefix == 0 {
+        return true;
+    }
+    if prefix > 128 {
+        // Fail closed on malformed prefix length.
+        return true;
+    }
+    let bytes = cidr.host_address.to_bytes_be();
+    if bytes.len() > 16 {
+        return true;
+    }
+    let mut buf = [0_u8; 16];
+    buf[16 - bytes.len()..].copy_from_slice(&bytes);
+    let mask = u128::MAX << (128 - prefix);
+    (u128::from(ip) & mask) == (u128::from_be_bytes(buf) & mask)
+}
+
+fn ipaddress_to_std_ip(ip: &IPAddress) -> Option<IpAddr> {
+    if ip.is_ipv4() {
+        let bytes = ip.host_address.to_bytes_be();
+        if bytes.len() > 4 {
+            return None;
+        }
+        let mut buf = [0_u8; 4];
+        buf[4 - bytes.len()..].copy_from_slice(&bytes);
+        Some(IpAddr::V4(Ipv4Addr::from(buf)))
+    } else if ip.is_ipv6() {
+        let bytes = ip.host_address.to_bytes_be();
+        if bytes.len() > 16 {
+            return None;
+        }
+        let mut buf = [0_u8; 16];
+        buf[16 - bytes.len()..].copy_from_slice(&bytes);
+        Some(IpAddr::V6(Ipv6Addr::from(buf)))
+    } else {
+        None
+    }
+}
+
+/// Single source-of-truth outbound IP check against a parsed CIDR denylist.
+///
+/// - Preserves explicit empty denylist opt-out (`[]` allows all IPs).
+/// - Fails closed on any unrecognized CIDR family.
+/// - For IPv6 addresses that embed an IPv4 target (IPv4-mapped, NAT64, 6to4, SIIT,
+///   IPv4-compatible), checks BOTH the IPv6 address AND the extracted IPv4 address against `cidrs`;
+///   if either matches, the address is denied.
+pub fn ip_is_allowed_by_cidrs(ip: IpAddr, cidrs: &[IPAddress]) -> bool {
+    if cidrs.is_empty() {
+        return true;
+    }
+    if cidrs.iter().any(|cidr| !cidr.is_ipv4() && !cidr.is_ipv6()) {
+        return false;
+    }
+    match ip {
+        IpAddr::V4(v4) => !cidrs.iter().any(|cidr| ipv4_matches_cidr(v4, cidr)),
+        IpAddr::V6(v6) => {
+            if cidrs.iter().any(|cidr| ipv6_matches_cidr(v6, cidr)) {
+                return false;
+            }
+            if let Some(v4) = embedded_ipv4_from_ipv6(v6)
+                && cidrs.iter().any(|cidr| ipv4_matches_cidr(v4, cidr))
+            {
+                return false;
+            }
+            true
+        }
+    }
+}
+
+pub fn parse_cidr_range_denylist(cidrs: &[String]) -> Result<Vec<IPAddress>, String> {
+    cidrs
+        .iter()
+        .map(IPAddress::parse)
+        .inspect(|cidr| trace!("Denied CIDR range: {cidr:?}"))
+        .collect()
+}
+
 pub fn valid_cidr_range(ip: &IPAddress) -> bool {
-    cidr_range_denylist().iter().all(|cidr| !cidr.includes(ip))
+    let denied = cidr_range_denylist();
+    if denied.is_empty() {
+        return true;
+    }
+    ipaddress_to_std_ip(ip).is_some_and(|std_ip| ip_is_allowed_by_cidrs(std_ip, denied))
 }
 
 pub fn cidr_range_denylist() -> &'static [IPAddress] {
     static CIDR_RANGE_DENYLIST: OnceLock<Vec<IPAddress>> = OnceLock::new();
     CIDR_RANGE_DENYLIST.get_or_init(|| {
         let conf = get();
-        conf.ip_range_denylist
-            .iter()
-            .map(IPAddress::parse)
-            .inspect(|cidr| trace!("Denied CIDR range: {cidr:?}"))
-            .collect::<Result<_, String>>()
-            .expect("invalid CIDR range in config")
+        parse_cidr_range_denylist(&conf.ip_range_denylist).expect("invalid CIDR range in config")
     })
 }
 

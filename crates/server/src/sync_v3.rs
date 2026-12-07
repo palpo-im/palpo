@@ -807,11 +807,21 @@ async fn load_joined_room_with_frames(
         } else if let Some(previous) = since_frame_id
             && previous != current_frame_id
         {
-            let before = state::get_full_state_ids(previous).await?;
-            for (field, event) in state::get_full_state_ids(current_frame_id).await? {
-                if before.get(&field) != Some(&event)
-                    && state::get_field(field).await?.event_ty == StateEventType::RoomMember
+            let before = state::load_frame_info(previous)
+                .await?
+                .pop()
+                .expect("there is always one layer")
+                .full_state;
+            let current = state::load_frame_info(current_frame_id)
+                .await?
+                .pop()
+                .expect("there is always one layer")
+                .full_state;
+            for compressed in current.difference(&before) {
+                if state::get_field(compressed.field_id()).await?.event_ty
+                    == StateEventType::RoomMember
                 {
+                    let (_, event) = compressed.split().await?;
                     collect_membership_change(
                         &timeline::get_pdu(&event).await?,
                         sender_id,
@@ -1055,52 +1065,73 @@ async fn load_joined_room_with_frames(
                 let mut lazy_loaded = HashSet::new();
 
                 if full_state || since_frame_id != current_frame_id {
-                    let current_state_ids = state::get_full_state_ids(current_frame_id).await?;
-                    let since_state_ids = state::get_full_state_ids(since_frame_id).await?;
+                    let curr_full_state = state::load_frame_info(current_frame_id)
+                        .await?
+                        .pop()
+                        .expect("there is always one layer")
+                        .full_state;
+                    let since_full_state = if since_frame_id == current_frame_id {
+                        std::sync::Arc::clone(&curr_full_state)
+                    } else {
+                        state::load_frame_info(since_frame_id)
+                            .await?
+                            .pop()
+                            .expect("there is always one layer")
+                            .full_state
+                    };
 
-                    for (key, id) in current_state_ids {
-                        let changed = since_state_ids.get(&key) != Some(&id);
-                        if full_state || changed {
-                            let pdu = match timeline::get_pdu(&id).await {
-                                Ok(pdu) => pdu,
-                                Err(_) => {
-                                    warn!("pdu in state not found: {}", id);
-                                    continue;
-                                }
-                            };
-                            // Membership drives independent presence/device streams.
-                            // Read its real delta before response filters or limits,
-                            // even if another request already filled the lazy cache.
-                            if changed && pdu.event_ty == TimelineEventType::RoomMember {
-                                collect_membership_change(
-                                    &pdu,
-                                    sender_id,
-                                    joined_users,
-                                    left_users,
-                                )
-                                .await?;
-                            }
-                            if let Some(state_limit) = filter.room.state.limit
-                                && state_events.len() >= state_limit
-                            {
+                    let entries = if full_state {
+                        either::Either::Left(curr_full_state.iter().map(|entry| {
+                            (
+                                entry,
+                                since_frame_id != current_frame_id
+                                    && !since_full_state.contains(entry),
+                            )
+                        }))
+                    } else {
+                        either::Either::Right(
+                            curr_full_state
+                                .difference(&since_full_state)
+                                .map(|entry| (entry, true)),
+                        )
+                    };
+
+                    for (compressed, changed) in entries {
+                        let (_, id) = compressed.split().await?;
+                        let pdu = match timeline::get_pdu(&id).await {
+                            Ok(pdu) => pdu,
+                            Err(_) => {
+                                warn!("pdu in state not found: {}", id);
                                 continue;
                             }
-                            if pdu.event_ty == TimelineEventType::RoomMember {
-                                match UserId::parse(
-                                    pdu.state_key
-                                        .as_ref()
-                                        .expect("state event has state key")
-                                        .clone(),
-                                ) {
-                                    Ok(state_key_user_id) => {
-                                        lazy_loaded.insert(state_key_user_id);
-                                    }
-                                    Err(e) => error!("invalid state key for member event: {}", e),
+                        };
+                        // Membership drives independent presence/device streams.
+                        // Read its real delta before response filters or limits,
+                        // even if another request already filled the lazy cache.
+                        if changed && pdu.event_ty == TimelineEventType::RoomMember {
+                            collect_membership_change(&pdu, sender_id, joined_users, left_users)
+                                .await?;
+                        }
+                        if let Some(state_limit) = filter.room.state.limit
+                            && state_events.len() >= state_limit
+                        {
+                            continue;
+                        }
+                        if pdu.event_ty == TimelineEventType::RoomMember {
+                            match UserId::parse(
+                                pdu.state_key
+                                    .as_ref()
+                                    .expect("state event has state key")
+                                    .clone(),
+                            ) {
+                                Ok(state_key_user_id) => {
+                                    lazy_loaded.insert(state_key_user_id);
                                 }
+                                Err(e) => error!("invalid state key for member event: {}", e),
                             }
-                            if pdu.can_pass_filter(&filter.room.state) {
-                                state_events.push(pdu);
-                            }
+                        }
+                        if pdu.can_pass_filter(&filter.room.state) {
+                            state_events.push(pdu);
                         }
                     }
                 }

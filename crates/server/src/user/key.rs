@@ -313,7 +313,10 @@ pub async fn claim_one_time_keys(
     while let Some((server, response)) = futures.next().await {
         match response {
             Ok(response) => match response.json::<federation::key::ClaimKeysResBody>().await {
-                Ok(keys) => {
+                Ok(mut keys) => {
+                    if filter_federated_claim_response(server, one_time_keys_input, &mut keys) {
+                        failures.insert(server.to_string(), json!({}));
+                    }
                     one_time_keys.extend(keys.one_time_keys);
                 }
                 Err(_e) => {
@@ -329,6 +332,39 @@ pub async fn claim_one_time_keys(
         failures,
         one_time_keys,
     })
+}
+
+/// Remove unrequested or foreign identities from a federated `/user/keys/claim` response.
+/// Returns whether the peer supplied any invalid entries.
+fn filter_federated_claim_response(
+    server: &ServerName,
+    requested: &BTreeMap<OwnedUserId, BTreeMap<OwnedDeviceId, DeviceKeyAlgorithm>>,
+    response: &mut federation::key::ClaimKeysResBody,
+) -> bool {
+    let mut invalid = false;
+    response.one_time_keys.retain(|user_id, devices| {
+        let Some(requested_devices) = requested
+            .get(user_id)
+            .filter(|_| user_id.server_name() == server)
+        else {
+            invalid = true;
+            return false;
+        };
+        devices.retain(|device_id, keys| {
+            let Some(requested_algorithm) = requested_devices.get(device_id) else {
+                invalid = true;
+                return false;
+            };
+            keys.retain(|key_id, _| {
+                let valid = key_id.algorithm() == *requested_algorithm;
+                invalid |= !valid;
+                valid
+            });
+            !keys.is_empty()
+        });
+        !devices.is_empty()
+    });
+    invalid
 }
 
 pub async fn get_master_key(user_id: &UserId) -> AppResult<Option<CrossSigningKey>> {
@@ -927,6 +963,69 @@ mod federated_response_tests {
             1
         );
         assert!(!filter_federated_key_response(
+            &server,
+            &requested,
+            &mut response
+        ));
+    }
+
+    #[test]
+    fn filters_federated_claimed_one_time_keys_to_requested_server_devices_and_algorithms() {
+        let server = ServerName::parse("remote.example").unwrap();
+        let alice = UserId::parse("@alice:remote.example").unwrap();
+        let requested = BTreeMap::from([(
+            alice.clone(),
+            BTreeMap::from([("DEV_OK".into(), DeviceKeyAlgorithm::SignedCurve25519)]),
+        )]);
+        let mut response: federation::key::ClaimKeysResBody = serde_json::from_value(json!({
+            "one_time_keys": {
+                "@alice:remote.example": {
+                    "DEV_OK": {
+                        "signed_curve25519:valid": {
+                            "key": "dmFsaWQ",
+                            "signatures": {}
+                        },
+                        "ed25519:wrong_alg": "d3Jvbmc"
+                    },
+                    "DEV_UNREQUESTED": {
+                        "signed_curve25519:extra": {
+                            "key": "ZXh0cmE",
+                            "signatures": {}
+                        }
+                    }
+                },
+                "@unrequested:remote.example": {
+                    "DEV_OK": {
+                        "signed_curve25519:other": {
+                            "key": "b3RoZXI",
+                            "signatures": {}
+                        }
+                    }
+                },
+                "@victim:local.example": {
+                    "LOCAL_DEV": {
+                        "signed_curve25519:spoofed": {
+                            "key": "c3Bvb2ZlZA",
+                            "signatures": {}
+                        }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+
+        assert!(filter_federated_claim_response(
+            &server,
+            &requested,
+            &mut response
+        ));
+        assert_eq!(response.one_time_keys.len(), 1);
+        let devices = &response.one_time_keys[&alice];
+        assert_eq!(devices.len(), 1);
+        let keys = &devices[&OwnedDeviceId::from("DEV_OK")];
+        assert_eq!(keys.len(), 1);
+        assert!(keys.contains_key(&DeviceKeyId::parse("signed_curve25519:valid").unwrap()));
+        assert!(!filter_federated_claim_response(
             &server,
             &requested,
             &mut response

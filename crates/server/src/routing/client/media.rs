@@ -8,13 +8,17 @@ mod upload_tests;
 mod thumbnail_response_tests;
 
 #[cfg(test)]
+#[path = "media_rate_streaming_review_tests.rs"]
+mod media_rate_streaming_review_tests;
+
+#[cfg(test)]
 use diesel::prelude::*;
 #[cfg(test)]
 use horme::{OptionalExtension as _, RunQueryDsl};
 use mime::Mime;
 use reqwest::Url;
 use salvo::http::ResBody;
-use salvo::http::header::CONTENT_TYPE;
+use salvo::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use salvo::prelude::*;
 use uuid::Uuid;
 
@@ -38,6 +42,7 @@ pub fn self_auth_router() -> Router {
         .push(
             Router::with_path("download/{server_name}/{media_id}")
                 .hoop(hoops::auth_by_access_token_or_signatures)
+                .hoop(hoops::limit_rate)
                 .get(get_content)
                 .push(Router::with_path("{filename}").get(get_content_with_filename)),
         )
@@ -48,6 +53,56 @@ pub fn self_auth_router() -> Router {
                 .push(Router::with_path("preview_url").get(preview_url))
                 .push(Router::with_path("thumbnail/{server_name}/{media_id}").get(get_thumbnail)),
         )
+}
+
+const STREAM_CHUNK_SIZE: usize = 64 * 1024;
+
+/// Stream a stored media or thumbnail object in bounded chunks rather than
+/// buffering the whole object into a `Vec<u8>`.
+async fn stream_stored_media(
+    key: &str,
+    content_type: &str,
+    filename: Option<&str>,
+    cross_origin_resource_policy: bool,
+    res: &mut Response,
+) -> AppResult<bool> {
+    // Proxy S3 reads too: redirect headers cannot constrain the object's response.
+    let stat = match storage::operator().stat(key).await {
+        Ok(stat) => stat,
+        Err(e) if e.kind() == opendal::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    let content_length = stat.content_length();
+    if content_length == 0 {
+        if cross_origin_resource_policy {
+            res.add_header("Cross-Origin-Resource-Policy", "cross-origin", true)?;
+        }
+        apply_download_headers(res, content_type, filename)?;
+        res.add_header(CONTENT_LENGTH, "0", true)?;
+        res.body = ResBody::Once(bytes::Bytes::new());
+        return Ok(true);
+    }
+    let reader = match storage::operator()
+        .reader_with(key)
+        .chunk(STREAM_CHUNK_SIZE)
+        .await
+    {
+        Ok(reader) => reader,
+        Err(e) if e.kind() == opendal::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    let stream = match reader.into_bytes_stream(0..content_length).await {
+        Ok(stream) => stream,
+        Err(e) if e.kind() == opendal::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    if cross_origin_resource_policy {
+        res.add_header("Cross-Origin-Resource-Policy", "cross-origin", true)?;
+    }
+    apply_download_headers(res, content_type, filename)?;
+    res.add_header(CONTENT_LENGTH, content_length.to_string(), true)?;
+    res.stream(stream);
+    Ok(true)
 }
 
 /// #GET /_matrix/media/r0/download/{server_name}/{media_id}
@@ -76,11 +131,15 @@ pub async fn get_content(
             });
 
         let key = media_storage_key(&args.server_name, &args.media_id);
-        if storage::exists(&key).await? {
-            // Proxy S3 reads too: redirect headers cannot constrain the object's response.
-            let data = storage::read(&key).await?;
-            apply_download_headers(res, content_type.as_ref(), metadata.file_name.as_deref())?;
-            res.body = ResBody::Once(data.into());
+        if stream_stored_media(
+            &key,
+            content_type.as_ref(),
+            metadata.file_name.as_deref(),
+            false,
+            res,
+        )
+        .await?
+        {
             Ok(())
         } else {
             Err(MatrixError::not_yet_uploaded("Media has not been uploaded yet").into())
@@ -116,11 +175,7 @@ pub async fn get_content_with_filename(
                 .to_string()
         };
         let key = media_storage_key(&args.server_name, &args.media_id);
-        if storage::exists(&key).await? {
-            // Proxy S3 reads too: redirect headers cannot constrain the object's response.
-            let data = storage::read(&key).await?;
-            apply_download_headers(res, &content_type, Some(&args.filename))?;
-            res.body = ResBody::Once(data.into());
+        if stream_stored_media(&key, &content_type, Some(&args.filename), false, res).await? {
             return Ok(());
         }
     }
@@ -364,15 +419,13 @@ pub async fn get_thumbnail(
             id, content_type, ..
         })) => {
             let key = thumbnail_storage_key(&args.server_name, &args.media_id, id);
-            // Proxy S3 reads too: redirect headers cannot constrain the object's response.
-            let data = storage::read(&key).await?;
             let ct = content_type
                 .as_deref()
                 .unwrap_or("application/octet-stream");
-            res.add_header("Cross-Origin-Resource-Policy", "cross-origin", true)?;
-            apply_download_headers(res, ct, None)?;
-            res.body = ResBody::Once(data.into());
-            return Ok(());
+            if stream_stored_media(&key, ct, None, true, res).await? {
+                return Ok(());
+            }
+            return Err(MatrixError::not_found("Media not found.").into());
         }
         Err(e) => {
             tracing::error!(error = ?e, "get_thumbnail error");
@@ -389,13 +442,13 @@ pub async fn get_thumbnail(
     }) = crate::media::cached_thumbnail(&args.server_name, &args.media_id, width, height).await?
     {
         let key = thumbnail_storage_key(&args.server_name, &args.media_id, id);
-        let data = storage::read(&key).await?;
         let ct = content_type
             .as_deref()
             .unwrap_or("application/octet-stream");
-        apply_download_headers(res, ct, None)?;
-        res.body = ResBody::Once(data.into());
-        Ok(())
+        if stream_stored_media(&key, ct, None, false, res).await? {
+            return Ok(());
+        }
+        Err(MatrixError::not_found("Media not found.").into())
     } else if let Ok(Some(DbMetadata {
         disposition_type: _,
         content_type,
@@ -412,7 +465,7 @@ pub async fn get_thumbnail(
             crate::media::thumbnail::render_stored(&image_key, width, height, crop).await?;
         if let Some(thumbnail_bytes) = thumbnail_bytes {
             // Save thumbnail in database so we don't have to generate it again next time
-            let thumbnail_id = crate::media::publish_thumbnail(
+            let _thumbnail_id = crate::media::publish_thumbnail(
                 NewDbThumbnail {
                     media_id: args.media_id.clone(),
                     origin_server: args.server_name.clone(),
@@ -428,11 +481,10 @@ pub async fn get_thumbnail(
             )
             .await?;
 
-            // Return the newly generated thumbnail
-            let key = thumbnail_storage_key(&args.server_name, &args.media_id, thumbnail_id);
-            let data = storage::read(&key).await?;
+            // Return the newly generated thumbnail without re-reading storage
             apply_download_headers(res, "image/png", None)?;
-            res.body = ResBody::Once(data.into());
+            res.add_header(CONTENT_LENGTH, thumbnail_bytes.len().to_string(), true)?;
+            res.body = ResBody::Once(thumbnail_bytes.into());
             Ok(())
         } else {
             // Couldn't parse file to generate thumbnail, send original

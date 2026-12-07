@@ -1,6 +1,8 @@
 //! Local MSC1763 content retention, with permanent expiry and preserved event graphs.
+use std::collections::{HashMap, HashSet};
+
 use diesel::prelude::*;
-use horme::{OptionalExtension as _, RunQueryDsl};
+use horme::RunQueryDsl;
 use serde_json::Value;
 
 use crate::core::events::room::retention::RoomRetentionEventContent as Policy;
@@ -234,31 +236,134 @@ pub async fn sweep() -> AppResult<()> {
     if !enabled() {
         return Ok(());
     }
-    let mut cursor = 0i64;
+
+    let now = UnixMillis::now().get();
+    let conf = &config::get().retention;
+    let default_cutoff = conf
+        .policies
+        .get("*")
+        .and_then(|policy| policy.max_lifetime)
+        .and_then(|lifetime| now.checked_sub(lifetime));
+
+    // Only rooms explicitly listed in `retention.policies` or holding an
+    // `org.matrix.msc1763.retention` state event can diverge from `*`.
+    let mut explicit_rooms: HashSet<OwnedRoomId> = conf
+        .policies
+        .keys()
+        .filter(|key| key.as_str() != "*")
+        .filter_map(|key| OwnedRoomId::try_from(key.as_str()).ok())
+        .collect();
+    let state_rooms: Vec<OwnedRoomId> = events::table
+        .filter(events::ty.eq(EVENT_TYPE))
+        .filter(events::state_key.eq(""))
+        .select(events::room_id)
+        .distinct()
+        .load(&mut crate::data::db())
+        .await?;
+    explicit_rooms.extend(state_rooms);
+
+    let mut explicit_cutoffs: HashMap<OwnedRoomId, Option<u64>> =
+        HashMap::with_capacity(explicit_rooms.len());
+    for room_id in explicit_rooms {
+        let cutoff = effective_policy(&room_id)
+            .await?
+            .max_lifetime
+            .and_then(|lifetime| now.checked_sub(lifetime));
+        explicit_cutoffs.insert(room_id, cutoff);
+    }
+
+    let Some(max_cutoff) = default_cutoff
+        .into_iter()
+        .chain(explicit_cutoffs.values().copied().flatten())
+        .max()
+    else {
+        return Ok(());
+    };
+    let sql_max_cutoff = UnixMillis(max_cutoff.min(i64::MAX as u64));
+
+    let active_only_rooms: Option<Vec<String>> = if default_cutoff.is_none() {
+        let rooms: Vec<String> = explicit_cutoffs
+            .iter()
+            .filter_map(|(room_id, cutoff)| cutoff.map(|_| room_id.to_string()))
+            .collect();
+        if rooms.is_empty() {
+            return Ok(());
+        }
+        Some(rooms)
+    } else {
+        None
+    };
+    let inactive_rooms: Vec<String> = if default_cutoff.is_some() {
+        explicit_cutoffs
+            .iter()
+            .filter_map(|(room_id, cutoff)| cutoff.is_none().then(|| room_id.to_string()))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let mut cursor = i64::MIN;
     loop {
-        let batch = events::table
+        let mut query = events::table
             .filter(events::state_key.is_null())
             .filter(events::sn.gt(cursor))
+            .filter(events::origin_server_ts.le(sql_max_cutoff))
+            .filter(diesel::dsl::sql::<diesel::sql_types::Bool>(
+                "NOT EXISTS (SELECT 1 FROM event_retention_expired WHERE event_retention_expired.event_id = events.id)",
+            ))
+            .filter(diesel::dsl::sql::<diesel::sql_types::Bool>(
+                "NOT EXISTS (SELECT 1 FROM event_forward_extremities WHERE event_forward_extremities.room_id = events.room_id AND event_forward_extremities.event_id = events.id)",
+            ))
+            .into_boxed();
+        if let Some(rooms) = &active_only_rooms {
+            query = query.filter(events::room_id.eq_any(rooms));
+        } else if !inactive_rooms.is_empty() {
+            query = query.filter(diesel::dsl::not(events::room_id.eq_any(&inactive_rooms)));
+        }
+
+        let batch = query
             .order(events::sn.asc())
             .limit(200)
-            .select((events::id, events::room_id, events::sn))
-            .load::<(OwnedEventId, OwnedRoomId, i64)>(&mut crate::data::db())
+            .select((
+                events::id,
+                events::room_id,
+                events::sn,
+                events::origin_server_ts,
+            ))
+            .load::<(OwnedEventId, OwnedRoomId, i64, UnixMillis)>(&mut crate::data::db())
             .await?;
         if batch.is_empty() {
             break;
         }
-        for (event_id, room_id, sn) in batch {
+
+        let mut eligible_ids = Vec::with_capacity(batch.len());
+        let mut eligible_events = Vec::with_capacity(batch.len());
+        for (event_id, room_id, sn, origin_server_ts) in batch {
             cursor = sn;
-            let json = event_datas::table
-                .find(&event_id)
-                .select(event_datas::json_data)
-                .first::<Value>(&mut crate::data::db())
-                .await
-                .optional()?;
-            if let Some(mut json) = json
-                && let Err(error) = sanitize_json(&event_id, &room_id, &mut json).await
-            {
-                tracing::error!(?error, %event_id, "message retention could not purge event; will retry");
+            let room_cutoff = explicit_cutoffs
+                .get(&room_id)
+                .copied()
+                .unwrap_or(default_cutoff);
+            if room_cutoff.is_some_and(|cutoff| origin_server_ts.get() <= cutoff) {
+                eligible_ids.push(event_id.clone());
+                eligible_events.push((event_id, room_id));
+            }
+        }
+
+        if !eligible_ids.is_empty() {
+            let mut payloads: HashMap<OwnedEventId, Value> = event_datas::table
+                .filter(event_datas::event_id.eq_any(&eligible_ids))
+                .select((event_datas::event_id, event_datas::json_data))
+                .load::<(OwnedEventId, Value)>(&mut crate::data::db())
+                .await?
+                .into_iter()
+                .collect();
+            for (event_id, room_id) in eligible_events {
+                if let Some(mut json) = payloads.remove(&event_id)
+                    && let Err(error) = sanitize_json(&event_id, &room_id, &mut json).await
+                {
+                    tracing::error!(?error, %event_id, "message retention could not purge event; will retry");
+                }
             }
         }
         tokio::task::yield_now().await;
@@ -269,6 +374,7 @@ pub async fn sweep() -> AppResult<()> {
 pub fn start() {
     tokio::spawn(async {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             interval.tick().await;
             if let Err(error) = sweep().await {

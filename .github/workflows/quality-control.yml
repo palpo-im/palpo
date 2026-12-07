@@ -42,7 +42,7 @@ jobs:
       - name: Publication ref guard regressions
         run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .github/scripts -p 'test_check_publish_ref.py'
       - name: Typos check with custom config file
-        uses: crate-ci/typos@v1.52.2
+        uses: crate-ci/typos@v1.53.0
 
   deny:
     name: Cargo deny
@@ -203,6 +203,7 @@ jobs:
             sync_v3::resource_review_tests::review_sync_batches_frames_and_skips_empty_event_sections
             media::preview::delegation::tests::review_appservice_previews_opt_in_policy_and_failures
             media::preview::delegation::tests::review_appservice_previews_disabled_uses_local_cache
+            routing::client::room::room_upgrade_review_tests::review_room_upgrade_preserves_new_power_levels_blocks_orphans_and_v11_create
             room::auth_chain::federation_access_tests::review_federation_event_reads_bind_rooms_before_auth_cache
             sync_v3::account_data_publication_tests::review_account_data_publication_fences_sync_and_releases_failures
             federation::error_response_tests::review_federation_error_transport_is_bounded
@@ -216,6 +217,7 @@ jobs:
             delayed_event::deactivation_tests::scheduling_races_deactivation
             delayed_event::deactivation_tests::interrupted_dispatch_preserves_delivery
             routing::client::oidc::tests::review_security_receipts_sessions_and_oidc_bindings
+            routing::federation::user::review_tests::review_federation_keys_reject_relay_spoofing_and_client_panics
             sync_v3::resource_review_tests::review_live_promotion_and_purge_share_fence_and_atomic_tips
             sync_v3::resource_review_tests::review_filtered_room_skips_payloads_and_keeps_independent_membership
             sync_v3::resource_review_tests::review_sync_notification_queries_follow_emitted_fields
@@ -224,6 +226,7 @@ jobs:
             concurrency_review_tests::review_purge_preserves_tips_and_resumes_committed_batches
             concurrency_review_tests::review_receipt_latest_projection_retains_log_and_threads
             watcher::review_tests::review_watch_receipts_presence_and_pre_response_baseline
+            watcher::shutdown_and_index_review_tests::review_sync_timeout_rotate_sn_indexes_and_incremental_state_diff
             routing::admin::contract_tests::review_admin_operations_report_committed_results_and_failures
             sync_v3::to_device_batch_tests::to_device_batches_retry_and_ack_without_skipping_backlog
             routing::client::room::state::state_snapshot_tests::review_state_gets_share_departure_snapshot_and_rejoin_boundary
@@ -257,12 +260,15 @@ jobs:
             routing::capability_contract_tests::review_thirdparty_queries_track_live_appservice_disable
             routing::thirdparty_peer_tests::review_thirdparty_queries_isolate_failed_peers_and_preserve_instances
             sync_v3::protocol_contract_tests::review_protocol_openid_full_state_filters_and_leave_retry
+            room::state::auth_batch_review_tests::review_compressed_state_auth_lookup_frame_batch_and_indexes
             routing::federation::tests::review_onbind_respects_disabled_federation
             media::preview::resource_tests::review_preview_requests_reclaim_failed_urls_and_deduplicate
             routing::client::profile_query::tests::review_batch_profiles_known_local_data_and_validation
             routing::client::profile_query::tests::review_batch_profiles_disabled
             routing::client::profile_query::tests::review_batch_profiles_rate_limit
+            routing::client::media::media_rate_streaming_review_tests::review_get_rate_limits_ipv6_streaming_media_and_preview_single_fetch
             routing::client::room::receipt::review_tests::review_receipts_preserve_notifications_scopes_and_authorization
+            routing::client::room::event::redaction_review_tests::review_redactions_enforce_permissions_room_bounds_v11_and_threads
             routing::federation::event::review_tests::review_missing_events_deduplicates_dag_and_honors_depth
             room::push_action::tests::review_push_actions_are_atomic_idempotent_and_receipt_serialized
             sending::push_authorization_tests::http_push_authorization_tracks_membership_and_current_invitation
@@ -275,6 +281,7 @@ jobs:
             sync_v5::invitation_tests::review_invitation_names_room_members_when_configured
             routing::admin::user_admin::list_tests::review_admin_list_deactivation_contract_and_clamped_pagination
             user::profile::tests::review_profile_writes_propagate_across_routes_and_retry_partial_rooms
+            sync_v5::typing_batch_review_tests::review_sliding_typing_batches_queries_without_read_deletes
           )
           # The shared PostgreSQL batch selects this substring, including in
           # module names. Global-owning cases must never enter that process.
@@ -290,7 +297,7 @@ jobs:
             cargo test --locked -p palpo --lib "${features[@]}" --no-run
             # These resource lifecycle cases need no database and must also run
             # with default features (the workspace suite uses all features).
-            for module in federation::error_response_tests::review_federation_error_ media::remote::download_budget_tests:: media::preview::resource_tests::review_preview_ hoops::rate_limit_tests::review_rate_limit_ readiness::tests::review_readiness_; do
+            for module in federation::error_response_tests::review_federation_error_ media::remote::download_budget_tests:: media::preview::resource_tests::review_preview_ hoops::rate_limit_tests::review_rate_limit_ readiness::tests::review_readiness_ sending::resolver::tests::review_outbound_; do
               cargo test --locked -p palpo --lib "${features[@]}" "$module"
             done
             index=0
