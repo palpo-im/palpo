@@ -787,10 +787,27 @@ pub async fn get_full_state_ids(frame_id: i64) -> AppResult<IndexMap<i64, OwnedE
         .pop()
         .expect("there is always one layer")
         .full_state;
-    let mut map = IndexMap::new();
-    for compressed in full_state.iter() {
-        let splited = compressed.split().await?;
-        map.insert(splited.0, splited.1);
+    let mut map = IndexMap::with_capacity(full_state.len());
+    let mut events = full_state.iter();
+    loop {
+        let batch: Vec<_> = events.by_ref().take(512).collect();
+        if batch.is_empty() {
+            break;
+        }
+        let ids: HashMap<_, _> = event_points::table
+            .filter(event_points::event_sn.eq_any(batch.iter().map(|event| event.event_sn())))
+            .select((event_points::event_sn, event_points::event_id))
+            .load::<(Seqnum, OwnedEventId)>(&mut crate::data::db())
+            .await?
+            .into_iter()
+            .collect();
+        // SQL does not order an IN query. Preserve frame order and fail on a missing point.
+        for event in batch {
+            let id = ids
+                .get(&event.event_sn())
+                .ok_or(diesel::result::Error::NotFound)?;
+            map.insert(event.field_id(), id.clone());
+        }
     }
     Ok(map)
 }

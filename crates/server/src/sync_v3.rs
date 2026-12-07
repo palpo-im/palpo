@@ -968,16 +968,16 @@ async fn load_joined_room_with_frames(
                 // Probably since = 0, we will do an initial sync
                 let (joined_member_count, invited_member_count, heroes) =
                     calculate_counts().await?;
-                let current_state_ids = state::get_full_state_ids(if full_state {
+                let response_frame = if full_state {
                     current_frame_id
                 } else {
                     since_frame_id.unwrap_or(current_frame_id)
-                })
-                .await?;
+                };
+                let current_state_ids = state::get_full_state_ids(response_frame).await?;
                 let mut state_events = Vec::new();
                 let mut lazy_loaded = HashSet::new();
 
-                for (state_key_id, event_id) in current_state_ids {
+                for (state_key_id, event_id) in &current_state_ids {
                     if let Some(state_limit) = filter.room.state.limit
                         && state_events.len() >= state_limit
                     {
@@ -987,16 +987,15 @@ async fn load_joined_room_with_frames(
                         event_ty,
                         state_key,
                         ..
-                    } = state::get_field(state_key_id).await?;
+                    } = state::get_field(*state_key_id).await?;
 
                     // skip room name type is just for pass TestSyncOmitsStateChangeOnFilteredEvents
                     // test
-                    if timeline_pdu_ids.contains(&event_id) && event_ty != StateEventType::RoomName
-                    {
+                    if timeline_pdu_ids.contains(event_id) && event_ty != StateEventType::RoomName {
                         continue;
                     }
                     if event_ty != StateEventType::RoomMember {
-                        let Ok(pdu) = timeline::get_pdu(&event_id).await else {
+                        let Ok(pdu) = timeline::get_pdu(event_id).await else {
                             warn!(
                                 "pdu in state not found: {} event_type: {}",
                                 event_id, event_ty
@@ -1012,7 +1011,7 @@ async fn load_joined_room_with_frames(
                     // TODO: Delete the following line when this is resolved: https://github.com/vector-im/element-web/issues/22565
                     || *sender_id == state_key
                     {
-                        let Ok(pdu) = timeline::get_pdu(&event_id).await else {
+                        let Ok(pdu) = timeline::get_pdu(event_id).await else {
                             warn!(
                                 "pdu in state not found: {} state_key: {}",
                                 event_id, state_key
@@ -1043,15 +1042,11 @@ async fn load_joined_room_with_frames(
                     .await;
                 }
 
-                // && encrypted_room || new_encrypted_room {
-                // If the user is in a new encrypted room, give them all joined users
-                joined_users.extend(joined_users_at_frame(current_frame_id).await?);
-                // .into_iter()
-                // .filter(|user_id| {
-                //     // Don't send key updates from the sender to the sender
-                //     sender_id != user_id
-                // })
-                // .collect();
+                if response_frame == current_frame_id {
+                    joined_users.extend(joined_users_from_state(&current_state_ids).await?);
+                } else {
+                    joined_users.extend(joined_users_at_frame(current_frame_id).await?);
+                }
                 (
                     heroes,
                     joined_member_count,
@@ -1374,13 +1369,19 @@ pub(crate) async fn captured_sync_frame(room_id: &RoomId, until: Seqnum) -> AppR
 /// leaves. The captured state frame retains both the members present then and
 /// the absence of members whose joins fall outside this response window.
 async fn joined_users_at_frame(frame_id: i64) -> AppResult<HashSet<OwnedUserId>> {
+    joined_users_from_state(&state::get_full_state_ids(frame_id).await?).await
+}
+
+async fn joined_users_from_state(
+    state_ids: &IndexMap<i64, OwnedEventId>,
+) -> AppResult<HashSet<OwnedUserId>> {
     let mut users = HashSet::new();
-    for (field_id, event_id) in state::get_full_state_ids(frame_id).await? {
-        let field = state::get_field(field_id).await?;
+    for (field_id, event_id) in state_ids {
+        let field = state::get_field(*field_id).await?;
         if field.event_ty != StateEventType::RoomMember {
             continue;
         }
-        let pdu = timeline::get_pdu(&event_id).await?;
+        let pdu = timeline::get_pdu(event_id).await?;
         if pdu.get_content::<RoomMemberEventContent>()?.membership == MembershipState::Join {
             let user = UserId::parse(&field.state_key)
                 .map_err(|_| AppError::public("invalid UserId in member pdu"))?;
