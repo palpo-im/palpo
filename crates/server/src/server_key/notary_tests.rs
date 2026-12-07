@@ -69,7 +69,7 @@ impl Drop for RunningPeer {
 }
 
 async fn peer() -> (String, Peer, RunningPeer) {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let acceptor = TcpListener::new("127.0.0.1:0")
         .rustls(RustlsConfig::new(
             Keycert::new().cert(tls_fixture::CERT).key(tls_fixture::KEY),
