@@ -1142,17 +1142,25 @@ mod tests {
         let tls_addr = tls_listener.local_addr().unwrap();
         let sni_server = tokio::spawn(async move {
             let (mut socket, _) = tls_listener.accept().await.unwrap();
-            let mut buf = [0_u8; 1024];
-            let n = socket.read(&mut buf).await.unwrap();
-            assert!(n > 5, "expected TLS ClientHello bytes");
-            assert_eq!(buf[0], 0x16, "expected TLS Handshake record");
-            assert_eq!(buf[5], 0x01, "expected TLS ClientHello message");
-            assert!(
-                buf[..n]
-                    .windows(LIVE_SNI_HOST.len())
-                    .any(|w| w == LIVE_SNI_HOST.as_bytes()),
-                "TLS ClientHello must carry SNI = {LIVE_SNI_HOST}"
-            );
+            // ClientHello can span TCP reads and TLS records, especially with
+            // post-quantum key shares. Parse it instead of scanning one read.
+            tokio::time::timeout(Duration::from_secs(3), async {
+                let mut acceptor = rustls::server::Acceptor::default();
+                let mut buf = [0_u8; 4096];
+                loop {
+                    let n = socket.read(&mut buf).await.unwrap();
+                    assert!(n > 0, "connection closed before TLS ClientHello");
+                    acceptor
+                        .read_tls(&mut std::io::Cursor::new(&buf[..n]))
+                        .unwrap();
+                    if let Some(accepted) = acceptor.accept().unwrap() {
+                        assert_eq!(accepted.client_hello().server_name(), Some(LIVE_SNI_HOST));
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("TLS ClientHello must arrive before the deadline");
         });
 
         {

@@ -1,5 +1,5 @@
 use std::collections::{BTreeSet, HashMap};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -201,6 +201,20 @@ impl RateLimiter {
     }
 }
 
+pub(crate) fn rate_limit_ip_key(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                v4.to_string()
+            } else {
+                let [a, b, c, d, ..] = v6.segments();
+                format!("{}/64", Ipv6Addr::new(a, b, c, d, 0, 0, 0, 0))
+            }
+        }
+    }
+}
+
 fn extract_ip(req: &Request) -> Option<String> {
     let peer = match req.remote_addr() {
         salvo::conn::SocketAddr::IPv4(a) => IpAddr::V4(*a.ip()),
@@ -211,7 +225,11 @@ fn extract_ip(req: &Request) -> Option<String> {
         .headers()
         .get("x-forwarded-for")
         .and_then(|v| v.to_str().ok());
-    Some(client_ip(peer, forwarded, &crate::config::get().trusted_proxies).to_string())
+    Some(rate_limit_ip_key(client_ip(
+        peer,
+        forwarded,
+        &crate::config::get().trusted_proxies,
+    )))
 }
 
 fn client_ip(peer: IpAddr, forwarded: Option<&str>, trusted_proxies: &[String]) -> IpAddr {
@@ -232,12 +250,30 @@ fn client_ip(peer: IpAddr, forwarded: Option<&str>, trusted_proxies: &[String]) 
 }
 
 fn is_trusted_proxy(ip: IpAddr, trusted_proxies: &[String]) -> bool {
-    let Ok(ip) = ipaddress::IPAddress::parse(ip.to_string()) else {
-        return false;
-    };
-    trusted_proxies
+    let cidrs: Vec<ipaddress::IPAddress> = trusted_proxies
         .iter()
-        .any(|cidr| ipaddress::IPAddress::parse(cidr).is_ok_and(|network| network.includes(&ip)))
+        .filter_map(|cidr| ipaddress::IPAddress::parse(cidr).ok())
+        .filter(|cidr| {
+            (cidr.is_ipv4() && cidr.prefix.num <= 32) || (cidr.is_ipv6() && cidr.prefix.num <= 128)
+        })
+        .collect();
+    if cidrs.is_empty() {
+        return false;
+    }
+    match ip {
+        IpAddr::V4(v4) => {
+            !crate::config::ip_is_allowed_by_cidrs(IpAddr::V6(v4.to_ipv6_mapped()), &cidrs)
+        }
+        IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some() => {
+            !crate::config::ip_is_allowed_by_cidrs(IpAddr::V6(v6), &cidrs)
+        }
+        IpAddr::V6(v6) => {
+            let v6_cidrs: Vec<ipaddress::IPAddress> =
+                cidrs.into_iter().filter(|cidr| cidr.is_ipv6()).collect();
+            !v6_cidrs.is_empty()
+                && !crate::config::ip_is_allowed_by_cidrs(IpAddr::V6(v6), &v6_cidrs)
+        }
+    }
 }
 
 static LOGIN_LIMITER: LazyLock<RateLimiter> = LazyLock::new(RateLimiter::new);
@@ -249,6 +285,7 @@ static REGISTRATION_AVAILABLE_LIMITER: LazyLock<RateLimiter> = LazyLock::new(Rat
 static REGISTRATION_TOKEN_LIMITER: LazyLock<RateLimiter> = LazyLock::new(RateLimiter::new);
 static PASSWORD_LIMITER: LazyLock<RateLimiter> = LazyLock::new(RateLimiter::new);
 static MESSAGE_LIMITER: LazyLock<RateLimiter> = LazyLock::new(RateLimiter::new);
+static READ_LIMITER: LazyLock<RateLimiter> = LazyLock::new(RateLimiter::new);
 static USER_DIRECTORY_LIMITER: LazyLock<RateLimiter> = LazyLock::new(RateLimiter::new);
 
 pub fn check_login_rate(req: &Request) -> AppResult<()> {
@@ -332,14 +369,39 @@ pub async fn limit_stripped_state(req: &mut Request) -> AppResult<()> {
     LIMITER.check(&ip, &crate::config::get().rc_message)
 }
 
-/// General rate limiter for authenticated API endpoints.
+/// General rate limiter for API endpoints.
 #[handler]
 pub async fn limit_rate(req: &mut Request, depot: &mut Depot) -> AppResult<()> {
-    if req.method().is_safe() {
+    if matches!(
+        *req.method(),
+        salvo::http::Method::HEAD | salvo::http::Method::OPTIONS | salvo::http::Method::TRACE
+    ) {
         return Ok(());
     }
-    let user_id = depot.authed_info()?.user_id().to_string();
-    MESSAGE_LIMITER.check(&user_id, &crate::config::get().rc_message)?;
+    if *req.method() == salvo::http::Method::GET {
+        let key = depot
+            .authed_info()
+            .ok()
+            .map(|authed| format!("u:{}", authed.user_id()))
+            .or_else(|| depot.origin().ok().map(|origin| format!("s:{origin}")))
+            .or_else(|| extract_ip(req).map(|ip| format!("ip:{ip}")));
+        if let Some(key) = key {
+            READ_LIMITER.check(&key, &crate::config::get().rc_read)?;
+        }
+        return Ok(());
+    }
+    if let Ok(authed) = depot.authed_info() {
+        let user_id = authed.user_id().to_string();
+        MESSAGE_LIMITER.check(&user_id, &crate::config::get().rc_message)?;
+    } else if let Ok(origin) = depot.origin() {
+        let key = format!("s:{origin}");
+        MESSAGE_LIMITER.check(&key, &crate::config::get().rc_message)?;
+    } else if let Some(ip) = extract_ip(req) {
+        let key = format!("ip:{ip}");
+        MESSAGE_LIMITER.check(&key, &crate::config::get().rc_message)?;
+    } else {
+        depot.authed_info()?;
+    }
     Ok(())
 }
 
@@ -493,6 +555,69 @@ mod rate_limit_tests {
         let state = limiter.buckets.lock().unwrap();
         assert_eq!(state.buckets.len(), 1);
         assert_eq!(state.expiry.len(), 1);
+    }
+
+    #[test]
+    fn review_rate_limit_ipv6_prefix_bucketing_and_ipv4_mapped_canonicalization() {
+        let v4: IpAddr = "198.51.100.7".parse().unwrap();
+        let v4_mapped: IpAddr = "::ffff:198.51.100.7".parse().unwrap();
+        assert_eq!(super::rate_limit_ip_key(v4), "198.51.100.7");
+        assert_eq!(super::rate_limit_ip_key(v4_mapped), "198.51.100.7");
+
+        let limiter = RateLimiter::with_capacity(4);
+        let config = RateLimitConfig {
+            per_second: 0.001,
+            burst: 2,
+        };
+        assert!(
+            limiter
+                .check(&super::rate_limit_ip_key(v4), &config)
+                .is_ok()
+        );
+        assert!(
+            limiter
+                .check(&super::rate_limit_ip_key(v4_mapped), &config)
+                .is_ok()
+        );
+        assert!(
+            limiter
+                .check(&super::rate_limit_ip_key(v4), &config)
+                .is_err()
+        );
+
+        for host in 1..=1_000u16 {
+            let rotated: IpAddr = format!("2001:db8:abcd:1234::{host:x}").parse().unwrap();
+            let key = super::rate_limit_ip_key(rotated);
+            assert_eq!(key, "2001:db8:abcd:1234::/64");
+            let res = limiter.check(&key, &config);
+            if host <= 2 {
+                assert!(res.is_ok());
+            } else {
+                assert!(res.is_err());
+            }
+        }
+        let other_subnet: IpAddr = "2001:db8:abcd:1235::1".parse().unwrap();
+        assert_eq!(
+            super::rate_limit_ip_key(other_subnet),
+            "2001:db8:abcd:1235::/64"
+        );
+        assert!(
+            limiter
+                .check(&super::rate_limit_ip_key(other_subnet), &config)
+                .is_ok()
+        );
+
+        let proxies = vec!["172.16.0.0/12".to_owned(), "fd00::/8".to_owned()];
+        let mapped_proxy: IpAddr = "::ffff:172.18.0.2".parse().unwrap();
+        assert_eq!(
+            client_ip(mapped_proxy, Some("203.0.113.9, 198.51.100.7"), &proxies),
+            v4
+        );
+        let six_to_four_untrusted: IpAddr = "2002:ac12:0002::1".parse().unwrap();
+        assert_eq!(
+            client_ip(six_to_four_untrusted, Some("198.51.100.7"), &proxies),
+            six_to_four_untrusted
+        );
     }
 }
 
