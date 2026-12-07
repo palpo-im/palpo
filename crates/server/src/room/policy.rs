@@ -27,9 +27,9 @@ use crate::{AppResult, MatrixError, config};
 
 /// How long to wait for `POST /_matrix/policy/v1/sign` before giving up.
 ///
-/// Sending an event blocks on this round trip, so it is deliberately much shorter than the
+/// Sending an event blocks on this round trip, so keep it tightly bounded well below the
 /// default federation timeout.
-const SIGN_TIMEOUT_SECS: u64 = 30;
+const SIGN_TIMEOUT_SECS: u64 = 10;
 
 /// The error surfaced to clients whose event the Policy Server declined to sign.
 const SPAM_MESSAGE: &str = "This message has been rejected as probable spam";
@@ -136,34 +136,12 @@ fn has_valid_signature(
     }
 }
 
-/// Adds the Policy Server's signature for `pdu_json` to its `signatures` block.
-///
-/// Returns an error when the Policy Server refuses to sign (the event is spam), cannot be
-/// reached, or returns a signature that does not verify against the key in the room's
-/// `m.room.policy` event.
-async fn add_signature(
+fn attach_and_verify_signature(
     policy: &RoomPolicyEventContent,
     pdu_json: &mut CanonicalJsonObject,
     rules: &RoomVersionRules,
+    signature: String,
 ) -> AppResult<()> {
-    let signable = signable_pdu(pdu_json, rules);
-    let signature = if is_local_policy_server(policy) {
-        sign_locally(&signable, rules)?
-    } else {
-        let body = PolicySignEventReqBody::new(to_raw_json_value(&signable)?);
-        let request = sign_event_request(&policy.via.origin().await, body)?.into_inner();
-        let res_body =
-            crate::sending::send_federation_request(&policy.via, request, Some(SIGN_TIMEOUT_SECS))
-                .await?
-                .json::<PolicySignEventResBody>()
-                .await?;
-
-        match res_body.ed25519_signature(&policy.via) {
-            Some(signature) => signature.to_owned(),
-            None => return Err(MatrixError::forbidden(SPAM_MESSAGE, None).into()),
-        }
-    };
-
     // Merge rather than replace: the sender's own signature must survive, otherwise the
     // event fails authorization everywhere.
     let signatures = match pdu_json
@@ -194,6 +172,102 @@ async fn add_signature(
     }
 
     Ok(())
+}
+
+/// Adds the Policy Server's signature for `pdu_json` to its `signatures` block.
+///
+/// Returns an error when the Policy Server refuses to sign (the event is spam), cannot be
+/// reached, or returns a signature that does not verify against the key in the room's
+/// `m.room.policy` event.
+async fn add_signature(
+    policy: &RoomPolicyEventContent,
+    pdu_json: &mut CanonicalJsonObject,
+    rules: &RoomVersionRules,
+) -> AppResult<()> {
+    let signable = signable_pdu(pdu_json, rules);
+    let signature = if is_local_policy_server(policy) {
+        sign_locally(&signable, rules)?
+    } else {
+        let body = PolicySignEventReqBody::new(to_raw_json_value(&signable)?);
+        let res_body =
+            tokio::time::timeout(std::time::Duration::from_secs(SIGN_TIMEOUT_SECS), async {
+                let origin = policy.via.origin().await;
+                let request = sign_event_request(&origin, body)?.into_inner();
+                let response = crate::sending::send_federation_request(
+                    &policy.via,
+                    request,
+                    Some(SIGN_TIMEOUT_SECS),
+                )
+                .await?;
+                response
+                    .json::<PolicySignEventResBody>()
+                    .await
+                    .map_err(crate::AppError::from)
+            })
+            .await
+            .map_err(|_| {
+                crate::observability::federation_deadline();
+                warn!(
+                    policy_server = %policy.via,
+                    "timeout waiting for policy server signature"
+                );
+                crate::AppError::public("timeout waiting for server response")
+            })??;
+
+        match res_body.ed25519_signature(&policy.via) {
+            Some(signature) => signature.to_owned(),
+            None => return Err(MatrixError::forbidden(SPAM_MESSAGE, None).into()),
+        }
+    };
+
+    attach_and_verify_signature(policy, pdu_json, rules, signature)
+}
+
+/// Evaluates room policy without performing outbound network I/O.
+///
+/// Returns `Ok(None)` when the event is exempt, the room has no usable Policy Server, the
+/// event already carries a valid signature, or this homeserver is the Policy Server and
+/// signed the event locally. Returns `Ok(Some(policy))` when an outbound federation request
+/// to `policy.via` is required so the caller can release scarce database coordination locks
+/// before awaiting the remote HTTP round trip.
+pub(crate) async fn prepare_local_event_check(
+    room_id: &RoomId,
+    pdu_json: &mut CanonicalJsonObject,
+    rules: &RoomVersionRules,
+) -> AppResult<Option<RoomPolicyEventContent>> {
+    let (event_ty, state_key) = event_kind_and_state_key(pdu_json)?;
+    if is_policy_config_event(event_ty, state_key) {
+        return Ok(None);
+    }
+
+    let Some(policy) = policy_server(room_id).await? else {
+        return Ok(None);
+    };
+
+    if has_valid_signature(&policy, pdu_json, rules) {
+        return Ok(None);
+    }
+
+    if is_local_policy_server(&policy) {
+        let signable = signable_pdu(pdu_json, rules);
+        let signature = sign_locally(&signable, rules)?;
+        attach_and_verify_signature(&policy, pdu_json, rules, signature)?;
+        return Ok(None);
+    }
+
+    Ok(Some(policy))
+}
+
+/// Completes a remote Policy Server signing check outside database coordination locks.
+pub(crate) async fn sign_with_remote_policy(
+    policy: &RoomPolicyEventContent,
+    pdu_json: &mut CanonicalJsonObject,
+    rules: &RoomVersionRules,
+) -> AppResult<()> {
+    if has_valid_signature(policy, pdu_json, rules) {
+        return Ok(());
+    }
+    add_signature(policy, pdu_json, rules).await
 }
 
 fn event_kind_and_state_key(pdu_json: &CanonicalJsonObject) -> AppResult<(&str, Option<&str>)> {
@@ -350,16 +424,10 @@ pub async fn check_event(
     pdu_json: &mut CanonicalJsonObject,
     rules: &RoomVersionRules,
 ) -> AppResult<()> {
-    let (event_ty, state_key) = event_kind_and_state_key(pdu_json)?;
-    if is_policy_config_event(event_ty, state_key) {
-        return Ok(());
+    if let Some(policy) = prepare_local_event_check(room_id, pdu_json, rules).await? {
+        sign_with_remote_policy(&policy, pdu_json, rules).await?;
     }
-
-    let Some(policy) = policy_server(room_id).await? else {
-        return Ok(());
-    };
-
-    check_against_policy(&policy, pdu_json, rules).await
+    Ok(())
 }
 
 /// Enforce the policy applicable to an incoming federation invite.

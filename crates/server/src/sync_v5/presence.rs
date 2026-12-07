@@ -15,6 +15,8 @@ use crate::{AppResult, data};
 /// Limit one response so a large room cannot make a sync response unbounded.
 const PRESENCE_BATCH_SIZE: usize = 500;
 
+pub(super) type StagedPresenceQueue = (BTreeSet<OwnedUserId>, BTreeMap<OwnedUserId, Seqnum>);
+
 pub(super) async fn collect(
     sync_info: SyncInfo<'_>,
     listed_rooms: &BTreeMap<String, BTreeSet<OwnedRoomId>>,
@@ -24,6 +26,7 @@ pub(super) async fn collect(
     BTreeMap<OwnedUserId, Seqnum>,
     BTreeSet<OwnedUserId>,
     BTreeSet<OwnedUserId>,
+    Option<StagedPresenceQueue>,
 )> {
     let SyncInfo {
         sender_id,
@@ -38,6 +41,7 @@ pub(super) async fn collect(
             BTreeMap::new(),
             BTreeSet::new(),
             BTreeSet::new(),
+            None,
         ));
     }
 
@@ -94,14 +98,15 @@ pub(super) async fn collect(
             .await?
             .into_iter()
             .collect();
-    let queued = crate::sync_v5::queue_presence_updates(
+    let queued = crate::sync_v5::preview_presence_updates(
         sender_id,
         device_id,
         &req_body.conn_id,
         &authorized,
-        changed,
+        &changed,
     )
     .await;
+    let staged_queue = Some((authorized.clone(), changed));
     let queued_users = queued.keys().cloned().collect::<BTreeSet<_>>();
     let mut candidates = queued_users.iter().cloned().collect::<Vec<_>>();
     candidates.extend(initial.difference(&queued_users).cloned());
@@ -121,7 +126,13 @@ pub(super) async fn collect(
         user_ids.insert(user_id.clone(), current_update(&user_id).await?);
     }
 
-    Ok((Presence { user_ids }, sent, initial_sent, authorized))
+    Ok((
+        Presence { user_ids },
+        sent,
+        initial_sent,
+        authorized,
+        staged_queue,
+    ))
 }
 
 async fn current_update(user_id: &UserId) -> AppResult<PresenceUpdate> {

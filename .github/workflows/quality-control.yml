@@ -274,6 +274,7 @@ jobs:
             routing::client::oidc::redirect_tests::http_oidc_redirect_requires_trusted_client
             routing::client::media::thumbnail_response_tests::http_remote_thumbnail_strips_untrusted_response_headers
             sync_v5::resource_review_tests::review_sync_http_bounds_and_required_state_batch_delivery
+            sync_v5::cache_coalesce_review_tests::review_policy_unlock_device_list_frame_cache_and_sync_v5_single_save
             sync_v5::resource_review_tests::review_sync_orphans_expire_without_persisted_rows_and_cache_is_bounded
             sync_v5::resource_review_tests::review_required_state_cas_rebases_and_failed_writes_do_not_ack_delivery
             sync_v5::resource_review_tests::review_old_required_state_response_cannot_settle_new_configuration
