@@ -23,7 +23,6 @@ use crate::core::signatures::Verified;
 use crate::core::state::{Event, StateError, event_auth};
 use crate::core::{Seqnum, UnixMillis};
 use crate::data::diesel_exists;
-use crate::data::room::DbEvent;
 use crate::data::schema::*;
 use crate::event::{OutlierPdu, PduEvent, SnPduEvent, handler};
 use crate::exts::*;
@@ -93,45 +92,15 @@ async fn process_incoming_pdu_inner(
         return Err(MatrixError::not_found("room is unknown to this server").into());
     }
 
-    let event = events::table
-        .filter(events::id.eq(event_id))
-        .first::<DbEvent>(&mut crate::data::db())
-        .await;
-    if let Ok(event) = event {
-        if !event.is_outlier {
-            return Ok(());
-        }
-        if event.is_rejected || event.soft_failed {
-            if let Err(e) = diesel::delete(&event).execute(&mut crate::data::db()).await {
-                warn!(
-                    "failed to delete rejected/soft-failed event {}: {}",
-                    event_id, e
-                );
-            }
-            if let Err(e) =
-                diesel::delete(event_points::table.filter(event_points::event_id.eq(event_id)))
-                    .execute(&mut crate::data::db())
-                    .await
-            {
-                warn!("failed to delete event_points for {}: {}", event_id, e);
-            }
-            if let Err(e) =
-                diesel::delete(event_datas::table.filter(event_datas::event_id.eq(event_id)))
-                    .execute(&mut crate::data::db())
-                    .await
-            {
-                warn!("failed to delete event_datas for {}: {}", event_id, e);
-            }
-            // The event is about to be re-ingested and will get a fresh sequence number,
-            // so a sticky row recorded against the old one would point at nothing.
-            if let Err(e) =
-                diesel::delete(event_stickies::table.filter(event_stickies::event_id.eq(event_id)))
-                    .execute(&mut crate::data::db())
-                    .await
-            {
-                warn!("failed to delete event_stickies for {}: {}", event_id, e);
-            }
-        }
+    // State snapshots refer to event_points.event_sn. Retry outliers in place
+    // so a second send_join can resolve the existing snapshot against the new one.
+    if diesel_exists!(
+        events::table
+            .filter(events::id.eq(event_id))
+            .filter(events::is_outlier.eq(false)),
+        &mut crate::data::db()
+    )? {
+        return Ok(());
     }
 
     // 1.2 Check if the room is disabled
