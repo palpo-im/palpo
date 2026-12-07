@@ -12,7 +12,9 @@ use crate::core::client::filter::RoomEventFilter;
 use crate::core::client::sync_events::v5::*;
 use crate::core::client::sync_events::{self};
 use crate::core::events::direct::DirectEventContent;
-use crate::core::events::receipt::{SyncReceiptEvent, combine_receipt_event_contents};
+use crate::core::events::receipt::{
+    ReceiptEventContent, ReceiptType, SyncReceiptEvent, combine_receipt_event_contents,
+};
 use crate::core::events::room::member::MembershipState;
 use crate::core::events::{
     AnyRawAccountDataEvent, GlobalAccountDataEventType, StateEventType, TimelineEventType,
@@ -34,6 +36,8 @@ mod invitation_tests;
 mod lazy_member_tests;
 #[cfg(test)]
 mod membership_tests;
+#[cfg(test)]
+mod multi_instance_fence_review_tests;
 #[cfg(feature = "unstable-msc4559")]
 mod presence;
 #[cfg(feature = "unstable-msc4262")]
@@ -1222,19 +1226,6 @@ async fn sync_events_at_position(
         crate::user::get_push_rules(sender_id).await?;
     }
 
-    #[cfg(all(
-        feature = "unstable-msc4262",
-        not(any(feature = "unstable-msc4480", feature = "unstable-msc4360"))
-    ))]
-    let curr_sn =
-        data::user::curr_sn_after_presence_profile_and_inbox_writes(sender_id, device_id).await?;
-    #[cfg(not(any(
-        feature = "unstable-msc4262",
-        feature = "unstable-msc4480",
-        feature = "unstable-msc4360"
-    )))]
-    let curr_sn = data::user::curr_sn_after_presence_writes(Some((sender_id, device_id))).await?;
-    #[cfg(any(feature = "unstable-msc4480", feature = "unstable-msc4360"))]
     let curr_sn = crate::event::sticky::curr_sn_after_sync_writes(sender_id, device_id).await?;
     crate::seqnum_reach(curr_sn).await;
 
@@ -1446,7 +1437,7 @@ async fn sync_events_at_position(
             threads: Default::default(),
             #[cfg(feature = "unstable-msc4480")]
             sticky_events: Default::default(),
-            account_data: collect_account_data(sync_info).await?,
+            account_data: collect_account_data(sync_info, curr_sn).await?,
             e2ee: collect_e2ee(sync_info, &all_joined_rooms, curr_sn).await?,
             to_device: collect_to_device(sync_info, next_batch).await,
             receipts: collect_receipts(sync_info),
@@ -1972,6 +1963,7 @@ async fn fetch_subscriptions(
     Ok(known_subscription_rooms)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn process_rooms(
     SyncInfo {
         sender_id,
@@ -1991,6 +1983,11 @@ async fn process_rooms(
     RequiredStateMap,
     RequiredStateMap,
 )> {
+    let next_batch = if response.pos.is_empty() {
+        data::curr_sn().await? + 1
+    } else {
+        response.pos.parse::<crate::event::SyncPosition>()?.event_sn
+    };
     let mut rooms = BTreeMap::new();
     let entry = load_or_create_connection(
         &sender_id.to_owned(),
@@ -2097,34 +2094,47 @@ async fn process_rooms(
                 next_batch: None,
             }
         } else if is_initial {
-            // Initial sync: use topological ordering for best DAG representation
+            // Initial sync: use topological ordering for best DAG representation,
+            // strictly bounded to events published before `next_batch`.
             crate::sync_v3::load_timeline(
                 sender_id,
                 room_id,
                 None,
-                Some(BatchToken::LIVE_MAX),
+                Some(BatchToken::new_live(next_batch)),
                 Some(&RoomEventFilter::with_limit(*timeline_limit)),
             )
             .await?
+        } else if *room_since_sn >= next_batch {
+            TimelineData {
+                events: Default::default(),
+                limited: false,
+                prev_batch: None,
+                next_batch: None,
+            }
         } else {
             // Incremental sync: use stream ordering to catch late-arriving events
+            // strictly within `[room_since_sn, next_batch)`.
             crate::sync_v3::load_timeline(
                 sender_id,
                 room_id,
                 Some(BatchToken::new_live(*room_since_sn)),
-                Some(BatchToken::LIVE_MAX),
+                Some(BatchToken::new_live(next_batch)),
                 Some(&RoomEventFilter::with_limit(*timeline_limit)),
             )
             .await?
         };
 
         if req_body.extensions.account_data.enabled == Some(true) {
-            let room_account_data =
-                data::user::data_changes(Some(room_id), sender_id, *room_since_sn, None)
-                    .await?
-                    .into_iter()
-                    .filter_map(|e| extract_variant!(e, AnyRawAccountDataEvent::Room))
-                    .collect::<Vec<_>>();
+            let room_account_data = data::user::data_changes(
+                Some(room_id),
+                sender_id,
+                *room_since_sn,
+                Some(next_batch.saturating_sub(1)),
+            )
+            .await?
+            .into_iter()
+            .filter_map(|e| extract_variant!(e, AnyRawAccountDataEvent::Room))
+            .collect::<Vec<_>>();
             if !room_account_data.is_empty() {
                 response
                     .extensions
@@ -2137,7 +2147,7 @@ async fn process_rooms(
         // Who has read what is for the members of a room.
         let receipt_size = if receipts_enabled && is_member {
             let receipts =
-                data::room::receipt::read_receipts(room_id, *room_since_sn, Some(sender_id))
+                read_receipts_until(room_id, *room_since_sn, next_batch, Some(sender_id))
                     .await?
                     .into_iter()
                     .filter_map(|(read_user, content)| {
@@ -2435,6 +2445,53 @@ async fn process_rooms(
     }
     Ok((rooms, requested_state, sent_state))
 }
+async fn read_receipts_until(
+    room_id: &RoomId,
+    since_sn: Seqnum,
+    until_sn: Seqnum,
+    viewer: Option<&UserId>,
+) -> DataResult<Vec<(OwnedUserId, ReceiptEventContent)>> {
+    if since_sn >= until_sn {
+        return Ok(Vec::new());
+    }
+    let thread =
+        diesel::dsl::sql::<diesel::sql_types::Text>("COALESCE(json_data->>'thread_id', '')");
+    let mut rows = event_receipts::table
+        .filter(event_receipts::sn.ge(since_sn))
+        .filter(event_receipts::sn.lt(until_sn))
+        .filter(event_receipts::room_id.eq(room_id))
+        .filter(
+            event_receipts::ty
+                .ne(ReceiptType::ReadPrivate.to_string())
+                .or(event_receipts::user_id.nullable().eq(viewer)),
+        )
+        .distinct_on((event_receipts::user_id, event_receipts::ty, thread.clone()))
+        .order((
+            event_receipts::user_id,
+            event_receipts::ty,
+            thread,
+            event_receipts::sn.desc(),
+        ))
+        .load::<data::room::DbReceipt>(&mut crate::data::db())
+        .await?;
+    rows.sort_by_key(|row| row.sn);
+    let mut receipts = Vec::with_capacity(rows.len());
+    for item in rows {
+        let content = ReceiptEventContent(BTreeMap::from([(
+            item.event_id,
+            BTreeMap::from([(
+                ReceiptType::from(item.ty),
+                BTreeMap::from([(
+                    item.user_id.clone(),
+                    serde_json::from_value(item.json_data).unwrap_or_default(),
+                )]),
+            )]),
+        )]));
+        receipts.push((item.user_id, content));
+    }
+    Ok(receipts)
+}
+
 async fn collect_account_data(
     SyncInfo {
         sender_id,
@@ -2442,6 +2499,7 @@ async fn collect_account_data(
         req_body,
         ..
     }: SyncInfo<'_>,
+    until_sn: Seqnum,
 ) -> AppResult<sync_events::v5::AccountData> {
     let mut account_data = sync_events::v5::AccountData {
         global: Vec::new(),
@@ -2452,7 +2510,7 @@ async fn collect_account_data(
         return Ok(sync_events::v5::AccountData::default());
     }
 
-    account_data.global = data::user::data_changes(None, sender_id, since_sn, None)
+    account_data.global = data::user::data_changes(None, sender_id, since_sn, Some(until_sn))
         .await?
         .into_iter()
         .filter_map(|e| extract_variant!(e, AnyRawAccountDataEvent::Global))
@@ -2462,7 +2520,7 @@ async fn collect_account_data(
         for room in rooms {
             account_data.rooms.insert(
                 room.clone(),
-                data::user::data_changes(Some(room), sender_id, since_sn, None)
+                data::user::data_changes(Some(room), sender_id, since_sn, Some(until_sn))
                     .await?
                     .into_iter()
                     .filter_map(|e| extract_variant!(e, AnyRawAccountDataEvent::Room))
@@ -3268,7 +3326,7 @@ mod tests {
         assert!(invites.rooms.is_empty());
         let body: SyncEventsReqBody = serde_json::from_value(json!({})).unwrap();
         let device: OwnedDeviceId = "SUBSCRIPTION".into();
-        let mut response = SyncEventsResBody::new("2".into());
+        let mut response = SyncEventsResBody::new((invites.until_sn + 1).to_string());
         let rooms = process_rooms(
             SyncInfo {
                 sender_id: &recipient,
@@ -4087,7 +4145,7 @@ mod tests {
             .unwrap();
         let body: SyncEventsReqBody = serde_json::from_value(json!({})).unwrap();
         let device: OwnedDeviceId = "SNAPSHOT".into();
-        let mut response = SyncEventsResBody::new("2".into());
+        let mut response = SyncEventsResBody::new((snapshot.until_sn + 1).to_string());
         response.rooms = process_rooms(
             SyncInfo {
                 sender_id: &recipient,

@@ -23,7 +23,6 @@ use crate::core::signatures::Verified;
 use crate::core::state::{Event, StateError, event_auth};
 use crate::core::{Seqnum, UnixMillis};
 use crate::data::diesel_exists;
-use crate::data::room::DbEvent;
 use crate::data::schema::*;
 use crate::event::{OutlierPdu, PduEvent, SnPduEvent, handler};
 use crate::exts::*;
@@ -93,45 +92,15 @@ async fn process_incoming_pdu_inner(
         return Err(MatrixError::not_found("room is unknown to this server").into());
     }
 
-    let event = events::table
-        .filter(events::id.eq(event_id))
-        .first::<DbEvent>(&mut crate::data::db())
-        .await;
-    if let Ok(event) = event {
-        if !event.is_outlier {
-            return Ok(());
-        }
-        if event.is_rejected || event.soft_failed {
-            if let Err(e) = diesel::delete(&event).execute(&mut crate::data::db()).await {
-                warn!(
-                    "failed to delete rejected/soft-failed event {}: {}",
-                    event_id, e
-                );
-            }
-            if let Err(e) =
-                diesel::delete(event_points::table.filter(event_points::event_id.eq(event_id)))
-                    .execute(&mut crate::data::db())
-                    .await
-            {
-                warn!("failed to delete event_points for {}: {}", event_id, e);
-            }
-            if let Err(e) =
-                diesel::delete(event_datas::table.filter(event_datas::event_id.eq(event_id)))
-                    .execute(&mut crate::data::db())
-                    .await
-            {
-                warn!("failed to delete event_datas for {}: {}", event_id, e);
-            }
-            // The event is about to be re-ingested and will get a fresh sequence number,
-            // so a sticky row recorded against the old one would point at nothing.
-            if let Err(e) =
-                diesel::delete(event_stickies::table.filter(event_stickies::event_id.eq(event_id)))
-                    .execute(&mut crate::data::db())
-                    .await
-            {
-                warn!("failed to delete event_stickies for {}: {}", event_id, e);
-            }
-        }
+    // State snapshots refer to event_points.event_sn. Retry outliers in place
+    // so a second send_join can resolve the existing snapshot against the new one.
+    if diesel_exists!(
+        events::table
+            .filter(events::id.eq(event_id))
+            .filter(events::is_outlier.eq(false)),
+        &mut crate::data::db()
+    )? {
+        return Ok(());
     }
 
     // 1.2 Check if the room is disabled
@@ -435,6 +404,9 @@ async fn process_to_outlier_pdu_inner(
     // 1.1. Remove unsigned field
     value.remove("unsigned");
 
+    crate::event::validate_pdu_dag_bounds(&value)?;
+    crate::event::check_create_event_for_room(room_id, room_version, event_id, &value)?;
+
     let version_rules = crate::room::get_version_rules(room_version)?;
     let origin_server_ts = value.get("origin_server_ts").ok_or_else(|| {
         error!("invalid pdu, no origin_server_ts field");
@@ -491,6 +463,7 @@ async fn process_to_outlier_pdu_inner(
     )
     .map_err(|_| AppError::internal("event is not a valid PDU."))?;
 
+    incoming_pdu.check_dag_bounds()?;
     check_room_id(room_id, &incoming_pdu)?;
 
     let server_joined =
@@ -567,13 +540,17 @@ async fn process_to_outlier_pdu_inner(
         })
         .collect::<HashMap<(StateEventType, _), _>>();
 
-    // The original create event must be in the auth events
-    if !matches!(
-        auth_events.get(&(StateEventType::RoomCreate, "".to_owned())),
-        Some(_) | None
-    ) {
-        incoming_pdu.rejection_reason =
-            Some("incoming event refers to wrong create event".to_owned());
+    if incoming_pdu.rejection_reason.is_none()
+        && let Some(reason) = validate_room_create_reference(
+            room_id,
+            &incoming_pdu,
+            &version_rules,
+            &auth_events,
+            &missing_auth_event_ids,
+        )
+        .await?
+    {
+        incoming_pdu.rejection_reason = Some(reason);
     }
 
     let mut authorised = false;
@@ -754,34 +731,48 @@ pub async fn process_to_timeline_pdu(
             let mut new_room_state = CompressedState::new();
             new_room_state.insert(compressed_event);
 
-            // Set the new room state to the resolved state
+            // Set the new room state to the resolved state under the cross-instance
+            // room append lock, releasing the coordination connection before `append_pdu`.
             debug!("forcing new room state");
-            let DeltaInfo {
-                frame_id,
-                appended,
-                disposed,
-            } = state::save_state(&incoming_pdu.room_id, Arc::new(new_room_state)).await?;
+            let new_room_state = Arc::new(new_room_state);
+            let applied = crate::data::coordination_connect()
+                .transaction::<_, AppError, _>(async |conn| {
+                    crate::data::room::timeline::lock_event_append(conn, &incoming_pdu.room_id)
+                        .await?;
+                    let DeltaInfo {
+                        frame_id,
+                        appended,
+                        disposed,
+                    } = state::save_state(&incoming_pdu.room_id, Arc::clone(&new_room_state))
+                        .await?;
 
-            if incoming_pdu
-                .get_content::<RoomMemberEventContent>()?
-                .membership
-                == MembershipState::Leave
-            {
-                let target = UserId::parse(state_key)?;
-                if !state::force_state_for_invite_withdrawal(
-                    &incoming_pdu.room_id,
-                    frame_id,
-                    appended,
-                    disposed,
-                    &target,
-                    &incoming_pdu.sender,
-                )
-                .await?
-                {
-                    return Ok(());
-                }
-            } else {
-                state::force_state(&incoming_pdu.room_id, frame_id, appended, disposed).await?;
+                    if incoming_pdu
+                        .get_content::<RoomMemberEventContent>()?
+                        .membership
+                        == MembershipState::Leave
+                    {
+                        let target = UserId::parse(state_key)?;
+                        if !state::force_state_for_invite_withdrawal(
+                            &incoming_pdu.room_id,
+                            frame_id,
+                            appended,
+                            disposed,
+                            &target,
+                            &incoming_pdu.sender,
+                        )
+                        .await?
+                        {
+                            return Ok(false);
+                        }
+                    } else {
+                        state::force_state(&incoming_pdu.room_id, frame_id, appended, disposed)
+                            .await?;
+                    }
+                    Ok(true)
+                })
+                .await?;
+            if !applied {
+                return Ok(());
             }
 
             debug!("appended incoming pdu");
@@ -824,17 +815,11 @@ pub async fn process_to_timeline_pdu(
         incoming_pdu.soft_failed = false;
     }
 
-    // Soft fail check before doing state res
-    debug!("performing soft-fail check");
-    let soft_fail = !incoming_pdu.is_backfill
-        && fails_current_state_check(&incoming_pdu, room_version_id).await?;
-
-    // 13. Use state resolution to find new room state
+    // 13. Acquire in-process room state lock first, then PostgreSQL `lock_event_append`
+    // (matching `timeline::append_pdu`'s canonical lock order) so current-state soft-fail
+    // checks, state resolution, and `force_state` serialize across instances without
+    // holding a `COORDINATION_POOL` connection when `timeline::append_pdu` opens its own.
     let state_lock = crate::room::lock_state(&incoming_pdu.room_id).await;
-
-    // Only keep those extremities were not referenced yet
-    // extremities.retain(|id| !matches!(crate::room::pdu_metadata::is_event_referenced(room_id,
-    // id), Ok(true)));
 
     debug!("compressing state at event");
     let mut compressed_state_ids_set = CompressedState::new();
@@ -858,62 +843,26 @@ pub async fn process_to_timeline_pdu(
     )
     .await?;
 
-    // A soft-failed state event must not change the room's current state: it failed
-    // authorisation against exactly that state.
-    let guards = if !soft_fail
-        && !incoming_pdu.is_backfill
-        && let Some(state_key) = &incoming_pdu.state_key
-    {
-        debug!("preparing for stateres to derive new room state");
+    if incoming_pdu.is_backfill {
+        debug!("appended incoming backfilled pdu");
+        timeline::append_pdu(&incoming_pdu, json_data, &state_lock).await?;
+        drop(state_lock);
+        return Ok(());
+    }
 
-        // We also add state after incoming event to the fork states
-        let mut state_after = state_at_incoming_event.clone();
-        let state_key_id =
-            state::ensure_field_id(&incoming_pdu.event_ty.to_string().into(), state_key).await?;
-        state_after.insert(state_key_id, incoming_pdu.event_id.clone());
-        let (new_room_state, guards) =
-            resolve_state(&incoming_pdu.room_id, room_version_id, state_after).await?;
-
-        // Set the new room state to the resolved state
-        debug!("forcing new room state");
-
-        let DeltaInfo {
-            frame_id,
-            appended,
-            disposed,
-        } = state::save_state(&incoming_pdu.room_id, new_room_state).await?;
-
-        state::force_state(&incoming_pdu.room_id, frame_id, appended, disposed).await?;
-        guards
-    } else {
-        vec![]
-    };
-
-    // Now that the event has passed all auth it is added into the timeline.
-    // We use the `state_at_event` instead of `state_after` so we accurately
-    // represent the state for this event.
     let event_id = incoming_pdu.event_id.clone();
-    // 14. Check if the event passes auth based on the "current state" of the room, if not soft fail
-    //     it
-    if soft_fail {
-        debug!("starting soft fail auth check");
-        // We start looking at current room state now, so lets lock the room
-        // Now we calculate the set of extremities this room has after the incoming event has been
-        // applied. We start with the previous extremities (aka leaves)
-        debug!("calculating extremities");
-        crate::data::coordination_connect()
-            .transaction::<_, AppError, _>(async |conn| {
-                crate::data::room::timeline::lock_event_append(conn, &incoming_pdu.room_id).await?;
+    let (soft_fail, mut guards, state_res_check) = crate::data::coordination_connect()
+        .transaction::<_, AppError, _>(async |conn| {
+            crate::data::room::timeline::lock_event_append(conn, &incoming_pdu.room_id).await?;
+            debug!("performing soft-fail check");
+            if fails_current_state_check(&incoming_pdu, room_version_id).await? {
+                debug!("calculating extremities for soft-failed event");
                 let mut extremities: BTreeSet<_> =
                     state::get_forward_extremities(&incoming_pdu.room_id)
                         .await?
                         .into_iter()
                         .collect();
-
-                // Remove any forward extremities that are referenced by this incoming event's
-                // prev_events
-                extremities.retain(|event_id| !incoming_pdu.prev_events.contains(event_id));
-
+                extremities.retain(|prev_id| !incoming_pdu.prev_events.contains(prev_id));
                 let extremities = extremities
                     .iter()
                     .map(Borrow::borrow)
@@ -921,17 +870,76 @@ pub async fn process_to_timeline_pdu(
                 state::set_forward_extremities(&incoming_pdu.room_id, extremities, &state_lock)
                     .await?;
                 state::update_backward_extremities(&incoming_pdu).await?;
-                Ok(())
-            })
-            .await?;
+                return Ok((true, Vec::new(), None));
+            }
+
+            if let Some(state_key) = &incoming_pdu.state_key {
+                debug!("preparing for stateres to derive new room state");
+                let mut state_after = state_at_incoming_event.clone();
+                let state_key_id =
+                    state::ensure_field_id(&incoming_pdu.event_ty.to_string().into(), state_key)
+                        .await?;
+                state_after.insert(state_key_id, incoming_pdu.event_id.clone());
+                let (new_room_state, guards) =
+                    resolve_state(&incoming_pdu.room_id, room_version_id, state_after.clone())
+                        .await?;
+                let incoming_compressed = state::compress_event(
+                    &incoming_pdu.room_id,
+                    state_key_id,
+                    incoming_pdu.event_sn,
+                )?;
+                let incoming_won = new_room_state.contains(&incoming_compressed);
+
+                debug!("forcing new room state");
+                let DeltaInfo {
+                    frame_id,
+                    appended,
+                    disposed,
+                } = state::save_state(&incoming_pdu.room_id, new_room_state).await?;
+
+                state::force_state(&incoming_pdu.room_id, frame_id, appended, disposed).await?;
+                Ok((false, guards, Some((state_after, frame_id, incoming_won))))
+            } else {
+                Ok((false, Vec::new(), None))
+            }
+        })
+        .await?;
+
+    if soft_fail {
         // Soft fail, we keep the event as an outlier but don't add it to the timeline
         warn!("event was soft failed: {:?}", incoming_pdu);
         crate::room::pdu_metadata::mark_event_soft_failed(&incoming_pdu.event_id).await?;
         return Err(MatrixError::invalid_param("event has been soft failed").into());
-    } else {
-        debug!("appended incoming pdu");
-        timeline::append_pdu(&incoming_pdu, json_data, &state_lock).await?;
     }
+
+    debug!("appended incoming pdu");
+    timeline::append_pdu(&incoming_pdu, json_data, &state_lock).await?;
+
+    // If the incoming state event lost state resolution against current room state or
+    // another instance committed a state change between `force_state` and `append_pdu`,
+    // re-reconcile under `lock_event_append` so `rooms.state_frame_id` reflects StateRes v2.
+    if let Some((state_after, forced_frame_id, incoming_won)) = state_res_check
+        && (!incoming_won
+            || crate::room::get_current_frame_id(&incoming_pdu.room_id).await?
+                != Some(forced_frame_id))
+    {
+        let extra_guards = crate::data::coordination_connect()
+            .transaction::<_, AppError, _>(async |conn| {
+                crate::data::room::timeline::lock_event_append(conn, &incoming_pdu.room_id).await?;
+                let (reconciled_state, extra_guards) =
+                    resolve_state(&incoming_pdu.room_id, room_version_id, state_after).await?;
+                let DeltaInfo {
+                    frame_id,
+                    appended,
+                    disposed,
+                } = state::save_state(&incoming_pdu.room_id, reconciled_state).await?;
+                state::force_state(&incoming_pdu.room_id, frame_id, appended, disposed).await?;
+                Ok(extra_guards)
+            })
+            .await?;
+        guards.extend(extra_guards);
+    }
+
     drop(guards);
 
     // Event has passed all auth/stateres checks
@@ -961,10 +969,9 @@ pub async fn remote_timestamp_to_event(
             },
         )?
         .into_inner();
-        let res_body = send_federation_request(remote_server, request, None)
-            .await?
-            .json::<TimestampToEventResBody>()
-            .await?;
+        let response = send_federation_request(remote_server, request, None).await?;
+        let bytes = crate::utils::read_response_limited(response, 64 * 1024).await?;
+        let res_body = serde_json::from_slice::<TimestampToEventResBody>(&bytes)?;
         Ok(res_body)
     }
     for remote_server in remote_servers {
@@ -1048,6 +1055,16 @@ pub async fn auth_check(
                     }
                 },
                 None => {
+                    if auth_rules.room_create_event_id_as_room_id && k == StateEventType::RoomCreate
+                    {
+                        let create_id =
+                            EventId::parse(format!("${}", incoming_pdu.room_id.strip_sigil()))
+                                .map_err(|_| StateError::other("invalid v12 room id"))?;
+                        return timeline::get_pdu(&create_id)
+                            .await
+                            .map(|e| e.into_inner())
+                            .map_err(|_| StateError::other("missing create event"));
+                    }
                     // Absence in the resolved event-time state is authoritative.
                     // Substituting current state would apply later memberships or
                     // power levels to historical authorization.
@@ -1146,6 +1163,98 @@ pub async fn acl_check(server_name: &ServerName, room_id: &RoomId) -> AppResult<
             server_name, room_id
         );
         Err(MatrixError::forbidden("server was denied by room ACL", None).into())
+    }
+}
+
+async fn validate_room_create_reference(
+    room_id: &RoomId,
+    incoming_pdu: &PduEvent,
+    version_rules: &RoomVersionRules,
+    auth_events: &HashMap<(StateEventType, String), SnPduEvent>,
+    missing_auth_event_ids: &[OwnedEventId],
+) -> AppResult<Option<String>> {
+    let known_create_id = match crate::room::get_create(room_id).await {
+        Ok(create) => Some(create.event_id.clone()),
+        Err(_) => events::table
+            .filter(events::room_id.eq(room_id))
+            .filter(events::ty.eq("m.room.create"))
+            .filter(events::state_key.eq(""))
+            .filter(events::is_rejected.eq(false))
+            .order_by(events::sn.asc())
+            .select(events::id)
+            .first::<OwnedEventId>(&mut crate::data::db())
+            .await
+            .optional()?,
+    };
+
+    if incoming_pdu.event_ty == TimelineEventType::RoomCreate {
+        if !incoming_pdu.auth_events.is_empty() {
+            return Ok(Some(
+                "m.room.create event must not have auth_events".to_owned(),
+            ));
+        }
+        if version_rules.authorization.room_create_event_id_as_room_id {
+            let expected_v12 = EventId::parse(format!("${}", room_id.strip_sigil())).ok();
+            if expected_v12.as_ref() != Some(&incoming_pdu.event_id) {
+                return Ok(Some(
+                    "incoming event refers to wrong create event".to_owned(),
+                ));
+            }
+        }
+        if let Some(existing_create_id) = known_create_id
+            && existing_create_id != incoming_pdu.event_id
+        {
+            return Ok(Some(
+                "incoming event refers to wrong create event".to_owned(),
+            ));
+        }
+        return Ok(None);
+    }
+
+    if version_rules.authorization.room_create_event_id_as_room_id {
+        let derived_create_id = EventId::parse(format!("${}", room_id.strip_sigil())).ok();
+        if auth_events.contains_key(&(StateEventType::RoomCreate, String::new()))
+            || known_create_id
+                .as_ref()
+                .is_some_and(|cid| incoming_pdu.auth_events.contains(cid))
+            || derived_create_id
+                .as_ref()
+                .is_some_and(|cid| incoming_pdu.auth_events.contains(cid))
+        {
+            return Ok(Some(
+                "m.room.create must not be in auth_events for this room version".to_owned(),
+            ));
+        }
+        return Ok(None);
+    }
+
+    match auth_events.get(&(StateEventType::RoomCreate, String::new())) {
+        Some(auth_create) => {
+            if let Some(expected_create_id) = &known_create_id
+                && auth_create.event_id != *expected_create_id
+            {
+                return Ok(Some(
+                    "incoming event refers to wrong create event".to_owned(),
+                ));
+            }
+            Ok(None)
+        }
+        None => {
+            if let Some(expected_create_id) = &known_create_id {
+                if !incoming_pdu.auth_events.contains(expected_create_id) {
+                    return Ok(Some(
+                        "incoming event refers to wrong create event".to_owned(),
+                    ));
+                }
+                Ok(None)
+            } else if missing_auth_event_ids.is_empty() {
+                Ok(Some(
+                    "incoming event refers to wrong create event".to_owned(),
+                ))
+            } else {
+                Ok(None)
+            }
+        }
     }
 }
 
