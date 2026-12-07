@@ -9,7 +9,7 @@ pub(crate) use console::Console;
 mod utils;
 pub(crate) use utils::*;
 mod executor;
-mod processor;
+pub(crate) mod processor;
 
 use std::fmt;
 use std::pin::Pin;

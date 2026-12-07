@@ -267,7 +267,7 @@ async fn get_summary_and_children_federation(
         let should_insert = match ROOM_ID_SPACE_CHUNK_CACHE.lock() {
             Ok(mut cache) => !cache
                 .get_mut(&(child.room_id.clone(), suggested_only))
-                .and_then(Option::as_ref)
+                .and_then(|entry| entry.as_ref())
                 .is_some_and(|cached| cached.is_fresh_for(child_frame_id)),
             Err(_) => false,
         };
