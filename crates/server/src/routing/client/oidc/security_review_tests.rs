@@ -16,10 +16,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use url::Url;
 
 use super::{
-    GitHubEmailEntry, OIDC_HTTP_CONNECT_TIMEOUT, OIDC_HTTP_MAX_REDIRECTS, OIDC_HTTP_READ_TIMEOUT,
-    OIDC_HTTP_TOTAL_TIMEOUT, OIDC_JSON_RESPONSE_MAX_BYTES, OidcProviderInfo,
-    discover_oidc_metadata_with, exchange_code_for_tokens_with, get_user_info_from_provider_with,
-    github_emails_endpoint, select_github_email, verify_oidc_id_token_with,
+    GitHubEmailEntry, OIDC_HTTP_CONNECT_TIMEOUT, OIDC_HTTP_READ_TIMEOUT, OIDC_HTTP_TOTAL_TIMEOUT,
+    OIDC_JSON_RESPONSE_MAX_BYTES, OidcProviderInfo, discover_oidc_metadata_with,
+    exchange_code_for_tokens_with, get_user_info_from_provider_with, github_emails_endpoint,
+    select_github_email, verify_oidc_id_token_with,
 };
 use crate::config::{self, OidcProviderConfig};
 
@@ -97,10 +97,7 @@ fn build_test_client(denied: &[IPAddress]) -> reqwest::Client {
         .connect_timeout(OIDC_HTTP_CONNECT_TIMEOUT)
         .read_timeout(OIDC_HTTP_READ_TIMEOUT)
         .timeout(OIDC_HTTP_TOTAL_TIMEOUT)
-        .redirect(crate::utils::url_guard::safe_redirect_policy_with(
-            OIDC_HTTP_MAX_REDIRECTS,
-            denied_arc.clone(),
-        ))
+        .redirect(super::oidc_redirect_policy(denied_arc.clone()))
         .dns_resolver(Arc::new(
             crate::sending::resolver::Resolver::new_with_denied_cidrs(overrides, denied_arc),
         ))
@@ -1491,4 +1488,17 @@ fn fallback_email_verified_requires_matching_email_address() {
     merge_verified_id_token_claims(&mut missing, &id_claims).unwrap();
     assert_eq!(missing.email.as_deref(), Some("old-verified@example.test"));
     assert_eq!(missing.email_verified, Some(true));
+
+    // An address supplied only by the token takes its verification flag from the token.
+    for verified in [None, Some(false)] {
+        missing.email = None;
+        missing.email_verified = Some(true);
+        let claims = VerifiedIdTokenClaims {
+            email_verified: verified,
+            ..id_claims.clone()
+        };
+        merge_verified_id_token_claims(&mut missing, &claims).unwrap();
+        assert_eq!(missing.email, claims.email);
+        assert_eq!(missing.email_verified, verified);
+    }
 }

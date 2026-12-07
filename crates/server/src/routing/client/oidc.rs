@@ -553,6 +553,22 @@ fn get_provider_config(provider_name: &str) -> Result<&'static OidcProviderConfi
         .ok_or_else(|| MatrixError::not_found("Unknown OIDC provider"))
 }
 
+fn oidc_redirect_policy(denied: Arc<[ipaddress::IPAddress]>) -> reqwest::redirect::Policy {
+    let guarded =
+        crate::utils::url_guard::safe_redirect_policy_with(OIDC_HTTP_MAX_REDIRECTS, denied);
+    reqwest::redirect::Policy::custom(move |attempt| {
+        // 307 and 308 preserve a token POST's client secret and authorization code.
+        if matches!(attempt.status().as_u16(), 307 | 308)
+            && attempt.previous().last().is_none_or(|previous| {
+                !crate::utils::url_guard::same_url_authority(previous, attempt.url())
+            })
+        {
+            return attempt.stop();
+        }
+        guarded.redirect(attempt)
+    })
+}
+
 fn oidc_http_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
@@ -566,9 +582,9 @@ fn oidc_http_client() -> &'static reqwest::Client {
             .connect_timeout(OIDC_HTTP_CONNECT_TIMEOUT)
             .read_timeout(OIDC_HTTP_READ_TIMEOUT)
             .timeout(OIDC_HTTP_TOTAL_TIMEOUT)
-            .redirect(crate::utils::url_guard::safe_redirect_policy(
-                OIDC_HTTP_MAX_REDIRECTS,
-            ))
+            .redirect(oidc_redirect_policy(Arc::from(
+                config::cidr_range_denylist(),
+            )))
             .danger_accept_invalid_certs(allow_invalid_tls)
             .dns_resolver(Arc::new(
                 crate::sending::resolver::Resolver::new_with_cidr_denylist(tls_name_override),
@@ -875,9 +891,7 @@ fn merge_verified_id_token_claims(
     match (&user_info.email, &id_claims.email) {
         (None, Some(token_email)) => {
             user_info.email = Some(token_email.clone());
-            if user_info.email_verified.is_none() {
-                user_info.email_verified = id_claims.email_verified;
-            }
+            user_info.email_verified = id_claims.email_verified;
         }
         (Some(userinfo_email), Some(token_email))
             if user_info.email_verified.is_none()
@@ -1088,7 +1102,8 @@ async fn discover_provider_endpoints(
                     authorization_endpoint: "https://accounts.google.com/o/oauth2/v2/auth"
                         .to_string(),
                     token_endpoint: "https://oauth2.googleapis.com/token".to_string(),
-                    userinfo_endpoint: "https://www.googleapis.com/oauth2/v2/userinfo".to_string(),
+                    userinfo_endpoint: "https://openidconnect.googleapis.com/v1/userinfo"
+                        .to_string(),
                     jwks_uri: Some("https://www.googleapis.com/oauth2/v3/certs".to_string()),
                     issuer: provider_config.issuer.clone(),
                 },
@@ -3241,10 +3256,7 @@ mod tests {
             .connect_timeout(OIDC_HTTP_CONNECT_TIMEOUT)
             .read_timeout(OIDC_HTTP_READ_TIMEOUT)
             .timeout(OIDC_HTTP_TOTAL_TIMEOUT)
-            .redirect(crate::utils::url_guard::safe_redirect_policy_with(
-                OIDC_HTTP_MAX_REDIRECTS,
-                Arc::from([]),
-            ))
+            .redirect(oidc_redirect_policy(Arc::from([])))
             .build()
             .unwrap();
         for (configured_suffix, advertised_suffix, should_match) in [
