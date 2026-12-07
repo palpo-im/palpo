@@ -178,9 +178,9 @@ async fn review_preview_requests_reclaim_failed_urls_and_deduplicate() {
             Some("shared preview")
         );
     }
-    // The existing spider makes a type probe followed by an HTML GET. Other
+    // The spider inspects Content-Type and reads HTML from a single GET. Other
     // callers must observe the cache written by that single preview producer.
-    assert_eq!(hits.load(Ordering::SeqCst) - before, 2);
+    assert_eq!(hits.load(Ordering::SeqCst) - before, 1);
     assert!(PREVIEW_REQUESTS.locks.lock().unwrap().is_empty());
 
     let url = Url::parse(&format!("{base}/slow")).unwrap();

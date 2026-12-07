@@ -147,8 +147,16 @@ pub async fn report(
 
     let pdu = match timeline::get_pdu(&args.event_id).await {
         Ok(pdu) => pdu,
-        _ => return Err(MatrixError::invalid_param("Invalid Event ID").into()),
+        Err(e) if e.is_not_found() => {
+            return Err(MatrixError::not_found("Event not found.").into());
+        }
+        Err(e) => return Err(e),
     };
+    if pdu.room_id != args.room_id
+        || !state::user_can_see_event(authed.user_id(), &args.event_id).await?
+    {
+        return Err(MatrixError::not_found("Event not found.").into());
+    }
 
     if let Some(true) = body.score.map(|s| !(-100..=0).contains(&s)) {
         return Err(MatrixError::invalid_param("Invalid score, must be within 0 to -100").into());

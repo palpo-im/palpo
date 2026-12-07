@@ -1,5 +1,7 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::borrow::Borrow;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
+use std::hash::Hash;
 use std::net::IpAddr;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, LazyLock, OnceLock, RwLock};
@@ -32,14 +34,133 @@ pub const SESSION_ID_LENGTH: usize = 32;
 pub const AUTO_GEN_PASSWORD_LENGTH: usize = 15;
 pub const RANDOM_USER_ID_LENGTH: usize = 10;
 
-pub type TlsNameMap = HashMap<String, (Vec<IpAddr>, u16)>;
+pub const DEFAULT_DISCOVERY_CACHE_CAPACITY: usize = 8192;
+
+/// Bounded insertion-ordered map with $O(1)$ amortized lookup, insertion, and
+/// FIFO eviction of the oldest unrefreshed entry once `capacity` is reached.
+#[derive(Clone, Debug)]
+pub struct BoundedCache<K, V> {
+    map: HashMap<K, (V, u64)>,
+    order: VecDeque<(K, u64)>,
+    next_generation: u64,
+    capacity: usize,
+}
+
+impl<K, V> Default for BoundedCache<K, V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<K, V> BoundedCache<K, V> {
+    pub fn new() -> Self {
+        Self::with_capacity(DEFAULT_DISCOVERY_CACHE_CAPACITY)
+    }
+
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            next_generation: 0,
+            capacity,
+        }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
+}
+
+impl<K: Eq + Hash, V> BoundedCache<K, V> {
+    pub fn contains_key<Q>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.map.contains_key(key)
+    }
+
+    pub fn get<Q>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.map.get(key).map(|(value, _)| value)
+    }
+
+    pub fn remove<Q>(&mut self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let removed = self.map.remove(key).map(|(value, _)| value);
+        self.maybe_compact_order();
+        removed
+    }
+
+    fn maybe_compact_order(&mut self) {
+        let compact_threshold = self.capacity.saturating_mul(2).max(16);
+        if self.order.len() > compact_threshold {
+            self.order.retain(|(key, generation)| {
+                self.map
+                    .get(key)
+                    .is_some_and(|(_, current_gen)| current_gen == generation)
+            });
+        }
+    }
+}
+
+impl<K: Clone + Eq + Hash, V> BoundedCache<K, V> {
+    pub fn insert(&mut self, key: K, value: V) -> Option<V> {
+        if self.capacity == 0 {
+            return None;
+        }
+        self.next_generation = self.next_generation.wrapping_add(1);
+        let generation = self.next_generation;
+        let previous = self
+            .map
+            .insert(key.clone(), (value, generation))
+            .map(|(old, _)| old);
+        self.order.push_back((key, generation));
+
+        while self.map.len() > self.capacity {
+            let Some((oldest_key, oldest_gen)) = self.order.pop_front() else {
+                break;
+            };
+            let should_evict = self
+                .map
+                .get(&oldest_key)
+                .is_some_and(|(_, current_gen)| *current_gen == oldest_gen);
+            if should_evict {
+                self.map.remove(&oldest_key);
+            }
+        }
+        self.maybe_compact_order();
+        previous
+    }
+}
+
+pub type TlsNameMap = BoundedCache<String, (Vec<IpAddr>, u16)>;
 type RateLimitState = (Instant, u32); // Time if last failed try, number of failed tries
 
 pub type RoomMutexMap = MutexMap<OwnedRoomId, ()>;
 pub type RoomMutexGuard = MutexMapGuard<OwnedRoomId, ()>;
 
 pub type LazyRwLock<T> = LazyLock<RwLock<T>>;
-pub static TLS_NAME_OVERRIDE: LazyRwLock<TlsNameMap> = LazyLock::new(Default::default);
+pub static TLS_NAME_OVERRIDE: LazyLock<Arc<RwLock<TlsNameMap>>> = LazyLock::new(Default::default);
 pub static BAD_EVENT_RATE_LIMITER: LazyRwLock<HashMap<OwnedEventId, RateLimitState>> =
     LazyLock::new(Default::default);
 pub static BAD_SIGNATURE_RATE_LIMITER: LazyRwLock<HashMap<Vec<String>, RateLimitState>> =

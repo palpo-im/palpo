@@ -116,11 +116,20 @@ pub fn start_expiry_sweeper() {
         }
         let mut interval = tokio::time::interval(TYPING_EXPIRY_SWEEP);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut ticks = 0u32;
         loop {
             interval.tick().await;
             if let Err(e) = publish_expired_typings().await {
                 // Retried on the next tick; a lost tick only delays the expiry.
                 tracing::warn!(error = ?e, "failed to publish expired typing notifications");
+            }
+            ticks = ticks.wrapping_add(1);
+            if ticks.is_multiple_of(60)
+                && let Err(e) =
+                    data::room::typing::delete_all_expired_typings(UnixMillis::now().get() as i64)
+                        .await
+            {
+                tracing::warn!(error = ?e, "failed to prune expired typing rows");
             }
         }
     });
@@ -152,6 +161,28 @@ pub async fn all_typings(
     Ok(SyncEphemeralRoomEvent {
         content: TypingEventContent { user_ids },
     })
+}
+
+/// Returns typing EDUs across `room_ids` for rooms with active typers or a
+/// typing change since `since_sn` (when `since_sn > 0`), without read-path deletes.
+pub async fn typings_for_sync(
+    room_ids: &[&RoomId],
+    since_sn: i64,
+) -> AppResult<std::collections::BTreeMap<OwnedRoomId, SyncEphemeralRoomEvent<TypingEventContent>>>
+{
+    let now_ms = UnixMillis::now().get() as i64;
+    let grouped = data::room::typing::typing_for_rooms_since(room_ids, since_sn, now_ms).await?;
+    Ok(grouped
+        .into_iter()
+        .map(|(room_id, user_ids)| {
+            (
+                room_id,
+                SyncEphemeralRoomEvent {
+                    content: TypingEventContent { user_ids },
+                },
+            )
+        })
+        .collect())
 }
 
 async fn federation_send(room_id: &RoomId, user_id: &UserId, typing: bool) -> AppResult<()> {

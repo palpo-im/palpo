@@ -113,7 +113,7 @@ pub(crate) async fn send_request(
     let url = request.url().clone();
 
     debug!("sending request to {destination} at {url}");
-    let response = sending::federation_client().execute(request).await;
+    let response = sending::execute_federation_request(destination, request).await;
 
     match response {
         Ok(response) => {

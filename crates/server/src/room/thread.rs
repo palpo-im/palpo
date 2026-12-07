@@ -249,6 +249,88 @@ pub async fn add_to_thread(thread_id: &EventId, pdu: &SnPduEvent) -> AppResult<(
     Ok(())
 }
 
+/// Prepare updated thread-root `event_datas` payloads when `redacted_pdu` is embedded
+/// in a thread root's persisted `unsigned.m.relations.m.thread.latest_event`.
+pub(crate) async fn prepare_scrubbed_thread_roots(
+    redacted_pdu: &SnPduEvent,
+) -> AppResult<Vec<(OwnedEventId, serde_json::Value)>> {
+    use std::collections::BTreeSet;
+
+    use diesel::prelude::*;
+    use horme::{OptionalExtension as _, RunQueryDsl};
+
+    use crate::core::serde::to_canonical_object;
+    use crate::data::schema::{event_datas, event_points, event_relations, threads};
+
+    let mut candidate_roots = BTreeSet::new();
+    if let Some(Some(root_id)) = event_points::table
+        .find(&redacted_pdu.event_id)
+        .select(event_points::thread_id)
+        .first::<Option<OwnedEventId>>(&mut data::db())
+        .await
+        .optional()?
+    {
+        candidate_roots.insert(root_id);
+    }
+    for root_id in threads::table
+        .filter(threads::room_id.eq(&redacted_pdu.room_id))
+        .filter(threads::last_id.eq(&redacted_pdu.event_id))
+        .select(threads::event_id)
+        .load::<OwnedEventId>(&mut data::db())
+        .await?
+    {
+        candidate_roots.insert(root_id);
+    }
+    for root_id in event_relations::table
+        .filter(event_relations::room_id.eq(&redacted_pdu.room_id))
+        .filter(event_relations::child_id.eq(&redacted_pdu.event_id))
+        .filter(event_relations::rel_type.eq("m.thread"))
+        .select(event_relations::event_id)
+        .load::<OwnedEventId>(&mut data::db())
+        .await?
+    {
+        candidate_roots.insert(root_id);
+    }
+
+    if candidate_roots.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let scrubbed_latest: serde_json::Value = serde_json::from_str(
+        redacted_pdu
+            .to_message_like_event_without_transaction_id()
+            .as_str(),
+    )?;
+    let mut updates = Vec::new();
+    for root_id in candidate_roots {
+        let Some((room_id, mut root_json)) = event_datas::table
+            .filter(event_datas::event_id.eq(&root_id))
+            .select((event_datas::room_id, event_datas::json_data))
+            .first::<(OwnedRoomId, serde_json::Value)>(&mut data::db())
+            .await
+            .optional()?
+        else {
+            continue;
+        };
+        if room_id != redacted_pdu.room_id {
+            continue;
+        }
+        let matches_latest = root_json
+            .pointer("/unsigned/m.relations/m.thread/latest_event/event_id")
+            .and_then(|v| v.as_str())
+            == Some(redacted_pdu.event_id.as_str());
+        if !matches_latest {
+            continue;
+        }
+        root_json["unsigned"]["m.relations"]["m.thread"]["latest_event"] = scrubbed_latest.clone();
+        let canonical = to_canonical_object(&root_json)
+            .map(|obj| serde_json::to_value(obj).expect("CanonicalJsonObject serializes"))
+            .unwrap_or(root_json);
+        updates.push((root_id, canonical));
+    }
+    Ok(updates)
+}
+
 #[cfg(test)]
 mod pagination_tests {
     use std::collections::HashSet;

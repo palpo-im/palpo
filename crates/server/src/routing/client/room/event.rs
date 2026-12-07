@@ -40,6 +40,9 @@ pub(super) async fn get_room_event(
     let authed = depot.authed_info()?;
 
     let event = DbEvent::get_by_id(&args.event_id).await?;
+    if event.room_id != args.room_id {
+        return Err(MatrixError::not_found("Event not found.").into());
+    }
     if event.rejection_reason.is_some() {
         warn!("event {} is rejected", &args.event_id);
         return Err(MatrixError::not_found("event not found").into());
@@ -50,6 +53,9 @@ pub(super) async fn get_room_event(
     }
 
     let mut event = timeline::get_pdu(&args.event_id).await?;
+    if event.room_id != args.room_id {
+        return Err(MatrixError::not_found("Event not found.").into());
+    }
 
     if !state::user_can_see_event(authed.user_id(), &args.event_id).await? {
         return Err(MatrixError::not_found("event not found").into());
@@ -81,7 +87,18 @@ pub(super) async fn report(
     depot: &mut Depot,
 ) -> EmptyResult {
     let authed = depot.authed_info()?;
-    let pdu = timeline::get_pdu(&args.event_id).await?;
+    let pdu = match timeline::get_pdu(&args.event_id).await {
+        Ok(pdu) => pdu,
+        Err(e) if e.is_not_found() => {
+            return Err(MatrixError::not_found("Event not found.").into());
+        }
+        Err(e) => return Err(e),
+    };
+    if pdu.room_id != args.room_id
+        || !state::user_can_see_event(authed.user_id(), &args.event_id).await?
+    {
+        return Err(MatrixError::not_found("Event not found.").into());
+    }
     let body = body.into_inner();
 
     if let Some(true) = body.score.map(|s| !(-100..=0).contains(&s)) {
@@ -169,6 +186,9 @@ pub(super) async fn get_context(
         .await
         .map_err(|_| MatrixError::not_found("base event id not found"))?;
     let mut base_event = timeline::get_pdu(&args.event_id).await?;
+    if base_event.room_id != args.room_id {
+        return Err(MatrixError::not_found("Event not found.").into());
+    }
     let room_id = base_event.room_id.clone();
 
     if !state::user_can_see_event(sender_id, &args.event_id).await? {
@@ -348,23 +368,38 @@ pub(super) async fn send_redact(
     let authed = depot.authed_info()?;
 
     let state_lock = crate::room::lock_state(&args.room_id).await;
+    let room_version = crate::room::get_version(&args.room_id).await?;
+    let version_rules = crate::room::get_version_rules(&room_version)?;
+    let (content, redacts) = if version_rules.redaction.content_field_redacts {
+        (
+            RoomRedactionEventContent {
+                redacts: Some(args.event_id.clone()),
+                reason: body.reason.clone(),
+            },
+            None,
+        )
+    } else {
+        (
+            RoomRedactionEventContent {
+                redacts: None,
+                reason: body.reason.clone(),
+            },
+            Some(args.event_id.clone()),
+        )
+    };
     let endpoint = format!("room/redact/{}", args.event_id);
     let event_id = timeline::build_and_append_pdu_with_transaction(
         PduBuilder {
             event_type: TimelineEventType::RoomRedaction,
-            content: to_raw_value(&RoomRedactionEventContent {
-                redacts: Some(args.event_id.clone()),
-                reason: body.reason.clone(),
-            })
-            .expect("event is valid, we just created it"),
-            redacts: Some(args.event_id),
+            content: to_raw_value(&content).expect("event is valid, we just created it"),
+            redacts,
             unsigned: [("transaction_id".to_owned(), to_raw_value(&args.txn_id)?)].into(),
             transaction_device: authed.device_id().map(ToOwned::to_owned),
             ..Default::default()
         },
         authed.user_id(),
         &args.room_id,
-        &crate::room::get_version(&args.room_id).await?,
+        &room_version,
         &state_lock,
         Some((&endpoint, &args.txn_id, authed.device_id())),
     )
@@ -503,6 +538,10 @@ pub(super) async fn timestamp_to_event(
 #[cfg(test)]
 #[path = "context_filter_tests.rs"]
 mod context_filter_tests;
+
+#[cfg(test)]
+#[path = "redaction_review_tests.rs"]
+mod redaction_review_tests;
 
 #[cfg(test)]
 mod transaction_tests {

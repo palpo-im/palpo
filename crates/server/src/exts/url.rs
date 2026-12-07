@@ -1,16 +1,16 @@
-use std::collections::HashMap;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use hickory_resolver::proto::rr::rdata::SRV;
+use ipaddress::IPAddress;
 use salvo::http::headers::{CacheControl, Header};
 
 use crate::core::identifiers::*;
-use crate::{LazyRwLock, sending};
+use crate::{BoundedCache, LazyRwLock, TlsNameMap, sending};
 
-type WellKnownMap = HashMap<OwnedServerName, DestinationResponse>;
+pub type WellKnownMap = BoundedCache<OwnedServerName, DestinationResponse>;
 pub static ACTUAL_DESTINATION_CACHE: LazyRwLock<WellKnownMap> = LazyLock::new(Default::default); // actual_destination, host
 pub trait GetUrlOrigin {
     fn origin(&self) -> impl Future<Output = String>;
@@ -59,6 +59,7 @@ impl GetUrlOrigin for ServerName {
                     srv_expires,
                     well_known_expires,
                     well_known_host,
+                    ..
                 } => {
                     if well_known_expires < Instant::now() {
                         find_actual_destination(self, None, false, None).await
@@ -72,6 +73,7 @@ impl GetUrlOrigin for ServerName {
                     well_known_retry,
                     well_known_backoff_mins,
                     srv_expires,
+                    ..
                 } => {
                     if well_known_retry < Instant::now() {
                         find_actual_destination(self, None, false, Some(well_known_backoff_mins))
@@ -175,6 +177,7 @@ pub enum DestType {
         srv_expires: Instant,
         well_known_expires: Instant,
         well_known_host: String,
+        srv_ips: Arc<[IpAddr]>,
     },
     WellKnown {
         expires: Instant,
@@ -183,12 +186,53 @@ pub enum DestType {
         srv_expires: Instant,
         well_known_retry: Instant,
         well_known_backoff_mins: u16,
+        srv_ips: Arc<[IpAddr]>,
     },
     IsIpOrHasPort,
     LookupFailed {
         well_known_retry: Instant,
         well_known_backoff_mins: u16,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SrvDestinationOverride {
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) ips: Arc<[IpAddr]>,
+}
+
+pub(crate) fn srv_override_for_federation_request(
+    destination: &ServerName,
+    url: &url::Url,
+) -> Option<SrvDestinationOverride> {
+    let dest_str = destination.as_str();
+    if get_ip_with_port(dest_str).is_some() || dest_str.contains(':') {
+        return None;
+    }
+    let cached = crate::ACTUAL_DESTINATION_CACHE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(destination)
+        .cloned()?;
+    let srv_ips = match &cached.dest_type {
+        DestType::Srv { srv_ips, .. } | DestType::WellKnownSrv { srv_ips, .. } => srv_ips.clone(),
+        DestType::WellKnown { .. } | DestType::IsIpOrHasPort | DestType::LookupFailed { .. } => {
+            return None;
+        }
+    };
+    let FedDest::Named(srv_host, _) = &cached.actual_destination else {
+        return None;
+    };
+    let srv_port = cached.actual_destination.port()?;
+    if url.host_str() != Some(srv_host.as_str()) || url.port_or_known_default() != Some(srv_port) {
+        return None;
+    }
+    Some(SrvDestinationOverride {
+        host: srv_host.clone(),
+        port: srv_port,
+        ips: srv_ips,
+    })
 }
 
 /// Implemented according to the specification at <https://spec.matrix.org/v1.11/server-server-api/#resolving-server-names>
@@ -212,17 +256,17 @@ async fn find_actual_destination(
 
     let (actual_destination, dest_type) = if only_request_srv {
         let destination_str = well_known_dest.unwrap_or(destination_str);
-        let (dest, expires) = get_srv_destination(destination_str).await;
+        let (dest, srv_found) = get_srv_destination(destination_str).await;
         let well_known_retry =
             Instant::now() + Duration::from_secs((60 * next_backoff_mins).into());
         (
             dest,
-            if let Some(expires) = expires {
+            if let Some((expires, srv_ips)) = srv_found {
                 DestType::Srv {
                     well_known_backoff_mins: next_backoff_mins,
                     srv_expires: expires,
-
                     well_known_retry,
+                    srv_ips,
                 }
             } else {
                 DestType::LookupFailed {
@@ -265,15 +309,16 @@ async fn find_actual_destination(
                                         )
                                     } else {
                                         debug!("Delegated hostname has no port in this branch");
-                                        let (dest, srv_expires) =
+                                        let (dest, srv_found) =
                                             get_srv_destination(delegated_hostname.clone()).await;
                                         (
                                             dest,
-                                            if let Some(srv_expires) = srv_expires {
+                                            if let Some((srv_expires, srv_ips)) = srv_found {
                                                 DestType::WellKnownSrv {
                                                     srv_expires,
                                                     well_known_expires: timestamp,
                                                     well_known_host: delegated_hostname,
+                                                    srv_ips,
                                                 }
                                             } else {
                                                 DestType::WellKnown { expires: timestamp }
@@ -285,16 +330,17 @@ async fn find_actual_destination(
                         }
                         None => {
                             debug!("4: No .well-known or an error occured");
-                            let (dest, expires) = get_srv_destination(destination_str).await;
+                            let (dest, srv_found) = get_srv_destination(destination_str).await;
                             let well_known_retry = Instant::now()
                                 + Duration::from_secs((60 * next_backoff_mins).into());
                             (
                                 dest,
-                                if let Some(expires) = expires {
+                                if let Some((expires, srv_ips)) = srv_found {
                                     DestType::Srv {
                                         srv_expires: expires,
                                         well_known_retry,
                                         well_known_backoff_mins: next_backoff_mins,
+                                        srv_ips,
                                     }
                                 } else {
                                     DestType::LookupFailed {
@@ -324,39 +370,88 @@ async fn find_actual_destination(
     response.actual_destination
 }
 
+pub(crate) fn apply_srv_override_with(
+    overrides: &mut TlsNameMap,
+    delegated_hostname: &str,
+    resolved_ips: impl IntoIterator<Item = IpAddr>,
+    port: u16,
+    denied: &[IPAddress],
+) -> bool {
+    let allowed_ips: Vec<IpAddr> = if denied.is_empty() {
+        resolved_ips.into_iter().collect()
+    } else {
+        resolved_ips
+            .into_iter()
+            .filter(|ip| crate::config::ip_is_allowed_by_cidrs(*ip, denied))
+            .collect()
+    };
+    if allowed_ips.is_empty() {
+        overrides.remove(delegated_hostname);
+        false
+    } else {
+        overrides.insert(delegated_hostname.to_owned(), (allowed_ips, port));
+        true
+    }
+}
+
 /// Looks up the SRV records for federation usage
 ///
 /// If no timestamp is returned, that means no SRV record was found
-async fn get_srv_destination(delegated_hostname: String) -> (FedDest, Option<Instant>) {
+async fn get_srv_destination(
+    delegated_hostname: String,
+) -> (FedDest, Option<(Instant, Arc<[IpAddr]>)>) {
     if let Some((hostname_override, timestamp)) = query_srv_record(&delegated_hostname).await {
         debug!("SRV lookup successful");
         let force_port = hostname_override.port();
+        let effective_port = force_port.unwrap_or(8448);
 
-        if let Ok(override_ip) = crate::dns_resolver()
+        let srv_ips: Arc<[IpAddr]> = if let Ok(override_ip) = crate::dns_resolver()
             .lookup_ip(hostname_override.hostname())
             .await
         {
-            if let Ok(mut guard) = crate::TLS_NAME_OVERRIDE.write() {
-                guard.insert(
-                    delegated_hostname.clone(),
-                    (override_ip.iter().collect(), force_port.unwrap_or(8448)),
-                );
+            let denied = crate::config::cidr_range_denylist();
+            let allowed_ips: Vec<IpAddr> = if denied.is_empty() {
+                override_ip.iter().collect()
+            } else {
+                override_ip
+                    .iter()
+                    .filter(|ip| crate::config::ip_is_allowed_by_cidrs(*ip, denied))
+                    .collect()
+            };
+            let admitted = if let Ok(mut guard) = crate::TLS_NAME_OVERRIDE.write() {
+                apply_srv_override_with(
+                    &mut guard,
+                    &delegated_hostname,
+                    allowed_ips.iter().copied(),
+                    effective_port,
+                    denied,
+                )
+            } else {
+                false
+            };
+            if !admitted {
+                warn!("SRV target for {delegated_hostname} resolved to no allowed IP addresses");
             }
+            allowed_ips.into()
         } else {
             // Removing in case there was previously a SRV record
             if let Ok(mut guard) = crate::TLS_NAME_OVERRIDE.write() {
                 guard.remove(&delegated_hostname);
             }
             warn!("Using SRV record, but could not resolve to IP");
-        }
+            Vec::<IpAddr>::new().into()
+        };
 
         if let Some(port) = force_port {
             (
                 FedDest::Named(delegated_hostname, format!(":{port}")),
-                Some(timestamp),
+                Some((timestamp, srv_ips)),
             )
         } else {
-            (add_port_to_hostname(&delegated_hostname), Some(timestamp))
+            (
+                add_port_to_hostname(&delegated_hostname),
+                Some((timestamp, srv_ips)),
+            )
         }
     } else {
         // Removing in case there was previously a SRV record

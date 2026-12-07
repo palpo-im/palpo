@@ -8,7 +8,7 @@ use salvo::test::{RequestBuilder, ResponseExt, TestClient};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::{OidcSession, Url};
+use super::{OidcSession, Url, encode_oidc_session_cookie};
 
 async fn send(request: RequestBuilder, service: &Service) -> Response {
     let router = service.router();
@@ -194,12 +194,68 @@ async fn run() {
     }
     assert_eq!(exchanges.load(Ordering::SeqCst), 0);
 
-    // Revalidate a cookie whose destination was changed after the login began.
-    // A forged/legacy cookie must not reach even the IdP token endpoint.
+    // Unsigned or tampered session cookies must be rejected with 401 before
+    // contacting the IdP token endpoint.
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
+    let trusted_session = OidcSession {
+        state: "state-for-trusted-client".to_owned(),
+        code_verifier: Some("verifier".to_owned()),
+        provider: "test".to_owned(),
+        redirect_url: Some("https://client.example/callback".to_owned()),
+        created_at: now,
+    };
+    let raw_cookie = cookie::Cookie::new(
+        "oidc_session",
+        serde_json::to_string(&trusted_session).unwrap(),
+    )
+    .encoded()
+    .to_string();
+    let signed_trusted = encode_oidc_session_cookie(&trusted_session).unwrap();
+    let (_, valid_tag) = signed_trusted.rsplit_once('.').unwrap();
+    let tampered_cookie = format!("oidc_session=s1.e30.{valid_tag}");
+    for forged_cookie in [raw_cookie, tampered_cookie] {
+        let mut response = send(
+            TestClient::get(
+                "http://localhost/_matrix/client/oidc/callback?code=valid-code&state=state-for-trusted-client",
+            )
+            .add_header("Cookie", forged_cookie, true),
+            &service,
+        )
+        .await;
+        assert_eq!(response.status_code, Some(StatusCode::UNAUTHORIZED));
+        assert!(!response.headers().contains_key("location"));
+        assert_eq!(
+            response.take_json::<Value>().await.unwrap()["errcode"],
+            "M_UNAUTHORIZED"
+        );
+        assert_eq!(token_count().await, 0);
+        assert_eq!(exchanges.load(Ordering::SeqCst), 0);
+    }
+
+    // Multi-byte UTF-8 state values crossing the 8-byte log truncation boundary
+    // must fail CSRF validation cleanly with 403 rather than panicking.
+    let mut utf8_callback = Url::parse("http://localhost/_matrix/client/oidc/callback").unwrap();
+    utf8_callback
+        .query_pairs_mut()
+        .append_pair("code", "valid-code")
+        .append_pair("state", "éaaaaaaa");
+    let response = send(
+        TestClient::get(utf8_callback).add_header(
+            "Cookie",
+            format!("oidc_session={signed_trusted}"),
+            true,
+        ),
+        &service,
+    )
+    .await;
+    assert_eq!(response.status_code, Some(StatusCode::FORBIDDEN));
+    assert_eq!(exchanges.load(Ordering::SeqCst), 0);
+
+    // Revalidate a signed cookie whose destination was removed from the allowlist
+    // after login began; it must still not reach the IdP token endpoint.
     let session = OidcSession {
         state: "state-for-denied-client".to_owned(),
         code_verifier: Some("verifier".to_owned()),
@@ -207,10 +263,12 @@ async fn run() {
         redirect_url: Some("https://evil.example/callback".to_owned()),
         created_at: now,
     };
-    let session_json = serde_json::to_string(&session).unwrap();
-    let cookie = cookie::Cookie::new("oidc_session", session_json)
-        .encoded()
-        .to_string();
+    let cookie = cookie::Cookie::new(
+        "oidc_session",
+        encode_oidc_session_cookie(&session).unwrap(),
+    )
+    .encoded()
+    .to_string();
     let response = send(TestClient::get("http://localhost/_matrix/client/oidc/callback?code=valid-code&state=state-for-denied-client")
         .add_header("Cookie", cookie, true), &service).await;
     assert_eq!(response.status_code, Some(StatusCode::FORBIDDEN));
@@ -237,13 +295,10 @@ async fn run() {
                 .query_pairs()
                 .any(|(key, value)| key == "code_challenge_method" && value == "S256")
         );
-        let cookie = response.headers()["set-cookie"]
-            .to_str()
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap()
-            .to_owned();
+        let set_cookie = response.headers()["set-cookie"].to_str().unwrap();
+        assert!(set_cookie.contains("Path=/_matrix/client"), "{set_cookie}");
+        let cookie = set_cookie.split(';').next().unwrap().to_owned();
+        assert!(cookie.starts_with("oidc_session=s1."), "{cookie}");
         let mut callback = Url::parse("http://localhost/_matrix/client/oidc/callback").unwrap();
         callback
             .query_pairs_mut()
@@ -255,6 +310,16 @@ async fn run() {
         )
         .await;
         assert_eq!(response.status_code, Some(StatusCode::FOUND));
+        let cleared_cookie = response.headers()["set-cookie"].to_str().unwrap();
+        assert!(
+            cleared_cookie.starts_with("oidc_session=;"),
+            "{cleared_cookie}"
+        );
+        assert!(cleared_cookie.contains("Max-Age=0"), "{cleared_cookie}");
+        assert!(
+            cleared_cookie.contains("Path=/_matrix/client"),
+            "{cleared_cookie}"
+        );
         let destination = Url::parse(response.headers()["location"].to_str().unwrap()).unwrap();
         let token = destination
             .query_pairs()

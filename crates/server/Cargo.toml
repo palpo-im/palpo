@@ -176,7 +176,7 @@ reqwest = { workspace = true, features = ["json"] }
 reqwest-middleware = { workspace = true }
 reqwest-retry = { workspace = true }
 ring = { workspace = true }
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
 rust-argon2 = { workspace = true }
 salvo = { workspace = true, features = [
     "compression",
@@ -205,7 +205,7 @@ strum_macros = { workspace = true }
 tempfile = { workspace = true }
 termimad = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["macros", "parking_lot", "process"] }
+tokio = { workspace = true, features = ["macros", "parking_lot", "process", "signal"] }
 tokio-stream = { workspace = true, features = ["sync"] }
 tokio-util = { workspace = true, features = ["io"] }
 toml = { workspace = true, features = ["serde"] }

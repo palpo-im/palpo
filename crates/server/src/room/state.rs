@@ -28,12 +28,12 @@ use crate::core::room::{AllowRule, JoinRule, RoomMembership};
 use crate::core::room_version_rules::AuthorizationRules;
 use crate::core::serde::{JsonValue, RawJson, RawJsonValue};
 use crate::core::state::StateMap;
-use crate::core::{EventId, OwnedEventId, RoomId, UserId};
+use crate::core::{EventId, OwnedEventId, RoomId, Seqnum, UserId};
 use crate::data::connect;
 pub use crate::data::room::DbRoomStateDelta;
 use crate::data::room::{NewDbEventMissing, NewDbTimelineGap};
 use crate::data::schema::*;
-use crate::event::{PduEvent, ensure_frame_id_by_sn, update_before_frame_id, update_frame_id};
+use crate::event::{PduEvent, update_before_frame_id, update_frame_id};
 use crate::room::timeline;
 use crate::{
     AppError, AppResult, MatrixError, RoomMutexGuard, SnPduEvent, membership, room, sending, utils,
@@ -316,14 +316,9 @@ pub async fn append_to_state(new_pdu: &SnPduEvent) -> AppResult<i64> {
 
         let replaces = states_parents
             .last()
-            .map(|info| {
-                info.full_state
-                    .iter()
-                    .find(|bytes| bytes.starts_with(&field_id.to_be_bytes()))
-            })
-            .unwrap_or_default();
+            .and_then(|info| find_compressed_event(&info.full_state, field_id));
 
-        if Some(&new_compressed_event) == replaces {
+        if Some(new_compressed_event) == replaces {
             let frame_id = prev_frame_id
                 .ok_or_else(|| MatrixError::invalid_param("Room previous point must exists."))?;
             // Federation may have already resolved this event into current
@@ -338,7 +333,7 @@ pub async fn append_to_state(new_pdu: &SnPduEvent) -> AppResult<i64> {
 
         let mut disposed = CompressedState::new();
         if let Some(replaces) = replaces {
-            disposed.insert(*replaces);
+            disposed.insert(replaces);
         }
 
         let hash_data = utils::hash_keys([new_compressed_event.as_bytes()].into_iter());
@@ -679,6 +674,23 @@ pub async fn update_backward_extremities(pdu: &SnPduEvent) -> AppResult<()> {
     Ok(())
 }
 
+/// Look up the single `CompressedEvent` for `field_id` in $O(\log S)$ memory.
+///
+/// `CompressedEvent([u8; 16])` derives `Ord` over unsigned big-endian bytes
+/// (`0..8` = `field_id.to_be_bytes()`, `8..16` = `event_sn.to_be_bytes()`). In
+/// unsigned byte order, `0_i64` (`[0x00; 8]`) is the minimum suffix and
+/// `-1_i64` (`[0xff; 8]`) is the maximum suffix, covering all positive and
+/// negative (backfilled) `Seqnum`s.
+pub(crate) fn find_compressed_event(
+    state: &CompressedState,
+    field_id: i64,
+) -> Option<CompressedEvent> {
+    state
+        .range(CompressedEvent::new(field_id, 0)..=CompressedEvent::new(field_id, -1))
+        .next()
+        .copied()
+}
+
 /// This fetches auth events from the current state.
 #[tracing::instrument]
 pub async fn get_auth_events(
@@ -697,11 +709,22 @@ pub async fn get_auth_events(
 
     let auth_types =
         crate::core::state::auth_types_for_event(kind, sender, state_key, content, auth_rules)?;
-    let mut sauth_events = HashMap::new();
+    if auth_types.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let mut sauth_events = HashMap::with_capacity(auth_types.len());
     for (event_type, state_key) in auth_types {
-        if let Ok(field_id) = ensure_field_id(&event_type.to_string().into(), &state_key).await {
-            sauth_events.insert(field_id, (event_type, state_key));
+        match get_field_id(&event_type, &state_key).await {
+            Ok(field_id) => {
+                sauth_events.insert(field_id, (event_type, state_key));
+            }
+            Err(e) if e.is_not_found() => {}
+            Err(e) => return Err(e),
         }
+    }
+    if sauth_events.is_empty() {
+        return Ok(HashMap::new());
     }
 
     let full_state = load_frame_info(frame_id)
@@ -709,15 +732,48 @@ pub async fn get_auth_events(
         .pop()
         .expect("there is always one layer")
         .full_state;
-    let mut state_map = StateMap::new();
-    for state in full_state.iter() {
-        let (state_key_id, event_id) = state.split().await?;
-        if let Some(key) = sauth_events.remove(&state_key_id) {
-            if let Ok(pdu) = timeline::get_pdu(&event_id).await {
-                state_map.insert(key, pdu);
-            } else {
-                tracing::warn!("pdu is not found: {}", event_id);
-            }
+
+    let mut matched = Vec::with_capacity(sauth_events.len());
+    for (field_id, key) in sauth_events {
+        if let Some(compressed) = find_compressed_event(&full_state, field_id) {
+            matched.push((compressed.event_sn(), key));
+        }
+    }
+    if matched.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let matched_sns: Vec<Seqnum> = matched.iter().map(|(sn, _)| *sn).collect();
+    let sn_to_id: HashMap<Seqnum, OwnedEventId> = event_points::table
+        .filter(event_points::event_sn.eq_any(&matched_sns))
+        .select((event_points::event_sn, event_points::event_id))
+        .load::<(Seqnum, OwnedEventId)>(&mut crate::data::db())
+        .await?
+        .into_iter()
+        .collect();
+
+    let mut resolved = Vec::with_capacity(matched.len());
+    let mut event_ids = Vec::with_capacity(matched.len());
+    for (sn, key) in matched {
+        let event_id = sn_to_id
+            .get(&sn)
+            .cloned()
+            .ok_or(diesel::result::Error::NotFound)?;
+        event_ids.push(event_id.clone());
+        resolved.push((event_id, key));
+    }
+
+    let pdus: HashMap<OwnedEventId, SnPduEvent> = timeline::get_pdus(&event_ids)
+        .await?
+        .into_iter()
+        .map(|pdu| (pdu.event_id.clone(), pdu))
+        .collect();
+    let mut state_map = StateMap::with_capacity(resolved.len());
+    for (event_id, key) in resolved {
+        if let Some(pdu) = pdus.get(&event_id) {
+            state_map.insert(key, pdu.clone());
+        } else {
+            tracing::warn!("pdu is not found: {}", event_id);
         }
     }
     Ok(state_map)
@@ -833,9 +889,7 @@ pub async fn get_state_event_id(
         .pop()
         .expect("there is always one layer")
         .full_state;
-    let compressed = full_state
-        .iter()
-        .find(|bytes| bytes.starts_with(&state_key_id.to_be_bytes()));
+    let compressed = find_compressed_event(&full_state, state_key_id);
     let event_id = if let Some(compressed) = compressed {
         compressed.split().await.ok().map(|(_, id)| id)
     } else {
@@ -1100,35 +1154,39 @@ pub async fn user_can_redact(
     room_id: &RoomId,
     federation: bool,
 ) -> AppResult<bool> {
-    let redacting_event = timeline::get_pdu(redacts).await;
+    let redacting_event = match timeline::get_pdu(redacts).await {
+        Ok(pdu) => Some(pdu),
+        Err(e) if e.is_not_found() => None,
+        Err(e) => return Err(e),
+    };
 
-    if redacting_event
-        .as_ref()
-        .is_ok_and(|pdu| pdu.event_ty == TimelineEventType::RoomCreate)
-    {
-        return Err(MatrixError::forbidden(
-            "Redacting m.room.create is not safe, forbidding.",
-            None,
-        )
-        .into());
-    }
+    if let Some(pdu) = &redacting_event {
+        if pdu.room_id != room_id {
+            return Ok(false);
+        }
 
-    if redacting_event
-        .as_ref()
-        .is_ok_and(|pdu| pdu.event_ty == TimelineEventType::RoomServerAcl)
-    {
-        return Err(MatrixError::forbidden(
-            "Redacting m.room.server_acl will result in the room being inaccessible for \
+        if pdu.event_ty == TimelineEventType::RoomCreate {
+            return Err(MatrixError::forbidden(
+                "Redacting m.room.create is not safe, forbidding.",
+                None,
+            )
+            .into());
+        }
+
+        if pdu.event_ty == TimelineEventType::RoomServerAcl {
+            return Err(MatrixError::forbidden(
+                "Redacting m.room.server_acl will result in the room being inaccessible for \
     			 everyone (empty allow key), forbidding.",
-            None,
-        )
-        .into());
+                None,
+            )
+            .into());
+        }
     }
 
     if let Ok(power_levels) = super::get_power_levels(room_id).await {
         Ok(power_levels.user_can_redact_event_of_other(sender)
             || power_levels.user_can_redact_own_event(sender)
-                && if let Ok(redacting_event) = redacting_event {
+                && if let Some(redacting_event) = redacting_event {
                     if federation {
                         redacting_event.sender.server_name() == sender.server_name()
                     } else {
@@ -1139,13 +1197,19 @@ pub async fn user_can_redact(
                 })
     } else {
         // Falling back on m.room.create to judge power level
-        if let Ok(room_create) =
-            super::get_state(room_id, &StateEventType::RoomCreate, "", None).await
-        {
-            Ok(room_create.sender == sender
-                || redacting_event
-                    .as_ref()
-                    .is_ok_and(|redacting_event| redacting_event.sender == sender))
+        if let Ok(room_create) = super::get_create(room_id).await {
+            let is_creator = room_create
+                .creators()
+                .map(|creators| creators.contains(sender))
+                .unwrap_or_else(|_| room_create.sender == sender);
+            Ok(is_creator
+                || redacting_event.as_ref().is_some_and(|redacting_event| {
+                    if federation {
+                        redacting_event.sender.server_name() == sender.server_name()
+                    } else {
+                        redacting_event.sender == sender
+                    }
+                }))
         } else {
             Err(AppError::public(
                 "No m.room.power_levels or m.room.create events in database for room",
@@ -1307,10 +1371,21 @@ pub async fn save_state(
             disposed: Arc::new(CompressedState::new()),
         });
     }
-    for new_compressed_event in new_compressed_events.iter() {
+    let candidate_sns: Vec<Seqnum> = new_compressed_events
+        .iter()
+        .map(CompressedEvent::event_sn)
+        .collect();
+    for chunk in candidate_sns.chunks(4_096) {
         // Retained events keep the frame published at their original position.
         // Rebinding them here would make a pre-join sync cursor see the join.
-        ensure_frame_id_by_sn(new_compressed_event.event_sn(), new_frame_id).await?;
+        diesel::update(
+            event_points::table
+                .filter(event_points::event_sn.eq_any(chunk))
+                .filter(event_points::frame_id.is_null()),
+        )
+        .set(event_points::frame_id.eq(Some(new_frame_id)))
+        .execute(&mut crate::data::db())
+        .await?;
     }
 
     let states_parents = if let Some(prev_frame_id) = prev_frame_id {
@@ -1423,6 +1498,10 @@ pub fn allowed_room_ids(join_rule: JoinRule) -> Vec<OwnedRoomId> {
     }
     room_ids
 }
+
+#[cfg(test)]
+#[path = "state/auth_batch_review_tests.rs"]
+mod auth_batch_review_tests;
 
 #[cfg(test)]
 #[path = "state/gap_tests.rs"]

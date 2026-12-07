@@ -350,6 +350,13 @@ pub struct ServerConfig {
     #[serde(default = "default_rc_message")]
     pub rc_message: RateLimitConfig,
 
+    /// Rate limiting for read-only (`GET`) API endpoints, keyed by authenticated
+    /// user, federation origin, or client IP / IPv6 `/64` subnet.
+    ///
+    /// default: { per_second = 20.0, burst = 100 }
+    #[serde(default = "default_rc_read")]
+    pub rc_read: RateLimitConfig,
+
     /// Per-user rate limiting for user directory searches.
     ///
     /// default: { per_second = 0.016, burst = 200 }
@@ -1189,10 +1196,10 @@ impl ServerConfig {
 
         // check if user specified valid IP CIDR ranges on startup
         for cidr in &self.ip_range_denylist {
-            if let Err(_e) = ipaddress::IPAddress::parse(cidr) {
-                return Err(AppError::internal(
-                    "Parsing specified IP CIDR range from string failed: {e}.",
-                ));
+            if let Err(e) = ipaddress::IPAddress::parse(cidr) {
+                return Err(AppError::internal(format!(
+                    "Parsing specified IP CIDR range from string failed: {e}."
+                )));
             }
         }
 
@@ -1402,7 +1409,7 @@ fn default_default_room_version() -> RoomVersionId {
     RoomVersionId::V11
 }
 
-fn default_ip_range_denylist() -> Vec<String> {
+pub(crate) fn default_ip_range_denylist() -> Vec<String> {
     vec![
         "127.0.0.0/8".to_owned(),
         "10.0.0.0/8".to_owned(),
@@ -1417,7 +1424,15 @@ fn default_ip_range_denylist() -> Vec<String> {
         "198.51.100.0/24".to_owned(),
         "203.0.113.0/24".to_owned(),
         "224.0.0.0/4".to_owned(),
+        "0.0.0.0/8".to_owned(),
+        "240.0.0.0/4".to_owned(),
         "::1/128".to_owned(),
+        "::/128".to_owned(),
+        "::ffff:0:0/96".to_owned(),
+        "64:ff9b::/96".to_owned(),
+        "64:ff9b:1::/48".to_owned(),
+        "100::/64".to_owned(),
+        "2002::/16".to_owned(),
         "fe80::/10".to_owned(),
         "fc00::/7".to_owned(),
         "2001:db8::/32".to_owned(),
@@ -1543,6 +1558,13 @@ fn default_rc_message() -> RateLimitConfig {
     }
 }
 
+fn default_rc_read() -> RateLimitConfig {
+    RateLimitConfig {
+        per_second: 20.0,
+        burst: 100,
+    }
+}
+
 fn default_rc_user_directory() -> RateLimitConfig {
     RateLimitConfig {
         per_second: 0.016,
@@ -1574,10 +1596,31 @@ mod tests {
     fn ip_range_denylist_default_blocks_internal_ranges() {
         let denylist = default_ip_range_denylist();
 
-        assert!(denylist.contains(&"127.0.0.0/8".to_owned()));
-        assert!(denylist.contains(&"10.0.0.0/8".to_owned()));
-        assert!(denylist.contains(&"192.168.0.0/16".to_owned()));
-        assert!(denylist.contains(&"::1/128".to_owned()));
-        assert!(denylist.contains(&"fc00::/7".to_owned()));
+        for expected in [
+            "127.0.0.0/8",
+            "10.0.0.0/8",
+            "192.168.0.0/16",
+            "0.0.0.0/8",
+            "240.0.0.0/4",
+            "::1/128",
+            "::/128",
+            "::ffff:0:0/96",
+            "64:ff9b::/96",
+            "64:ff9b:1::/48",
+            "100::/64",
+            "2002::/16",
+            "fc00::/7",
+        ] {
+            assert!(
+                denylist.contains(&expected.to_owned()),
+                "missing default CIDR range: {expected}"
+            );
+        }
+        for cidr in &denylist {
+            assert!(
+                ipaddress::IPAddress::parse(cidr).is_ok(),
+                "default CIDR range must parse cleanly: {cidr}"
+            );
+        }
     }
 }

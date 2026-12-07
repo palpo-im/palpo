@@ -88,6 +88,34 @@ mod notification_summary_tests {
         assert_eq!(summary.all_unread_count(), 50);
         assert_eq!(summary.all_highlight_count(), 1);
     }
+
+    #[test]
+    fn find_state_entry_binary_range_matches_all_signed_seqnums_and_field_bounds() {
+        use crate::room::state::{CompressedEvent, CompressedState};
+
+        let mut full_state = CompressedState::new();
+        for field in [i64::MIN, -7, 0, 42, 43, 44, i64::MAX] {
+            full_state.insert(CompressedEvent::new(field, field.saturating_mul(3)));
+        }
+
+        for sn in [0, 1, 99, i64::MAX, -1, -99, i64::MIN] {
+            let mut state = full_state.clone();
+            state.remove(&CompressedEvent::new(43, 129));
+            let expected = CompressedEvent::new(43, sn);
+            state.insert(expected);
+            assert_eq!(super::find_state_entry(&state, 43), Some(expected));
+        }
+
+        assert_eq!(
+            super::find_state_entry(&full_state, i64::MIN),
+            Some(CompressedEvent::new(i64::MIN, i64::MIN))
+        );
+        assert_eq!(
+            super::find_state_entry(&full_state, i64::MAX),
+            Some(CompressedEvent::new(i64::MAX, i64::MAX))
+        );
+        assert_eq!(super::find_state_entry(&full_state, 999), None);
+    }
 }
 
 impl From<Vec<DbEventPushSummary>> for UserNotifySummary {
@@ -218,6 +246,20 @@ pub async fn join_sn(user_id: &UserId, room_id: &RoomId) -> AppResult<Seqnum> {
     join_sn_for_event(user_id, event_id, event_sn).await
 }
 
+/// `CompressedEvent` derives `Ord` over `[u8; 16]` (`field_id.to_be_bytes()`
+/// followed by `event_sn.to_be_bytes()`). In unsigned byte order, `0_i64`
+/// (`[0x00; 8]`) is the minimum 8-byte suffix and `-1_i64` (`[0xff; 8]`) is
+/// the maximum, covering every positive and negative backfilled `event_sn` in
+/// `O(log S)` without scanning unrelated state entries.
+fn find_state_entry(
+    full_state: &super::state::CompressedState,
+    field_id: i64,
+) -> Option<super::state::CompressedEvent> {
+    let start = super::state::CompressedEvent::new(field_id, 0);
+    let end = super::state::CompressedEvent::new(field_id, -1);
+    full_state.range(start..=end).next().copied()
+}
+
 pub(crate) async fn join_sn_for_event(
     user_id: &UserId,
     mut event_id: OwnedEventId,
@@ -228,6 +270,7 @@ pub(crate) async fn join_sn_for_event(
     // period instead. Follow the server's stored before-state, not unsigned
     // prev_content supplied by another server or unrelated timeline branches.
     let mut visited = HashSet::new();
+    let mut member_field_id = None;
     loop {
         if let Some(join_sn) = JOIN_SN_CACHE.lock().unwrap().get_mut(&event_id).copied() {
             event_sn = join_sn;
@@ -241,20 +284,19 @@ pub(crate) async fn join_sn_for_event(
             // known join, but don't cache it: missing state may arrive later.
             return Ok(event_sn);
         };
-        let field_id =
-            super::state::get_field_id(&StateEventType::RoomMember, user_id.as_str()).await?;
+        let field_id = match member_field_id {
+            Some(id) => id,
+            None => *member_field_id.insert(
+                super::state::get_field_id(&StateEventType::RoomMember, user_id.as_str()).await?,
+            ),
+        };
         // Only this member's before-state proves the joined period. Other
         // imported state fields can legitimately have unavailable history.
         let layers = super::state::load_frame_info(frame_id).await?;
         let before = layers
             .last()
             .ok_or_else(|| AppError::internal("membership before-state has no layers"))?;
-        let Some(compressed) = before
-            .full_state
-            .iter()
-            .find(|entry| entry.field_id() == field_id)
-            .copied()
-        else {
+        let Some(compressed) = find_state_entry(&before.full_state, field_id) else {
             break;
         };
         let previous_id = match compressed.split().await {
