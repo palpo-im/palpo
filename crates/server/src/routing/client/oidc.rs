@@ -863,6 +863,42 @@ fn jwk_matches_algorithm(jwk: &Jwk, alg: jsonwebtoken::Algorithm) -> bool {
     }
 }
 
+fn merge_verified_id_token_claims(
+    user_info: &mut OidcUserInfo,
+    id_claims: &VerifiedIdTokenClaims,
+) -> Result<(), MatrixError> {
+    if user_info.sub != id_claims.sub {
+        return Err(MatrixError::unauthorized(
+            "OIDC userinfo subject does not match verified id_token subject",
+        ));
+    }
+    match (&user_info.email, &id_claims.email) {
+        (None, Some(token_email)) => {
+            user_info.email = Some(token_email.clone());
+            if user_info.email_verified.is_none() {
+                user_info.email_verified = id_claims.email_verified;
+            }
+        }
+        (Some(userinfo_email), Some(token_email))
+            if user_info.email_verified.is_none()
+                && userinfo_email.eq_ignore_ascii_case(token_email) =>
+        {
+            user_info.email_verified = id_claims.email_verified;
+        }
+        _ => {}
+    }
+    if user_info.name.is_none() {
+        user_info.name = id_claims.name.clone();
+    }
+    if user_info.picture.is_none() {
+        user_info.picture = id_claims.picture.clone();
+    }
+    if user_info.preferred_username.is_none() {
+        user_info.preferred_username = id_claims.preferred_username.clone();
+    }
+    Ok(())
+}
+
 async fn verify_oidc_id_token(
     id_token: &str,
     jwks_uri: &str,
@@ -1040,7 +1076,7 @@ async fn discover_provider_endpoints(
             // Never bypass SSRF blocks or response-size rejections via provider fallbacks.
             if matches!(
                 discovery_error.kind,
-                ErrorKind::Forbidden { .. } | ErrorKind::TooLarge
+                ErrorKind::Forbidden | ErrorKind::TooLarge
             ) {
                 return Err(discovery_error);
             }
@@ -1492,27 +1528,7 @@ pub async fn oidc_callback(req: &mut Request, res: &mut Response) -> AppResult<(
     .await?;
 
     if let Some(ref id_claims) = verified_id_token {
-        if user_info.sub != id_claims.sub {
-            return Err(MatrixError::unauthorized(
-                "OIDC userinfo subject does not match verified id_token subject",
-            )
-            .into());
-        }
-        if user_info.email.is_none() {
-            user_info.email = id_claims.email.clone();
-        }
-        if user_info.email_verified.is_none() {
-            user_info.email_verified = id_claims.email_verified;
-        }
-        if user_info.name.is_none() {
-            user_info.name = id_claims.name.clone();
-        }
-        if user_info.picture.is_none() {
-            user_info.picture = id_claims.picture.clone();
-        }
-        if user_info.preferred_username.is_none() {
-            user_info.preferred_username = id_claims.preferred_username.clone();
-        }
+        merge_verified_id_token_claims(&mut user_info, id_claims)?;
     }
 
     // Step 10: Validate user according to configured policies

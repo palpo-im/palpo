@@ -1422,3 +1422,73 @@ async fn run_review_oidc_jwks_nonce_ssrf_and_github_verified_email() {
     oidc_server.abort();
     gh_server.abort();
 }
+
+#[test]
+fn fallback_email_verified_requires_matching_email_address() {
+    use super::{
+        OidcAudience, OidcUserInfo, VerifiedIdTokenClaims, merge_verified_id_token_claims,
+    };
+
+    let id_claims = VerifiedIdTokenClaims {
+        iss: "https://idp.example".to_owned(),
+        sub: "sub-1".to_owned(),
+        aud: OidcAudience::Single("client-1".to_owned()),
+        exp: 9_999_999_999,
+        nonce: Some("nonce-1".to_owned()),
+        azp: None,
+        email: Some("old-verified@example.test".to_owned()),
+        email_verified: Some(true),
+        name: Some("Alice".to_owned()),
+        picture: None,
+        preferred_username: Some("alice".to_owned()),
+    };
+
+    // 1. UserInfo supplies a DIFFERENT email without `email_verified`: must NOT inherit
+    //    `Some(true)`.
+    let mut mismatched = OidcUserInfo {
+        sub: "sub-1".to_owned(),
+        email: Some("new-unverified@example.test".to_owned()),
+        name: None,
+        picture: None,
+        email_verified: None,
+        preferred_username: None,
+        claims: serde_json::Map::new(),
+    };
+    merge_verified_id_token_claims(&mut mismatched, &id_claims).unwrap();
+    assert_eq!(
+        mismatched.email.as_deref(),
+        Some("new-unverified@example.test")
+    );
+    assert_eq!(
+        mismatched.email_verified, None,
+        "must not copy id_token email_verified onto a different UserInfo email"
+    );
+
+    // 2. UserInfo supplies the SAME email (case-insensitively) without `email_verified`: inherits
+    //    `Some(true)`.
+    let mut matching = OidcUserInfo {
+        sub: "sub-1".to_owned(),
+        email: Some("Old-Verified@example.test".to_owned()),
+        name: None,
+        picture: None,
+        email_verified: None,
+        preferred_username: None,
+        claims: serde_json::Map::new(),
+    };
+    merge_verified_id_token_claims(&mut matching, &id_claims).unwrap();
+    assert_eq!(matching.email_verified, Some(true));
+
+    // 3. UserInfo omits `email` completely: inherits BOTH `email` and `email_verified` together.
+    let mut missing = OidcUserInfo {
+        sub: "sub-1".to_owned(),
+        email: None,
+        name: None,
+        picture: None,
+        email_verified: None,
+        preferred_username: None,
+        claims: serde_json::Map::new(),
+    };
+    merge_verified_id_token_claims(&mut missing, &id_claims).unwrap();
+    assert_eq!(missing.email.as_deref(), Some("old-verified@example.test"));
+    assert_eq!(missing.email_verified, Some(true));
+}
