@@ -303,7 +303,7 @@ async fn review_event_cache_refreshes_from_programmable_notary() {
     use salvo::prelude::*;
 
     crate::test_database::init();
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let acceptor = TcpListener::new("127.0.0.1:0")
         .rustls(RustlsConfig::new(
             Keycert::new()
