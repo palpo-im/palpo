@@ -287,6 +287,7 @@ jobs:
             user::profile::tests::review_profile_writes_propagate_across_routes_and_retry_partial_rooms
             sync_v5::typing_batch_review_tests::review_sliding_typing_batches_queries_without_read_deletes
             routing::client::protocol_gaps_review_tests::review_appservice_alias_search_visibility_key_cache_and_notifications
+            routing::client::route_rate_remote_media_review_tests::review_unmounted_route_rate_limits_and_remote_media_guards
           )
           # The shared PostgreSQL batch selects this substring, including in
           # module names. Global-owning cases must never enter that process.

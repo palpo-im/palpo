@@ -1,6 +1,7 @@
 use regex::RegexSet;
 use serde::Deserialize;
 
+use super::RateLimitConfig;
 use crate::core::serde::default_true;
 use crate::macros::config_example;
 
@@ -50,6 +51,44 @@ pub struct MediaConfig {
     /// Excess requests receive M_LIMIT_EXCEEDED. default: 16
     #[serde(default = "default_max_concurrent_remote_downloads")]
     pub max_concurrent_remote_downloads: usize,
+
+    /// Allow unauthenticated legacy `/_matrix/media/*/{download,thumbnail}` endpoints to
+    /// fetch media that is not yet cached locally from remote homeservers. Even when
+    /// enabled, unauthenticated remote fetches are never persisted to local storage or
+    /// database tables.
+    ///
+    /// default: true
+    #[serde(default = "default_true")]
+    pub allow_unauthenticated_remote_fetch: bool,
+
+    /// Require a remote homeserver to share at least one joined room with this homeserver
+    /// before an unauthenticated legacy `/_matrix/media/*/{download,thumbnail}` request may
+    /// fetch uncached media from it over federation.
+    ///
+    /// default: false
+    #[serde(default)]
+    pub require_known_server_for_legacy_remote: bool,
+
+    /// Maximum number of bytes accepted per unauthenticated legacy remote media or
+    /// thumbnail fetch. Defaults to 10 MiB.
+    ///
+    /// default: 10485760
+    #[serde(default = "default_max_unauthenticated_remote_fetch_size")]
+    pub max_unauthenticated_remote_fetch_size: usize,
+
+    /// Maximum active unauthenticated legacy remote downloads/thumbnails, preventing
+    /// anonymous legacy requests from exhausting `max_concurrent_remote_downloads`.
+    ///
+    /// default: 4
+    #[serde(default = "default_max_concurrent_unauthenticated_remote_downloads")]
+    pub max_concurrent_unauthenticated_remote_downloads: usize,
+
+    /// Dedicated per-IP / IPv6 `/64` rate limit for unauthenticated legacy remote media
+    /// and thumbnail fetches that miss the local cache.
+    ///
+    /// default: { per_second = 2.0, burst = 20 }
+    #[serde(default = "default_rc_legacy_remote_media")]
+    pub rc_legacy_remote_media: RateLimitConfig,
 
     /// Check consistency of the media directory at startup:
     /// 1. When `media_compat_file_link` is enabled, this check will upgrade media when switching
@@ -105,6 +144,12 @@ impl Default for MediaConfig {
             max_remote_thumbnail_size: default_max_remote_thumbnail_size(),
             max_remote_media_size: default_max_remote_media_size(),
             max_concurrent_remote_downloads: default_max_concurrent_remote_downloads(),
+            allow_unauthenticated_remote_fetch: true,
+            require_known_server_for_legacy_remote: false,
+            max_unauthenticated_remote_fetch_size: default_max_unauthenticated_remote_fetch_size(),
+            max_concurrent_unauthenticated_remote_downloads:
+                default_max_concurrent_unauthenticated_remote_downloads(),
+            rc_legacy_remote_media: default_rc_legacy_remote_media(),
             startup_check: true,
             compat_file_link: false,
             prune_missing: false,
@@ -123,4 +168,19 @@ fn default_max_remote_media_size() -> usize {
 
 fn default_max_concurrent_remote_downloads() -> usize {
     16
+}
+
+fn default_max_unauthenticated_remote_fetch_size() -> usize {
+    10 * 1024 * 1024
+}
+
+fn default_max_concurrent_unauthenticated_remote_downloads() -> usize {
+    4
+}
+
+fn default_rc_legacy_remote_media() -> RateLimitConfig {
+    RateLimitConfig {
+        per_second: 2.0,
+        burst: 20,
+    }
 }
