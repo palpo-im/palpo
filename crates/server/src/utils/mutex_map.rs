@@ -13,7 +13,8 @@ pub struct MutexMap<Key, Val> {
     map: Arc<std::sync::Mutex<HashMap<Key, Arc<tokio::sync::Mutex<Val>>>>>,
 }
 
-pub struct MutexMapGuard<Key, Val> {
+pub struct MutexMapGuard<Key: Eq + Hash, Val> {
+    key: Key,
     map: Arc<std::sync::Mutex<HashMap<Key, Arc<tokio::sync::Mutex<Val>>>>>,
     val: Omg<Val>,
 }
@@ -37,15 +38,17 @@ where
         Key: TryFrom<&'a K>,
         <Key as TryFrom<&'a K>>::Error: Debug,
     {
+        let key: Key = k.try_into().expect("failed to construct key");
         let val = self
             .map
             .lock()
             .expect("locked")
-            .entry(k.try_into().expect("failed to construct key"))
+            .entry(key.clone())
             .or_default()
             .clone();
 
         MutexMapGuard::<Key, Val> {
+            key,
             map: Arc::clone(&self.map),
             val: val.lock_owned().await,
         }
@@ -58,15 +61,17 @@ where
         Key: TryFrom<&'a K>,
         <Key as TryFrom<&'a K>>::Error: Debug,
     {
+        let key: Key = k.try_into().expect("failed to construct key");
         let val = self
             .map
             .lock()
             .expect("locked")
-            .entry(k.try_into().expect("failed to construct key"))
+            .entry(key.clone())
             .or_default()
             .clone();
 
         Ok(MutexMapGuard::<Key, Val> {
+            key,
             map: Arc::clone(&self.map),
             val: val
                 .try_lock_owned()
@@ -81,6 +86,7 @@ where
         Key: TryFrom<&'a K>,
         <Key as TryFrom<&'a K>>::Error: Debug,
     {
+        let key: Key = k.try_into().expect("failed to construct key");
         let val = self
             .map
             .try_lock()
@@ -88,11 +94,12 @@ where
                 WouldBlock => AppError::internal("would block"),
                 _ => panic!("{e:?}"),
             })?
-            .entry(k.try_into().expect("failed to construct key"))
+            .entry(key.clone())
             .or_default()
             .clone();
 
         Ok(MutexMapGuard::<Key, Val> {
+            key,
             map: Arc::clone(&self.map),
             val: val
                 .try_lock_owned()
@@ -126,13 +133,39 @@ where
     }
 }
 
-impl<Key, Val> Drop for MutexMapGuard<Key, Val> {
+impl<Key: Eq + Hash, Val> Drop for MutexMapGuard<Key, Val> {
     #[tracing::instrument(name = "unlock", level = "trace", skip_all)]
     fn drop(&mut self) {
-        if Arc::strong_count(Omg::mutex(&self.val)) <= 2 {
-            self.map.lock().expect("locked").retain(|_, val| {
-                !Arc::ptr_eq(val, Omg::mutex(&self.val)) || Arc::strong_count(val) > 2
-            });
+        let mutex = Omg::mutex(&self.val);
+        if Arc::strong_count(mutex) <= 2 {
+            let mut map = self.map.lock().expect("locked");
+            if map
+                .get(&self.key)
+                .is_some_and(|stored| Arc::ptr_eq(stored, mutex) && Arc::strong_count(stored) == 2)
+            {
+                map.remove(&self.key);
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn releasing_one_key_preserves_other_holders_and_waiters() {
+        let map = MutexMap::<String, ()>::new();
+        let first = map.lock("first").await;
+        let second = map.try_lock("second").unwrap();
+        let mut waiter = Box::pin(map.lock("first"));
+        assert!(futures_util::poll!(&mut waiter).is_pending());
+        drop(first);
+        assert!(map.try_try_lock("first").is_err());
+        let next = waiter.await;
+        drop(second);
+        assert_eq!(map.len(), 1);
+        drop(next);
+        assert!(map.is_empty());
     }
 }
