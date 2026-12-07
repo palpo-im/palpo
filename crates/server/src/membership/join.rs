@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -6,6 +6,7 @@ use diesel::prelude::*;
 use horme::RunQueryDsl;
 use indexmap::IndexMap;
 use palpo_core::serde::JsonValue;
+use palpo_core::state::Event;
 use palpo_data::user::DbUser;
 use salvo::http::StatusError;
 use tokio::sync::RwLock;
@@ -25,20 +26,21 @@ use crate::core::serde::{
     CanonicalJsonObject, CanonicalJsonValue, to_canonical_value, to_raw_json_value,
 };
 use crate::data::diesel_exists;
-use crate::data::room::{DbEventData, NewDbEvent};
+use crate::data::room::NewDbEvent;
 use crate::data::schema::*;
 use crate::event::handler::process_join_response_pdu;
-use crate::event::{
-    PduBuilder, PduEvent, ensure_event_sn, gen_event_id_canonical_json, parse_fetched_pdu,
-};
+use crate::event::{PduBuilder, PduEvent, ensure_event_sn, gen_event_id_canonical_json};
 use crate::federation::maybe_strip_event_id;
 use crate::room::state::{CompressedEvent, DeltaInfo};
 use crate::room::{state, timeline};
 use crate::sending::send_edu_server;
 use crate::{
-    AppError, AppResult, GetUrlOrigin, IsRemoteOrLocal, MatrixError, OptionalExtension, SnPduEvent,
-    config, data, room, sending,
+    AppError, AppResult, GetUrlOrigin, IsRemoteOrLocal, MatrixError, SnPduEvent, config, data,
+    room, sending,
 };
+
+const MAX_MAKE_JOIN_RESPONSE_BYTES: usize = 256 * 1024;
+const MAX_SEND_JOIN_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
 const MAKE_JOIN_INVITE_RACE_RETRY_LIMIT: usize = 3;
 const MAKE_JOIN_INVITE_RACE_RETRY_MESSAGE: &str = "cannot join a room that is not `public`";
@@ -236,11 +238,14 @@ pub async fn join_room(
     )?
     .into_inner();
 
-    let send_join_body =
-        crate::sending::send_federation_request(&remote_server, send_join_request, None)
-            .await?
-            .json::<SendJoinResBodyV2>()
-            .await?;
+    let send_join_body = {
+        let response =
+            crate::sending::send_federation_request(&remote_server, send_join_request, None)
+                .await?;
+        let bytes =
+            crate::utils::read_response_limited(response, MAX_SEND_JOIN_RESPONSE_BYTES).await?;
+        serde_json::from_slice::<SendJoinResBodyV2>(&bytes)?
+    };
 
     info!("send_join finished");
 
@@ -298,9 +303,10 @@ pub async fn join_room(
         warn!("invalid pdu in send_join response: {}", e);
         AppError::public("invalid join event pdu")
     })?;
+    parsed_join_pdu.check_dag_bounds()?;
     let (join_event_sn, event_guard) = ensure_event_sn(room_id, &parsed_join_pdu.event_id).await?;
 
-    let mut state = HashMap::new();
+    let mut state = IndexMap::new();
     let pub_key_map = RwLock::new(BTreeMap::new());
 
     info!("acquiring server signing keys for response events");
@@ -309,20 +315,44 @@ pub async fn join_room(
     let resp_auth = &resp_events.auth_chain;
     crate::server_key::acquire_events_pubkeys(resp_auth.iter().chain(resp_state.iter())).await;
 
-    // Import the response as outliers. Publish its resolved state together,
-    // then the actual join; historical joins must not establish eligibility.
+    // Import the response as outliers in a single deduplicated pass. Publish its
+    // resolved state together under `lock_event_append`, then the actual join;
+    // historical joins must not establish eligibility, and unverified events must
+    // never bypass signature verification.
     let mut parsed_pdus = IndexMap::new();
+    let mut state_event_ids = Vec::with_capacity(resp_state.len());
     for auth_pdu in resp_auth {
-        let (event_id, event_value) = parse_fetched_pdu(room_id, &room_version, auth_pdu)?;
-        parsed_pdus.insert(event_id, event_value);
+        let (event_id, mut event_value) =
+            super::validate_and_add_event_id(auth_pdu, &room_version, &pub_key_map).await?;
+        maybe_strip_event_id(&mut event_value, &room_version);
+        if let Some(parsed_room_id) = event_value
+            .get("room_id")
+            .and_then(|id| RoomId::parse(id.as_str()?).ok())
+            && parsed_room_id != room_id
+        {
+            return Err(MatrixError::invalid_param("mismatched room_id in fetched pdu").into());
+        }
+        crate::event::check_create_event_for_room(room_id, &room_version, &event_id, &event_value)?;
+        parsed_pdus.entry(event_id).or_insert(event_value);
     }
-    for state in resp_state {
-        let (event_id, event_value) = parse_fetched_pdu(room_id, &room_version, state)?;
-        parsed_pdus.insert(event_id, event_value);
+    for state_pdu in resp_state {
+        let (event_id, mut event_value) =
+            super::validate_and_add_event_id(state_pdu, &room_version, &pub_key_map).await?;
+        maybe_strip_event_id(&mut event_value, &room_version);
+        if let Some(parsed_room_id) = event_value
+            .get("room_id")
+            .and_then(|id| RoomId::parse(id.as_str()?).ok())
+            && parsed_room_id != room_id
+        {
+            return Err(MatrixError::invalid_param("mismatched room_id in fetched pdu").into());
+        }
+        crate::event::check_create_event_for_room(room_id, &room_version, &event_id, &event_value)?;
+        state_event_ids.push(event_id.clone());
+        parsed_pdus.entry(event_id).or_insert(event_value);
     }
     // Validate and store auth/state in depth order so predecessors are present
-    // without unnecessary missing-event federation requests. These are inputs
-    // to the returned snapshot, not live events that each replace current state.
+    // without unnecessary missing-event federation requests. Each unique event ID
+    // undergoes Ed25519 signature verification and persistence once.
     let mut ordered_pdus: Vec<_> = parsed_pdus.into_iter().collect();
     ordered_pdus
         .sort_by_key(|(_, value)| value.get("depth").and_then(|v| v.as_integer()).unwrap_or(0));
@@ -340,62 +370,11 @@ pub async fn join_room(
         }
     }
 
-    info!("going through send_join response room_state");
-    for result in send_join_body
-        .0
-        .state
-        .iter()
-        .map(|pdu| super::validate_and_add_event_id(pdu, &room_version, &pub_key_map))
-    {
-        let (event_id, value) = match result.await {
-            Ok(t) => t,
-            Err(_) => continue,
-        };
-        if let Err(e) =
-            crate::event::check_create_event_for_room(room_id, &room_version, &event_id, &value)
-        {
-            warn!("ignoring invalid create event in send_join response: {e}");
+    info!("collecting validated send_join response room_state");
+    for pdu in timeline::get_pdus(&state_event_ids).await? {
+        if pdu.rejected() {
             continue;
         }
-
-        let pdu = if let Some(pdu) = timeline::get_pdu(&event_id).await.optional()? {
-            pdu
-        } else {
-            let (event_sn, event_guard) = ensure_event_sn(room_id, &event_id).await?;
-            let pdu = SnPduEvent::from_canonical_object(
-                room_id,
-                &event_id,
-                event_sn,
-                value.clone(),
-                false,
-                false,
-                false,
-            )
-            .map_err(|e| {
-                warn!("invalid pdu in send_join response: {} {:?}", e, value);
-                AppError::public("invalid pdu in send_join response.")
-            })?;
-
-            NewDbEvent::from_canonical_json_with_room_id(
-                &event_id, event_sn, &value, false, room_id,
-            )?
-            .save()
-            .await?;
-            DbEventData {
-                event_id: pdu.event_id.to_owned(),
-                event_sn,
-                room_id: pdu.room_id.clone(),
-                internal_metadata: None,
-                json_data: serde_json::to_value(&value)?,
-                format_version: None,
-            }
-            .save()
-            .await?;
-
-            drop(event_guard);
-            pdu
-        };
-
         if let Some(state_key) = &pdu.state_key {
             let state_key_id =
                 state::ensure_field_id(&pdu.event_ty.to_string().into(), state_key).await?;
@@ -403,93 +382,54 @@ pub async fn join_room(
         }
     }
 
-    info!("going through send_join response auth_chain");
-    for result in send_join_body
-        .0
-        .auth_chain
-        .iter()
-        .map(|pdu| super::validate_and_add_event_id(pdu, &room_version, &pub_key_map))
-    {
-        let (event_id, value) = match result.await {
-            Ok(t) => t,
-            Err(_) => continue,
-        };
-        if let Err(e) =
-            crate::event::check_create_event_for_room(room_id, &room_version, &event_id, &value)
-        {
-            warn!("ignoring invalid create event in send_join response: {e}");
-            continue;
-        }
-
-        if !timeline::has_pdu(&event_id).await {
-            let (event_sn, event_guard) = ensure_event_sn(room_id, &event_id).await?;
-            NewDbEvent::from_canonical_json_with_room_id(
-                &event_id, event_sn, &value, false, room_id,
-            )?
-            .save()
-            .await?;
-            DbEventData {
-                event_id: event_id.to_owned(),
-                event_sn,
-                room_id: room_id.to_owned(),
-                internal_metadata: None,
-                json_data: serde_json::to_value(&value)?,
-                format_version: None,
-            }
-            .save()
-            .await?;
-            drop(event_guard);
-        }
-    }
-
     info!("running send_join auth check");
-    // TODO: Authcheck
-    // if !event_auth::auth_check(
-    //     &RoomVersion::new(&room_version_id)?,
-    //     &parsed_join_pdu,
-    //     None::<PduEvent>, // TODO: third party invite
-    //     |k, s| {
-    //         timeline::get_pdu(
-    //             state.get(&state::ensure_field_id(&k.to_string().into(), s).ok()?)?,
-    //         )
-    //         .ok()?
-    //     },
-    // )
-    // .map_err(|e| {
-    //     warn!("Auth check failed when running send_json auth check: {e}");
-    //     MatrixError::invalid_param("Auth check failed when running send_json auth check")
-    // })? {
-    //     return Err(MatrixError::invalid_param("Auth check failed when running send_json auth
-    // check").into()); }
-
+    // Acquire in-process room state lock first, then PostgreSQL `lock_event_append`
+    // (canonical lock order) before mutating `rooms.state_frame_id`. Release the
+    // coordination connection before calling `timeline::append_pdu`, which opens its own.
     let state_lock = room::lock_state(room_id).await;
 
     info!("saving state from send_join");
-    let DeltaInfo {
-        frame_id,
-        appended,
-        disposed,
-    } = state::save_state(
-        room_id,
-        Arc::new(
-            state
-                .into_iter()
-                .map(|(k, (_event_id, event_sn))| Ok(CompressedEvent::new(k, event_sn)))
-                .collect::<AppResult<_>>()?,
-        ),
-    )
-    .await?;
+    let guards = crate::data::coordination_connect()
+        .transaction::<_, AppError, _>(async |conn| {
+            crate::data::room::timeline::lock_event_append(conn, room_id).await?;
+            let (new_room_state, guards) = match room::get_frame_id(room_id, None).await {
+                Ok(_) => {
+                    let incoming_state: IndexMap<i64, OwnedEventId> =
+                        state.iter().map(|(k, (id, _))| (*k, id.clone())).collect();
+                    crate::event::resolver::resolve_state(room_id, &room_version, incoming_state)
+                        .await?
+                }
+                Err(e) if e.is_not_found() => {
+                    let compressed: state::CompressedState = state
+                        .iter()
+                        .map(|(k, (_id, event_sn))| CompressedEvent::new(*k, *event_sn))
+                        .collect();
+                    (Arc::new(compressed), Vec::new())
+                }
+                Err(e) => return Err(e),
+            };
+            let DeltaInfo {
+                frame_id,
+                appended,
+                disposed,
+            } = state::save_state(room_id, new_room_state).await?;
 
-    state::force_state(room_id, frame_id, appended, disposed).await?;
+            state::force_state(room_id, frame_id, appended, disposed).await?;
+            Ok(guards)
+        })
+        .await?;
+
     info!("appending new room join event");
+    let mut db_join_event = NewDbEvent::from_canonical_json_with_room_id(
+        &event_id,
+        join_event_sn,
+        &join_event,
+        false,
+        room_id,
+    )?;
+    db_join_event.is_outlier = true;
     diesel::insert_into(events::table)
-        .values(NewDbEvent::from_canonical_json_with_room_id(
-            &event_id,
-            join_event_sn,
-            &join_event,
-            false,
-            room_id,
-        )?)
+        .values(db_join_event)
         .on_conflict_do_nothing()
         .execute(&mut crate::data::db())
         .await?;
@@ -497,19 +437,14 @@ pub async fn join_room(
     let join_pdu = SnPduEvent {
         pdu: parsed_join_pdu,
         event_sn: join_event_sn,
-        is_outlier: false,
+        is_outlier: true,
         soft_failed: false,
         is_backfill: false,
     };
 
     timeline::append_pdu(&join_pdu, join_event, &state_lock).await?;
-    let frame_id_after_join = state::append_to_state(&join_pdu).await?;
+    drop(guards);
     drop(event_guard);
-
-    info!("setting final room state for new room");
-    // We set the room state after inserting the pdu, so that we never have a moment in time
-    // where events in the current room state do not exist
-    state::set_room_state(room_id, frame_id_after_join).await?;
     drop(state_lock);
 
     notify_remote_join_device_list(sender_id, device_id, room_id).await?;
@@ -652,10 +587,17 @@ async fn make_join_request(
                     .await;
             match make_join_response {
                 Ok(make_join_response) => {
-                    let res_body = make_join_response.json::<MakeJoinResBody>().await;
-                    last_join_error = res_body
-                        .map(|r| (r, remote_server.clone()))
-                        .map_err(Into::into);
+                    last_join_error = match crate::utils::read_response_limited(
+                        make_join_response,
+                        MAX_MAKE_JOIN_RESPONSE_BYTES,
+                    )
+                    .await
+                    {
+                        Ok(bytes) => serde_json::from_slice::<MakeJoinResBody>(&bytes)
+                            .map(|r| (r, remote_server.clone()))
+                            .map_err(Into::into),
+                        Err(e) => Err(e),
+                    };
                 }
                 Err(e) => {
                     tracing::error!("make_join_request failed: {e:?}");

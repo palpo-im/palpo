@@ -23,6 +23,21 @@ use crate::room::timeline;
 use crate::sending::send_federation_request;
 use crate::{AppError, AppResult, OptionalExtension as _, PduEvent, SnPduEvent, room};
 
+pub(crate) const MAX_MISSING_EVENTS_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_EVENT_AUTH_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_ROOM_STATE_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_ROOM_STATE_IDS_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_SINGLE_EVENT_RESPONSE_BYTES: usize = 256 * 1024;
+
+pub(crate) async fn read_federation_json<T: serde::de::DeserializeOwned>(
+    response: reqwest::Response,
+    max_size: usize,
+) -> AppResult<T> {
+    let bytes = crate::utils::read_response_limited(response, max_size).await?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+#[derive(Debug)]
 pub struct FetchedState {
     pub state_events: IndexMap<i64, OwnedEventId>,
     pub auth_events: IndexMap<i64, OwnedEventId>,
@@ -118,7 +133,9 @@ pub async fn fetch_and_process_missing_events(
     .into_inner();
 
     let response = send_federation_request(remote_server, request, None).await?;
-    let res_body = response.json::<MissingEventsResBody>().await?;
+    let res_body =
+        read_federation_json::<MissingEventsResBody>(response, MAX_MISSING_EVENTS_RESPONSE_BYTES)
+            .await?;
 
     process_missing_events_response(
         remote_server,
@@ -249,7 +266,8 @@ pub async fn fetch_and_process_auth_chain(
     {
         return Err(status.into());
     }
-    let res_body = response.json::<EventAuthResBody>().await?;
+    let res_body =
+        read_federation_json::<EventAuthResBody>(response, MAX_EVENT_AUTH_RESPONSE_BYTES).await?;
     let mut auth_events = Vec::new();
     for event in res_body.auth_chain {
         let (event_id, event_value) =
@@ -348,10 +366,9 @@ pub async fn fetch_and_process_missing_state(
         },
     )?
     .into_inner();
-    let res_body = send_federation_request(origin, request, None)
-        .await?
-        .json::<RoomStateResBody>()
-        .await?;
+    let response = send_federation_request(origin, request, None).await?;
+    let res_body =
+        read_federation_json::<RoomStateResBody>(response, MAX_ROOM_STATE_RESPONSE_BYTES).await?;
 
     let mut state_events: IndexMap<_, OwnedEventId> = IndexMap::new();
     let mut auth_events: IndexMap<_, OwnedEventId> = IndexMap::new();
@@ -405,10 +422,10 @@ pub async fn fetch_state_ids(
         },
     )?
     .into_inner();
-    let res_body = send_federation_request(remote_server, request, None)
-        .await?
-        .json::<RoomStateIdsResBody>()
-        .await?;
+    let response = send_federation_request(remote_server, request, None).await?;
+    let res_body =
+        read_federation_json::<RoomStateIdsResBody>(response, MAX_ROOM_STATE_IDS_RESPONSE_BYTES)
+            .await?;
     debug!("fetching state events at event: {event_id}");
 
     Ok(res_body)
@@ -421,10 +438,9 @@ pub async fn fetch_event(
     let request =
         event_request(&remote_server.origin().await, EventReqArgs::new(event_id))?.into_inner();
 
-    let body = crate::sending::send_federation_request(remote_server, request, None)
-        .await?
-        .json::<EventResBody>()
-        .await?;
+    let response = crate::sending::send_federation_request(remote_server, request, None).await?;
+    let body =
+        read_federation_json::<EventResBody>(response, MAX_SINGLE_EVENT_RESPONSE_BYTES).await?;
     Ok(body)
 }
 
