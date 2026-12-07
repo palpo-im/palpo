@@ -185,6 +185,19 @@ async fn run_review_federation_keys_reject_relay_spoofing_and_client_panics() {
     let idp_exchanges = Arc::new(AtomicUsize::new(0));
     let seen_exchanges = idp_exchanges.clone();
     let idp_origin = idp_issuer.clone();
+    let rng = ring::rand::SystemRandom::new();
+    let pkcs8 = ring::signature::EcdsaKeyPair::generate_pkcs8(
+        &ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+        &rng,
+    )
+    .unwrap();
+    let encoding_key = jsonwebtoken::EncodingKey::from_ec_der(pkcs8.as_ref());
+    let mut jwk =
+        jsonwebtoken::jwk::Jwk::from_encoding_key(&encoding_key, jsonwebtoken::Algorithm::ES256)
+            .unwrap();
+    jwk.common.key_id = Some("fed-review-kid".to_owned());
+    jwk.common.public_key_use = Some(jsonwebtoken::jwk::PublicKeyUse::Signature);
+    let jwks_doc = serde_json::to_value(jsonwebtoken::jwk::JwkSet { keys: vec![jwk] }).unwrap();
     let idp_task = tokio::spawn(async move {
         loop {
             let Ok((mut stream, _)) = idp_listener.accept().await else {
@@ -221,13 +234,42 @@ async fn run_review_federation_keys_reject_relay_spoofing_and_client_panics() {
                     "authorization_endpoint": format!("{idp_origin}/authorize"),
                     "token_endpoint": format!("{idp_origin}/token"),
                     "userinfo_endpoint": format!("{idp_origin}/userinfo"),
+                    "jwks_uri": format!("{idp_origin}/jwks"),
                 })
+            } else if request.starts_with("GET /jwks ") {
+                jwks_doc.clone()
             } else if request.starts_with("POST /token ") {
+                let (_, body) = request.split_once("\r\n\r\n").unwrap_or(("", ""));
+                let code = url::form_urlencoded::parse(body.as_bytes())
+                    .find(|(k, _)| k == "code")
+                    .map(|(_, v)| v.into_owned())
+                    .unwrap_or_default();
+                let nonce = code.strip_prefix("valid-code:").unwrap_or("");
+                let now_secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs();
+                let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
+                header.kid = Some("fed-review-kid".to_owned());
+                let id_token = jsonwebtoken::encode(
+                    &header,
+                    &json!({
+                        "iss": idp_origin,
+                        "sub": "1234567é-sub",
+                        "aud": "palpo-test",
+                        "exp": now_secs + 300,
+                        "iat": now_secs,
+                        "nonce": nonce,
+                    }),
+                    &encoding_key,
+                )
+                .unwrap();
                 seen_exchanges.fetch_add(1, Ordering::SeqCst);
                 json!({
                     "access_token": "idp-direct-token",
                     "token_type": "Bearer",
-                    "expires_in": 300
+                    "expires_in": 300,
+                    "id_token": id_token,
                 })
             } else {
                 json!({
@@ -566,6 +608,12 @@ async fn run_review_federation_keys_reject_relay_spoofing_and_client_panics() {
         .unwrap()
         .1
         .into_owned();
+    let expected_nonce = auth_location
+        .query_pairs()
+        .find(|(k, _)| k == "nonce")
+        .unwrap()
+        .1
+        .into_owned();
     let set_cookie = auth_res.headers()["set-cookie"].to_str().unwrap();
     assert!(set_cookie.contains("Path=/_matrix/client"), "{set_cookie}");
     let signed_cookie = set_cookie.split(';').next().unwrap().to_owned();
@@ -625,7 +673,7 @@ async fn run_review_federation_keys_reject_relay_spoofing_and_client_panics() {
     let mut valid_cb_url = Url::parse("http://localhost/_matrix/client/oidc/callback").unwrap();
     valid_cb_url
         .query_pairs_mut()
-        .append_pair("code", "valid-code")
+        .append_pair("code", &format!("valid-code:{expected_nonce}"))
         .append_pair("state", &expected_state);
     let mut valid_cb_res = send_raw(
         TestClient::get(valid_cb_url).add_header("Cookie", signed_cookie, true),
