@@ -144,6 +144,20 @@ impl OutgoingKind {
             OutgoingKind::Normal(_) => "normal",
         }
     }
+
+    pub fn as_destination(&self) -> data::sending::OutgoingDestination<'_> {
+        match self {
+            OutgoingKind::Normal(server) => data::sending::OutgoingDestination::Normal(server),
+            OutgoingKind::Appservice(id) => data::sending::OutgoingDestination::Appservice(id),
+            OutgoingKind::Push(user_id, pushkey) => {
+                data::sending::OutgoingDestination::Push { user_id, pushkey }
+            }
+        }
+    }
+
+    pub fn destination_key(&self) -> String {
+        self.as_destination().destination_key()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -168,6 +182,7 @@ pub fn max_request() -> Arc<Semaphore> {
 enum TransactionStatus {
     Running,
     Failed(u32, Instant), // number of times failed, time of last failure
+    Deferred(Instant),    // wake instant when active lease or persisted DB backoff expires
     Retrying(u32),        // number of times failed
 }
 
@@ -1243,42 +1258,96 @@ async fn active_requests_for(
     Ok(list)
 }
 
-/// Distinct destinations with queued or unacknowledged requests.
+/// Distinct destinations with queued or unacknowledged requests whose
+/// persisted exponential backoff window has elapsed.
 ///
 /// The periodic sweep in the sending guard uses this to recover requests
 /// whose wakeup was dropped because the wakeup queue was full, as well as
-/// requests left queued by a previous process.
+/// requests left queued by a previous process, without waking destinations
+/// that are still backing off across instances.
 async fn queued_kinds() -> AppResult<Vec<OutgoingKind>> {
-    type Row = (
-        String,
-        Option<String>,
-        Option<OwnedUserId>,
-        Option<String>,
-        Option<OwnedServerName>,
-    );
-    let rows = outgoing_requests::table
-        .select((
-            outgoing_requests::kind,
-            outgoing_requests::appservice_id,
-            outgoing_requests::user_id,
-            outgoing_requests::pushkey,
-            outgoing_requests::server_id,
-        ))
-        .distinct()
-        .load::<Row>(&mut crate::data::db())
-        .await?;
+    #[derive(QueryableByName)]
+    struct QueuedKindRow {
+        #[diesel(sql_type = diesel::sql_types::Text)]
+        kind: String,
+        #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
+        appservice_id: Option<String>,
+        #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
+        user_id: Option<OwnedUserId>,
+        #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
+        pushkey: Option<String>,
+        #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
+        server_id: Option<OwnedServerName>,
+    }
+
+    let rows = diesel::sql_query(
+        "WITH clock AS ( \
+             SELECT (floor(extract(epoch FROM clock_timestamp()) * 1000))::bigint AS now_ms \
+         ) \
+         SELECT DISTINCT \
+             r.kind, \
+             r.appservice_id, \
+             r.user_id, \
+             r.pushkey, \
+             r.server_id \
+         FROM outgoing_requests r \
+         CROSS JOIN clock c \
+         LEFT JOIN outgoing_destination_leases l \
+           ON l.destination_key = CASE r.kind \
+               WHEN 'normal' THEN 'normal:' || r.server_id \
+               WHEN 'appservice' THEN 'appservice:' || r.appservice_id \
+               WHEN 'push' THEN 'push:' || octet_length(r.user_id)::text || ':' || r.user_id || ':' || r.pushkey \
+           END \
+         WHERE ( \
+             r.last_failed_at IS NULL \
+             OR r.last_failed_at + LEAST( \
+                    86400000::bigint, \
+                    30000::bigint \
+                        * LEAST(GREATEST(r.retry_count, 0), 54)::bigint \
+                        * LEAST(GREATEST(r.retry_count, 0), 54)::bigint \
+                ) <= c.now_ms \
+         ) \
+           AND ( \
+               l.last_failed_at IS NULL \
+               OR l.last_failed_at + LEAST( \
+                      86400000::bigint, \
+                      30000::bigint \
+                          * LEAST(GREATEST(l.retry_count, 0), 54)::bigint \
+                          * LEAST(GREATEST(l.retry_count, 0), 54)::bigint \
+                  ) <= c.now_ms \
+           ) \
+           AND NOT EXISTS ( \
+               SELECT 1 \
+               FROM outgoing_requests p \
+               WHERE p.state = 'pending' \
+                 AND p.kind = r.kind \
+                 AND p.server_id IS NOT DISTINCT FROM r.server_id \
+                 AND p.appservice_id IS NOT DISTINCT FROM r.appservice_id \
+                 AND p.user_id IS NOT DISTINCT FROM r.user_id \
+                 AND p.pushkey IS NOT DISTINCT FROM r.pushkey \
+                 AND p.last_failed_at IS NOT NULL \
+                 AND p.last_failed_at + LEAST( \
+                         86400000::bigint, \
+                         30000::bigint \
+                             * LEAST(GREATEST(p.retry_count, 0), 54)::bigint \
+                             * LEAST(GREATEST(p.retry_count, 0), 54)::bigint \
+                     ) > c.now_ms \
+           )",
+    )
+    .load::<QueuedKindRow>(&mut crate::data::db())
+    .await?;
+
     Ok(rows
         .into_iter()
-        .filter_map(
-            |(kind, appservice_id, user_id, pushkey, server_id)| match kind.as_str() {
-                "appservice" => appservice_id.map(OutgoingKind::Appservice),
-                "push" => user_id
-                    .zip(pushkey)
-                    .map(|(user_id, pushkey)| OutgoingKind::Push(user_id, pushkey)),
-                "normal" => server_id.map(OutgoingKind::Normal),
-                _ => None,
-            },
-        )
+        .filter_map(|row| match row.kind.as_str() {
+            "appservice" => row.appservice_id.map(OutgoingKind::Appservice),
+            "push" => row
+                .user_id
+                .zip(row.pushkey)
+                .map(|(user_id, pushkey)| OutgoingKind::Push(user_id, pushkey)),
+            "normal" => row.server_id.map(OutgoingKind::Normal),
+            _ => None,
+        })
         .collect())
 }
 
@@ -1332,11 +1401,57 @@ async fn queued_requests(
         })
         .collect())
 }
+/// Atomically claim queued requests for one sending transaction while verifying
+/// that `lease` is still actively owned by this worker.
+///
+/// Returns `Ok(None)` if the destination lease expired or was preempted before
+/// rows could be claimed.
+async fn claim_queued_requests_for_lease(
+    lease: &data::sending::DestinationLease,
+    events: &[(i64, SendingEventType)],
+) -> AppResult<Option<Vec<(i64, SendingEventType)>>> {
+    if events.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    connect()
+        .transaction::<_, AppError, _>(async |conn| {
+            if !data::sending::verify_destination_lease_in_tx(conn, lease).await? {
+                return Ok(None);
+            }
+            let mut claimed = Vec::with_capacity(events.len());
+            for (id, event) in events {
+                let value = if let SendingEventType::Edu(value) = event {
+                    &**value
+                } else {
+                    &[]
+                };
+                let updated = diesel::update(
+                    outgoing_requests::table
+                        .find(id)
+                        .filter(outgoing_requests::state.ne("pending")),
+                )
+                .set((
+                    outgoing_requests::data.eq(value),
+                    outgoing_requests::state.eq("pending"),
+                ))
+                .execute(conn)
+                .await?;
+                if updated == 1 {
+                    claimed.push((*id, event.clone()));
+                }
+            }
+
+            Ok(Some(claimed))
+        })
+        .await
+}
+
 /// Atomically claim queued requests for one sending transaction.
 ///
 /// A request may be claimed or deleted after it is selected. Only return
 /// events whose queued row still existed and transitioned to `pending`, so
 /// concurrent recovery cannot send an already-completed request.
+#[cfg(test)]
 async fn claim_queued_requests(
     events: &[(i64, SendingEventType)],
 ) -> AppResult<Vec<(i64, SendingEventType)>> {
