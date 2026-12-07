@@ -265,8 +265,7 @@ async fn get_relations_paged(
                     continue;
                 }
                 if let Ok(mut pdu) = timeline::get_pdu(&relation.child_id).await {
-                    if pdu.room_id != room_id || pdu.is_outlier || pdu.soft_failed || pdu.rejected()
-                    {
+                    if pdu.room_id != room_id || pdu.is_outlier || pdu.soft_failed {
                         continue;
                     }
                     if pdu.sender != user_id {
@@ -334,7 +333,7 @@ async fn get_relations_paged(
     let mut pdus = Vec::with_capacity(target_visible.min(relations.len()));
     for relation in relations {
         if let Ok(mut pdu) = timeline::get_pdu(&relation.child_id).await {
-            if pdu.room_id != room_id || pdu.is_outlier || pdu.soft_failed || pdu.rejected() {
+            if pdu.room_id != room_id || pdu.is_outlier || pdu.soft_failed {
                 continue;
             }
             if pdu.sender != user_id {

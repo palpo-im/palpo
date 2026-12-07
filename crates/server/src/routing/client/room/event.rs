@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use diesel::prelude::*;
-use horme::RunQueryDsl;
+use horme::{OptionalExtension, RunQueryDsl};
 use palpo_core::Direction;
 use salvo::oapi::extract::*;
 use salvo::prelude::*;
@@ -666,7 +666,7 @@ mod redaction_review_tests;
 mod transaction_tests {
     use diesel::prelude::*;
     use diesel_async::SimpleAsyncConnection;
-    use horme::RunQueryDsl;
+    use horme::{OptionalExtension, RunQueryDsl};
     use salvo::test::{RequestBuilder, ResponseExt, TestClient};
     use serde_json::Value;
 
