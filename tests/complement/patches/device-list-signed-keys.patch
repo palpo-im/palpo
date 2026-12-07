@@ -1,0 +1,70 @@
+diff --git a/tests/csapi/device_lists_test.go b/tests/csapi/device_lists_test.go
+index 2b93cf4..de406f2 100644
+--- a/tests/csapi/device_lists_test.go
++++ b/tests/csapi/device_lists_test.go
+@@ -1,7 +1,9 @@
+ package csapi_tests
+ 
+ import (
++	"crypto/ed25519"
+ 	"encoding/base64"
++	"encoding/json"
+ 	"fmt"
+ 	"testing"
+ 
+@@ -13,6 +15,7 @@ import (
+ 	"github.com/matrix-org/complement/match"
+ 	"github.com/matrix-org/complement/must"
+ 	"github.com/matrix-org/complement/runtime"
++	"github.com/matrix-org/gomatrixserverlib"
+ 	"github.com/matrix-org/gomatrixserverlib/spec"
+ 
+ 	"github.com/tidwall/gjson"
+@@ -29,29 +32,31 @@ func TestDeviceListUpdates(t *testing.T) {
+ 		t.Helper()
+ 		ed25519KeyID := fmt.Sprintf("ed25519:%s", user.DeviceID)
+ 		curve25519KeyID := fmt.Sprintf("curve25519:%s", user.DeviceID)
+-		// generate key-like looking values
+-		ed25519KeyBytes := make([]byte, 32)
+-		_, err := prng.Read(ed25519KeyBytes)
+-		must.NotError(t, "failed to read from prng", err)
++		// Generate real self-signed identity keys; only the test RNG is deterministic.
++		ed25519KeyBytes, ed25519PrivateKey, err := ed25519.GenerateKey(prng)
++		must.NotError(t, "failed to generate ed25519 key", err)
+ 		ed25519Key := base64.RawStdEncoding.EncodeToString(ed25519KeyBytes)
+ 		curve25519KeyBytes := make([]byte, 32)
+ 		_, err = prng.Read(curve25519KeyBytes)
+ 		must.NotError(t, "failed to read from prng", err)
+ 		curve25519Key := base64.RawStdEncoding.EncodeToString(curve25519KeyBytes)
+ 
++		deviceKeys, err := json.Marshal(map[string]interface{}{
++			"user_id":    user.UserID,
++			"device_id":  user.DeviceID,
++			"algorithms": []interface{}{"m.olm.v1.curve25519-aes-sha2", "m.megolm.v1.aes-sha2"},
++			"keys": map[string]interface{}{
++				ed25519KeyID:    ed25519Key,
++				curve25519KeyID: curve25519Key,
++			},
++		})
++		must.NotError(t, "failed to marshal device keys", err)
++		signedDeviceKeys, err := gomatrixserverlib.SignJSON(
++			user.UserID, gomatrixserverlib.KeyID(ed25519KeyID), ed25519PrivateKey, deviceKeys,
++		)
++		must.NotError(t, "failed to sign device keys", err)
+ 		user.MustDo(t, "POST", []string{"_matrix", "client", "v3", "keys", "upload"},
+-			client.WithJSONBody(t, map[string]interface{}{
+-				"device_keys": map[string]interface{}{
+-					"user_id":    user.UserID,
+-					"device_id":  user.DeviceID,
+-					"algorithms": []interface{}{"m.olm.v1.curve25519-aes-sha2", "m.megolm.v1.aes-sha2"},
+-					"keys": map[string]interface{}{
+-						ed25519KeyID:    ed25519Key,
+-						curve25519KeyID: curve25519Key,
+-					},
+-					"signatures": map[string]interface{}{},
+-				},
+-			}),
++			client.WithJSONBody(t, map[string]interface{}{"device_keys": json.RawMessage(signedDeviceKeys)}),
+ 		)
+ 
+ 		algorithmsPath := fmt.Sprintf("device_keys.%s.%s.algorithms", user.UserID, user.DeviceID)

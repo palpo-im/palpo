@@ -5,6 +5,16 @@ These patches apply only to the pinned Complement revision in
 them, then runs the runner unit tests. Do not silently rebase patches when
 updating Complement: review the upstream behavior first.
 
+## device-list-signed-keys.patch
+
+`TestDeviceListUpdates` uploaded random bytes as an Ed25519 public key with no
+self-signature. Strict `/keys/upload` identity validation correctly rejects that
+fixture before the device-list scenario can run. Generate an actual Ed25519 key
+pair and canonically sign each upload for its authenticated user and device.
+Keep every notification, connectivity, and returned-key assertion unchanged.
+The RNG remains deterministic for this test; production signature verification
+and negative upload regression tests remain enabled.
+
 ## device-list-query-keys.patch
 
 The three `TestDeviceListsUpdateOverFederation` connectivity cases already

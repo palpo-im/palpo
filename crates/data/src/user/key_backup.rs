@@ -251,6 +251,154 @@ pub async fn get_room_key(
         .map_err(Into::into)
 }
 
+#[derive(Debug, Clone)]
+pub struct ActiveBackupVersionSnapshot {
+    pub version: i64,
+    pub algorithm: JsonValue,
+    pub count: u64,
+    pub etag: String,
+}
+
+/// Read an active (`is_trashed == false`) backup version together with its key
+/// count and etag from one `REPEATABLE READ` snapshot so concurrent mutations or
+/// deletions can never produce a torn `(count, etag)` pair or expose a trashed backup.
+pub async fn get_active_backup_version_snapshot(
+    user_id: &UserId,
+    version: Option<i64>,
+) -> DataResult<Option<ActiveBackupVersionSnapshot>> {
+    crate::connect()
+        .build_transaction()
+        .read_only()
+        .repeatable_read()
+        .run::<_, crate::DataError, _>(async |conn| {
+            let mut query = e2e_room_keys_versions::table
+                .filter(e2e_room_keys_versions::user_id.eq(user_id))
+                .filter(e2e_room_keys_versions::is_trashed.eq(false))
+                .into_boxed();
+            if let Some(version) = version {
+                query = query.filter(e2e_room_keys_versions::version.eq(version));
+            }
+            let Some(backup) = query
+                .order(e2e_room_keys_versions::version.desc())
+                .first::<DbRoomKeysVersion>(conn)
+                .await
+                .optional()?
+            else {
+                return Ok(None);
+            };
+            let count = e2e_room_keys::table
+                .filter(e2e_room_keys::user_id.eq(user_id))
+                .filter(e2e_room_keys::version.eq(backup.version))
+                .count()
+                .get_result::<i64>(conn)
+                .await?;
+            Ok(Some(ActiveBackupVersionSnapshot {
+                version: backup.version,
+                algorithm: backup.algorithm,
+                count: u64::try_from(count).unwrap_or(0),
+                etag: backup.etag.to_string(),
+            }))
+        })
+        .await
+}
+
+pub async fn get_all_keys_snapshot(
+    user_id: &UserId,
+    version: i64,
+) -> DataResult<Option<Vec<DbRoomKey>>> {
+    crate::connect()
+        .build_transaction()
+        .read_only()
+        .repeatable_read()
+        .run::<_, crate::DataError, _>(async |conn| {
+            let active = e2e_room_keys_versions::table
+                .filter(e2e_room_keys_versions::user_id.eq(user_id))
+                .filter(e2e_room_keys_versions::version.eq(version))
+                .filter(e2e_room_keys_versions::is_trashed.eq(false))
+                .select(e2e_room_keys_versions::id)
+                .first::<i64>(conn)
+                .await
+                .optional()?;
+            if active.is_none() {
+                return Ok(None);
+            }
+            let keys = e2e_room_keys::table
+                .filter(e2e_room_keys::user_id.eq(user_id))
+                .filter(e2e_room_keys::version.eq(version))
+                .load::<DbRoomKey>(conn)
+                .await?;
+            Ok(Some(keys))
+        })
+        .await
+}
+
+pub async fn get_room_keys_snapshot(
+    user_id: &UserId,
+    version: i64,
+    room_id: &RoomId,
+) -> DataResult<Option<Vec<DbRoomKey>>> {
+    crate::connect()
+        .build_transaction()
+        .read_only()
+        .repeatable_read()
+        .run::<_, crate::DataError, _>(async |conn| {
+            let active = e2e_room_keys_versions::table
+                .filter(e2e_room_keys_versions::user_id.eq(user_id))
+                .filter(e2e_room_keys_versions::version.eq(version))
+                .filter(e2e_room_keys_versions::is_trashed.eq(false))
+                .select(e2e_room_keys_versions::id)
+                .first::<i64>(conn)
+                .await
+                .optional()?;
+            if active.is_none() {
+                return Ok(None);
+            }
+            let keys = e2e_room_keys::table
+                .filter(e2e_room_keys::user_id.eq(user_id))
+                .filter(e2e_room_keys::version.eq(version))
+                .filter(e2e_room_keys::room_id.eq(room_id))
+                .load::<DbRoomKey>(conn)
+                .await?;
+            Ok(Some(keys))
+        })
+        .await
+}
+
+pub async fn get_session_key_snapshot(
+    user_id: &UserId,
+    version: i64,
+    room_id: &RoomId,
+    session_id: &str,
+) -> DataResult<Option<DbRoomKey>> {
+    crate::connect()
+        .build_transaction()
+        .read_only()
+        .repeatable_read()
+        .run::<_, crate::DataError, _>(async |conn| {
+            let active = e2e_room_keys_versions::table
+                .filter(e2e_room_keys_versions::user_id.eq(user_id))
+                .filter(e2e_room_keys_versions::version.eq(version))
+                .filter(e2e_room_keys_versions::is_trashed.eq(false))
+                .select(e2e_room_keys_versions::id)
+                .first::<i64>(conn)
+                .await
+                .optional()?;
+            if active.is_none() {
+                return Ok(None);
+            }
+            e2e_room_keys::table
+                .filter(e2e_room_keys::user_id.eq(user_id))
+                .filter(e2e_room_keys::version.eq(version))
+                .filter(e2e_room_keys::room_id.eq(room_id))
+                .filter(e2e_room_keys::session_id.eq(session_id))
+                .first::<DbRoomKey>(conn)
+                .await
+                .optional()
+                .map_err(Into::into)
+        })
+        .await
+}
+
 pub async fn get_latest_room_keys_version(
     user_id: &UserId,
 ) -> DataResult<Option<DbRoomKeysVersion>> {
