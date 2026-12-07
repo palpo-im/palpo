@@ -265,6 +265,7 @@ jobs:
             routing::client::profile_query::tests::review_batch_profiles_known_local_data_and_validation
             routing::client::profile_query::tests::review_batch_profiles_disabled
             routing::client::profile_query::tests::review_batch_profiles_rate_limit
+            routing::client::media::media_rate_streaming_review_tests::review_get_rate_limits_ipv6_streaming_media_and_preview_single_fetch
             routing::client::room::receipt::review_tests::review_receipts_preserve_notifications_scopes_and_authorization
             routing::client::room::event::redaction_review_tests::review_redactions_enforce_permissions_room_bounds_v11_and_threads
             routing::federation::event::review_tests::review_missing_events_deduplicates_dag_and_honors_depth
