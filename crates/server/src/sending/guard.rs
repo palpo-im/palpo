@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::pending;
 use std::panic::AssertUnwindSafe;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -33,9 +34,13 @@ use crate::{AppResult, data};
 /// process.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 const WORKER_RESTART_DELAY: Duration = Duration::from_secs(5);
+const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(2);
 static WORKER_RUNNING: AtomicBool = AtomicBool::new(false);
 static WORKER_READY: AtomicBool = AtomicBool::new(false);
 static WORKER_RESTARTS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+mod lease_backoff_review_tests;
 
 #[cfg(test)]
 #[path = "readiness_tests.rs"]
@@ -159,15 +164,27 @@ fn enqueue_destination(
 
 async fn process(receiver: &mut mpsc::Receiver<super::WakeupMessage>) -> AppResult<()> {
     let budget = destination_budget();
-    let mut futures =
-        FuturesUnordered::<BoxFuture<'static, (OutgoingKind, u32, AppResult<bool>)>>::new();
+    let mut futures = FuturesUnordered::<
+        BoxFuture<
+            'static,
+            (
+                OutgoingKind,
+                Result<DestinationOutcome, (crate::AppError, u32)>,
+            ),
+        >,
+    >::new();
     let mut statuses = HashMap::<OutgoingKind, TransactionStatus>::new();
     let mut queue = VecDeque::new();
     let mut queued = HashSet::new();
     let mut pending_wakeups = HashSet::new();
+    // Any lease bearing this process's unique owner_id belongs to a previous
+    // supervisor iteration whose futures have already been dropped.
+    data::sending::release_owner_destination_leases(instance_owner_id()).await?;
     // Only destination identities are recovered at startup; payload/EDU SQL
     // belongs to bounded destination futures, never the heartbeat loop.
-    for kind in super::queued_kinds().await? {
+    // A crashed process may still own an unexpired lease. Probe it once so
+    // acquisition schedules recovery at expiry, before the next periodic sweep.
+    for kind in super::queued_kinds_with_leases(true).await? {
         enqueue_destination(
             kind,
             &mut queue,
@@ -188,20 +205,31 @@ async fn process(receiver: &mut mpsc::Receiver<super::WakeupMessage>) -> AppResu
     crate::observability::worker_ready();
     loop {
         crate::observability::worker_heartbeat();
-        // Failed destinations become eligible only after their backoff. Move
-        // them to the tail, so an always-busy destination cannot monopolize a
-        // released slot while other destinations are waiting.
+        // Failed or deferred destinations become eligible only after their
+        // backoff/lease deadline. Move them to the tail, so an always-busy
+        // destination cannot monopolize a released slot while others wait.
+        let now = Instant::now();
         let due: Vec<_> = statuses
             .iter()
             .filter_map(|(kind, status)| match status {
                 TransactionStatus::Failed(tries, at) if at.elapsed() >= retry_backoff(*tries) => {
-                    Some((kind.clone(), *tries))
+                    Some((kind.clone(), Some(*tries)))
+                }
+                TransactionStatus::Deferred(wake_at) if *wake_at <= now => {
+                    Some((kind.clone(), None))
                 }
                 _ => None,
             })
             .collect();
-        for (kind, tries) in due {
-            statuses.insert(kind.clone(), TransactionStatus::Retrying(tries));
+        for (kind, maybe_tries) in due {
+            match maybe_tries {
+                Some(tries) => {
+                    statuses.insert(kind.clone(), TransactionStatus::Retrying(tries));
+                }
+                None => {
+                    statuses.remove(&kind);
+                }
+            }
             if queued.insert(kind.clone()) {
                 queue.push_back(kind);
             }
@@ -226,44 +254,42 @@ async fn process(receiver: &mut mpsc::Receiver<super::WakeupMessage>) -> AppResu
             );
             futures.push(
                 async move {
-                    let result = destination_transaction(&kind).await;
-                    if let Err(error) = &result {
-                        error!(
-                            ?kind,
-                            ?error,
-                            "outbound destination failed; retaining durable retry"
-                        );
-                        #[cfg(feature = "unstable-msc4532")]
-                        if let Err(error) =
-                            crate::user::presence::revised::delivery(&kind, false).await
-                        {
-                            warn!(?error, "presence delivery failure recording failed");
-                        }
-                        if let Err(error) =
-                            persist_retry_state(&kind, tries.saturating_add(1)).await
-                        {
-                            warn!(?kind, ?error, "failed to persist outbound retry state");
-                        }
-                    }
-                    (kind, tries, result)
+                    let result = destination_transaction_with_lease_options(
+                        &kind,
+                        instance_owner_id(),
+                        DEFAULT_LEASE_TTL,
+                        tries,
+                    )
+                    .await;
+                    (kind, result)
                 }
                 .boxed(),
             );
         }
         let retry_delay = next_retry_delay(&statuses);
         tokio::select! {
-            Some((kind, tries, result)) = futures.next() => {
+            Some((kind, result)) = futures.next() => {
                 match result {
-                    Ok(had_work) => {
+                    Ok(DestinationOutcome::Sent) => {
+                        statuses.remove(&kind);
+                        let _ = pending_wakeups.remove(&kind);
+                        enqueue_destination(kind, &mut queue, &mut queued, &statuses, &mut pending_wakeups);
+                    }
+                    Ok(DestinationOutcome::Idle) => {
                         statuses.remove(&kind);
                         let notified = pending_wakeups.remove(&kind);
-                        if had_work || notified {
+                        if notified {
                             enqueue_destination(kind, &mut queue, &mut queued, &statuses, &mut pending_wakeups);
                         }
                     }
-                    Err(_) => {
+                    Ok(DestinationOutcome::Deferred(delay)) => {
+                        let _ = pending_wakeups.remove(&kind);
+                        let wake_at = Instant::now() + delay.max(Duration::from_millis(10));
+                        statuses.insert(kind, TransactionStatus::Deferred(wake_at));
+                    }
+                    Err((_, next_tries)) => {
                         pending_wakeups.remove(&kind);
-                        statuses.insert(kind, TransactionStatus::Failed(tries.saturating_add(1), Instant::now()));
+                        statuses.insert(kind, TransactionStatus::Failed(next_tries, Instant::now()));
                     }
                 }
             }
@@ -283,6 +309,10 @@ async fn process(receiver: &mut mpsc::Receiver<super::WakeupMessage>) -> AppResu
                         WORKER_READY.store(true, Ordering::Release);
                         crate::observability::worker_ready();
                         for kind in kinds {
+                            // `queued_kinds` excludes destinations with an active lease or
+                            // active persisted backoff; clear stale Failed or Deferred entries
+                            // once persisted backoff elapses or is reset via admin API.
+                            clear_stale_sweep_status(&kind, &mut statuses);
                             enqueue_destination(kind, &mut queue, &mut queued, &statuses, &mut pending_wakeups);
                         }
                     }
@@ -302,13 +332,256 @@ async fn process(receiver: &mut mpsc::Receiver<super::WakeupMessage>) -> AppResu
     }
 }
 
-/// One destination owns its preparation, network exchange and acknowledgement.
-/// Dropping this future leaves all claimed rows and cursors recoverable.
+fn clear_stale_sweep_status(
+    kind: &OutgoingKind,
+    statuses: &mut HashMap<OutgoingKind, TransactionStatus>,
+) {
+    if matches!(
+        statuses.get(kind),
+        Some(TransactionStatus::Failed(_, _) | TransactionStatus::Deferred(_))
+    ) {
+        statuses.remove(kind);
+    }
+}
+
+fn instance_owner_id() -> &'static str {
+    static OWNER_ID: OnceLock<String> = OnceLock::new();
+    OWNER_ID.get_or_init(|| format!("palpo-{}-{}", std::process::id(), uuid::Uuid::new_v4()))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DestinationOutcome {
+    Idle,
+    Sent,
+    Deferred(Duration),
+}
+
+enum LeasedStepOutcome {
+    Idle,
+    Sent,
+    LeaseLost,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AckOutcome {
+    Committed,
+    LeaseLost,
+}
+
+struct LeaseHeartbeatGuard {
+    handle: tokio::task::JoinHandle<()>,
+    lost_rx: tokio::sync::watch::Receiver<bool>,
+}
+
+impl LeaseHeartbeatGuard {
+    fn spawn(lease: data::sending::DestinationLease, lease_ttl: Duration) -> Self {
+        let ttl_ms = (lease_ttl.as_millis().min(i64::MAX as u128) as i64).max(3);
+        let effective_ttl = Duration::from_millis(ttl_ms as u64);
+        let renew_every = Duration::from_millis(((ttl_ms / 3).max(15)) as u64);
+        let (lost_tx, lost_rx) = tokio::sync::watch::channel(false);
+        let handle = tokio::spawn(async move {
+            let mut valid_until = tokio::time::Instant::now() + effective_ttl;
+            let mut ticker =
+                tokio::time::interval_at(tokio::time::Instant::now() + renew_every, renew_every);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = tokio::time::sleep_until(valid_until) => {
+                        debug!(
+                            destination = %lease.destination_key,
+                            owner = %lease.owner_id,
+                            "destination lease reached local TTL deadline before renewal; signalling lease loss"
+                        );
+                        let _ = lost_tx.send(true);
+                        break;
+                    }
+                    _ = ticker.tick() => {
+                        let renew_started = tokio::time::Instant::now();
+                        let renew_outcome = tokio::select! {
+                            biased;
+                            _ = tokio::time::sleep_until(valid_until) => None,
+                            res = data::sending::renew_destination_lease(&lease, ttl_ms) => Some(res),
+                        };
+                        match renew_outcome {
+                            Some(Ok(true)) => {
+                                let next_deadline = renew_started + effective_ttl;
+                                if tokio::time::Instant::now() >= next_deadline {
+                                    let _ = lost_tx.send(true);
+                                    break;
+                                }
+                                valid_until = next_deadline;
+                            }
+                            Some(Ok(false)) | None => {
+                                debug!(
+                                    destination = %lease.destination_key,
+                                    owner = %lease.owner_id,
+                                    "destination lease expired or was preempted; cancelling destination work"
+                                );
+                                let _ = lost_tx.send(true);
+                                break;
+                            }
+                            Some(Err(error)) => {
+                                warn!(
+                                    destination = %lease.destination_key,
+                                    ?error,
+                                    "destination lease heartbeat renewal failed"
+                                );
+                                if tokio::time::Instant::now() >= valid_until {
+                                    let _ = lost_tx.send(true);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        Self { handle, lost_rx }
+    }
+
+    async fn wait_lost(&mut self) {
+        if *self.lost_rx.borrow_and_update() {
+            return;
+        }
+        while self.lost_rx.changed().await.is_ok() {
+            if *self.lost_rx.borrow_and_update() {
+                return;
+            }
+        }
+        // A terminated heartbeat can no longer maintain ownership.
+    }
+}
+
+impl Drop for LeaseHeartbeatGuard {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+/// One destination owns its lease, preparation, network exchange and fenced
+/// acknowledgement. Dropping this future aborts lease renewal and leaves all
+/// claimed rows and cursors recoverable once the lease TTL expires.
+#[cfg(test)]
 async fn destination_transaction(kind: &OutgoingKind) -> AppResult<bool> {
+    match destination_transaction_with_lease_options(
+        kind,
+        instance_owner_id(),
+        DEFAULT_LEASE_TTL,
+        0,
+    )
+    .await
+    {
+        Ok(DestinationOutcome::Sent) => Ok(true),
+        Ok(DestinationOutcome::Idle | DestinationOutcome::Deferred(_)) => Ok(false),
+        Err((error, _)) => Err(error),
+    }
+}
+
+async fn destination_transaction_with_lease_options(
+    kind: &OutgoingKind,
+    owner_id: &str,
+    lease_ttl: Duration,
+    prior_tries: u32,
+) -> Result<DestinationOutcome, (crate::AppError, u32)> {
+    let ttl_ms = (lease_ttl.as_millis().min(i64::MAX as u128) as i64).max(1);
+    let acquisition =
+        data::sending::try_acquire_destination_lease(kind.as_destination(), owner_id, ttl_ms)
+            .await
+            .map_err(|error| {
+                let app_err: crate::AppError = error.into();
+                error!(
+                    ?kind,
+                    error = ?app_err,
+                    "failed to acquire outbound destination lease"
+                );
+                (app_err, prior_tries.saturating_add(1))
+            })?;
+
+    let lease = match acquisition {
+        data::sending::LeaseAcquisition::Acquired(lease) => lease,
+        data::sending::LeaseAcquisition::Blocked { retry_after_ms } => {
+            return Ok(DestinationOutcome::Deferred(Duration::from_millis(
+                retry_after_ms,
+            )));
+        }
+    };
+
+    let mut heartbeat = LeaseHeartbeatGuard::spawn(lease.clone(), lease_ttl);
+    let step_result = tokio::select! {
+        biased;
+        _ = heartbeat.wait_lost() => Ok(LeasedStepOutcome::LeaseLost),
+        res = run_leased_destination_transaction(kind, &lease) => res,
+    };
+    drop(heartbeat);
+
+    match step_result {
+        Ok(LeasedStepOutcome::Sent) => {
+            #[cfg(feature = "unstable-msc4532")]
+            if let Err(error) = crate::user::presence::revised::queue_completed(kind).await {
+                warn!(?error, "presence delivery recovery failed");
+            }
+            Ok(DestinationOutcome::Sent)
+        }
+        Ok(LeasedStepOutcome::Idle) => {
+            if let Err(error) = data::sending::release_destination_lease(&lease).await {
+                warn!(?kind, ?error, "failed to release idle destination lease");
+            }
+            Ok(DestinationOutcome::Idle)
+        }
+        Ok(LeasedStepOutcome::LeaseLost) => {
+            warn!(
+                ?kind,
+                owner = %lease.owner_id,
+                "destination lease lost before completion; deferring without backoff increment"
+            );
+            Ok(DestinationOutcome::Deferred(Duration::from_millis(50)))
+        }
+        Err(error) => {
+            error!(
+                ?kind,
+                ?error,
+                "outbound destination failed; retaining durable retry"
+            );
+            #[cfg(feature = "unstable-msc4532")]
+            if let Err(error) = crate::user::presence::revised::delivery(kind, false).await {
+                warn!(?error, "presence delivery failure recording failed");
+            }
+            let next_tries = match data::sending::persist_leased_retry_state(
+                kind.as_destination(),
+                Some(&lease),
+                prior_tries,
+            )
+            .await
+            {
+                Ok(Some(next)) => next,
+                Ok(None) => lease.retry_count.max(prior_tries),
+                Err(persist_error) => {
+                    warn!(
+                        ?kind,
+                        error = ?persist_error,
+                        "failed to persist outbound retry state"
+                    );
+                    lease.retry_count.max(prior_tries).saturating_add(1)
+                }
+            };
+            Err((error, next_tries))
+        }
+    }
+}
+
+async fn run_leased_destination_transaction(
+    kind: &OutgoingKind,
+    lease: &data::sending::DestinationLease,
+) -> AppResult<LeasedStepOutcome> {
     let mut claimed = super::active_requests_for(kind).await?;
     if claimed.is_empty() {
         let queued = super::queued_requests(kind, super::QUEUED_REQUEST_LIMIT).await?;
-        claimed = super::claim_queued_requests(&queued).await?;
+        let Some(newly_claimed) = super::claim_queued_requests_for_lease(lease, &queued).await?
+        else {
+            return Ok(LeasedStepOutcome::LeaseLost);
+        };
+        claimed = newly_claimed;
     }
     let mut window = None;
     if let OutgoingKind::Normal(server) = kind {
@@ -320,112 +593,181 @@ async fn destination_transaction(kind: &OutgoingKind) -> AppResult<bool> {
             select_edu_window(server, super::EDU_LIMIT.saturating_sub(durable_edus)).await?;
         if claimed.is_empty() && !selected.events.is_empty() {
             let id = super::queue_request(kind, &SendingEventType::Flush).await?;
-            claimed = super::claim_queued_requests(&[(id, SendingEventType::Flush)]).await?;
+            let Some(flush_claimed) =
+                super::claim_queued_requests_for_lease(lease, &[(id, SendingEventType::Flush)])
+                    .await?
+            else {
+                return Ok(LeasedStepOutcome::LeaseLost);
+            };
+            claimed = flush_claimed;
         }
         window = Some(selected);
     }
     if claimed.is_empty() {
         #[cfg(test)]
         selection_tests::pause_empty_probe(kind).await;
-        return Ok(false);
+        return Ok(LeasedStepOutcome::Idle);
     }
     let (ids, mut events): (Vec<_>, Vec<_>) = claimed.into_iter().unzip();
     if let Some(window) = &window {
         events.extend(window.events.iter().cloned().map(SendingEventType::Edu));
     }
+    if !data::sending::is_destination_lease_active(lease).await? {
+        return Ok(LeasedStepOutcome::LeaseLost);
+    }
     let rejected = super::send_events(kind.clone(), events, *ids.last().unwrap())
         .await
         .map_err(|(_, error)| error)?;
-    acknowledge_destination(kind, window.as_ref(), &ids, &rejected).await?;
-    #[cfg(feature = "unstable-msc4532")]
-    if let Err(error) = crate::user::presence::revised::queue_completed(kind).await {
-        warn!(?error, "presence delivery recovery failed");
+    match acknowledge_destination_with_lease(kind, lease, window.as_ref(), &ids, &rejected).await? {
+        AckOutcome::Committed => Ok(LeasedStepOutcome::Sent),
+        AckOutcome::LeaseLost => Ok(LeasedStepOutcome::LeaseLost),
     }
-    Ok(true)
 }
 
 #[cfg(test)]
 use crate::data::pool::TransactionConnection;
 
+enum AckTxError {
+    LeaseLost,
+    App(crate::AppError),
+}
+
+impl From<horme::Error> for AckTxError {
+    fn from(error: horme::Error) -> Self {
+        Self::App(error.into())
+    }
+}
+
+impl From<diesel::result::Error> for AckTxError {
+    fn from(error: diesel::result::Error) -> Self {
+        Self::App(error.into())
+    }
+}
+
+impl From<crate::data::DataError> for AckTxError {
+    fn from(error: crate::data::DataError) -> Self {
+        Self::App(error.into())
+    }
+}
+
+impl From<crate::AppError> for AckTxError {
+    fn from(error: crate::AppError) -> Self {
+        Self::App(error)
+    }
+}
+
+async fn acknowledge_destination_with_lease(
+    kind: &OutgoingKind,
+    lease: &data::sending::DestinationLease,
+    window: Option<&EduWindow>,
+    ids: &[i64],
+    rejected: &[crate::core::OwnedEventId],
+) -> AppResult<AckOutcome> {
+    acknowledge_destination_inner(kind, Some(lease), window, ids, rejected).await
+}
+
+#[cfg(test)]
 async fn acknowledge_destination(
     kind: &OutgoingKind,
     window: Option<&EduWindow>,
     ids: &[i64],
     rejected: &[crate::core::OwnedEventId],
 ) -> AppResult<()> {
-    data::connect().transaction::<_, crate::AppError, _>(async |conn| {
-        if let (OutgoingKind::Normal(server), Some(window)) = (kind, window) {
-            #[cfg(feature = "unstable-msc4495")]
-            crate::user::presence::recipients::confirm_sent_with_connection(
-                conn, server, window.confirmed_through, window.presence_sn,
-            ).await?;
-            #[cfg(not(feature = "unstable-msc4495"))]
-            diesel::sql_query(
-                "INSERT INTO outgoing_edu_cursors (server_id,edu_sn,updated_at) VALUES ($1,$2,$3) \
-                 ON CONFLICT (server_id) DO UPDATE SET edu_sn=GREATEST(outgoing_edu_cursors.edu_sn,excluded.edu_sn),updated_at=excluded.updated_at",
-            ).bind::<diesel::sql_types::Text,_>(server.as_str())
-             .bind::<diesel::sql_types::BigInt,_>(window.confirmed_through)
-             .bind::<diesel::sql_types::BigInt,_>(crate::core::UnixMillis::now().get() as i64)
-             .execute(conn).await?;
-            data::sending::confirm_selector_position(conn, server, "device", &window.device).await?;
-            data::sending::confirm_selector_position(conn, server, "receipt", &window.receipt).await?;
-        }
-        if !rejected.is_empty() {
-            // Rotate the queue ID only after an explicit remote rejection. An ACK
-            // rollback restores the original ID and the same transport transaction.
-            diesel::sql_query(
-                "UPDATE outgoing_requests SET id = DEFAULT, state = 'pdu_retry', \
-                 retry_count = LEAST(retry_count, 54) + 1, last_failed_at = $1 \
-                 WHERE id = ANY($2) AND state = 'pending' AND pdu_id = ANY($3)"
-            ).bind::<diesel::sql_types::BigInt,_>(crate::core::UnixMillis::now().get() as i64)
-             .bind::<diesel::sql_types::Array<diesel::sql_types::BigInt>,_>(ids)
-             .bind::<diesel::sql_types::Array<diesel::sql_types::Text>,_>(rejected.iter().map(|id| id.as_str()).collect::<Vec<_>>())
-             .execute(conn).await?;
-        }
-        diesel::delete(crate::data::schema::outgoing_requests::table
-            .filter(crate::data::schema::outgoing_requests::id.eq_any(ids))
-            .filter(crate::data::schema::outgoing_requests::state.eq("pending")))
-            .execute(conn).await?;
-        Ok(())
-    }).await
+    acknowledge_destination_inner(kind, None, window, ids, rejected)
+        .await
+        .map(|_| ())
+}
+
+async fn acknowledge_destination_inner(
+    kind: &OutgoingKind,
+    lease: Option<&data::sending::DestinationLease>,
+    window: Option<&EduWindow>,
+    ids: &[i64],
+    rejected: &[crate::core::OwnedEventId],
+) -> AppResult<AckOutcome> {
+    let outcome = data::connect()
+        .transaction::<_, AckTxError, _>(async |conn| {
+            if let Some(lease) = lease
+                && !data::sending::complete_destination_lease_in_tx(conn, lease).await?
+            {
+                return Err(AckTxError::LeaseLost);
+            }
+            if let (OutgoingKind::Normal(server), Some(window)) = (kind, window) {
+                #[cfg(feature = "unstable-msc4495")]
+                crate::user::presence::recipients::confirm_sent_with_connection(
+                    conn,
+                    server,
+                    window.confirmed_through,
+                    window.presence_sn,
+                )
+                .await?;
+                #[cfg(not(feature = "unstable-msc4495"))]
+                diesel::sql_query(
+                    "INSERT INTO outgoing_edu_cursors (server_id,edu_sn,updated_at) VALUES ($1,$2,$3) \
+                     ON CONFLICT (server_id) DO UPDATE SET edu_sn=GREATEST(outgoing_edu_cursors.edu_sn,excluded.edu_sn),updated_at=excluded.updated_at",
+                )
+                .bind::<diesel::sql_types::Text, _>(server.as_str())
+                .bind::<diesel::sql_types::BigInt, _>(window.confirmed_through)
+                .bind::<diesel::sql_types::BigInt, _>(crate::core::UnixMillis::now().get() as i64)
+                .execute(conn)
+                .await?;
+                data::sending::confirm_selector_position(conn, server, "device", &window.device)
+                    .await?;
+                data::sending::confirm_selector_position(conn, server, "receipt", &window.receipt)
+                    .await?;
+            }
+            if !rejected.is_empty() {
+                // Rotate the queue ID only after an explicit remote rejection. An ACK
+                // rollback restores the original ID and the same transport transaction.
+                diesel::sql_query(
+                    "UPDATE outgoing_requests SET id = DEFAULT, state = 'pdu_retry', \
+                     retry_count = LEAST(retry_count, 54) + 1, last_failed_at = $1 \
+                     WHERE id = ANY($2) AND state = 'pending' AND pdu_id = ANY($3)",
+                )
+                .bind::<diesel::sql_types::BigInt, _>(crate::core::UnixMillis::now().get() as i64)
+                .bind::<diesel::sql_types::Array<diesel::sql_types::BigInt>, _>(ids)
+                .bind::<diesel::sql_types::Array<diesel::sql_types::Text>, _>(
+                    rejected.iter().map(|id| id.as_str()).collect::<Vec<_>>(),
+                )
+                .execute(conn)
+                .await?;
+            }
+            diesel::delete(
+                crate::data::schema::outgoing_requests::table
+                    .filter(crate::data::schema::outgoing_requests::id.eq_any(ids))
+                    .filter(crate::data::schema::outgoing_requests::state.eq("pending")),
+            )
+            .execute(conn)
+            .await?;
+            Ok(())
+        })
+        .await;
+
+    match outcome {
+        Ok(()) => Ok(AckOutcome::Committed),
+        Err(AckTxError::LeaseLost) => Ok(AckOutcome::LeaseLost),
+        Err(AckTxError::App(error)) => Err(error),
+    }
 }
 
 fn retry_backoff(tries: u32) -> Duration {
-    Duration::from_secs(
-        30_u64
-            .saturating_mul(u64::from(tries))
-            .saturating_mul(u64::from(tries))
-            .min(60 * 60 * 24),
-    )
+    Duration::from_millis(data::sending::retry_backoff_ms(tries) as u64)
 }
 
 fn next_retry_delay(
     current_transaction_status: &HashMap<OutgoingKind, TransactionStatus>,
 ) -> Option<Duration> {
+    let now = Instant::now();
     current_transaction_status
         .values()
         .filter_map(|status| match status {
             TransactionStatus::Failed(tries, time) => {
                 Some(retry_backoff(*tries).saturating_sub(time.elapsed()))
             }
+            TransactionStatus::Deferred(wake_at) => Some(wake_at.saturating_duration_since(now)),
             _ => None,
         })
         .min()
-}
-
-/// Persist retry state to the database so other instances can respect backoff.
-async fn persist_retry_state(outgoing_kind: &OutgoingKind, tries: u32) -> AppResult<()> {
-    let dest = match outgoing_kind {
-        OutgoingKind::Normal(server_name) => {
-            data::sending::OutgoingDestination::Normal(server_name)
-        }
-        OutgoingKind::Appservice(id) => data::sending::OutgoingDestination::Appservice(id),
-        OutgoingKind::Push(user_id, pushkey) => {
-            data::sending::OutgoingDestination::Push { user_id, pushkey }
-        }
-    };
-    data::sending::persist_retry_state(dest, tries).await?;
-    Ok(())
 }
 
 #[derive(Debug)]
