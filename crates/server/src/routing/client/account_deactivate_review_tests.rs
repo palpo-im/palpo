@@ -150,7 +150,7 @@ async fn review_deactivate_erase_knocks_and_space_hierarchy_pagination() {
 
 #[test]
 #[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL; run alone"]
-fn review_erase_recovery_survives_idle_and_early_room_failure() {
+fn review_erase_recovery_registers_before_early_room_failure() {
     std::thread::Builder::new()
         .stack_size(16 * 1024 * 1024)
         .spawn(|| {
@@ -174,10 +174,9 @@ fn review_erase_recovery_survives_idle_and_early_room_failure() {
                     let (wakeups, _rx) = tokio::sync::mpsc::channel(4096);
                     crate::sending::MPSC_SENDER.set(wakeups).unwrap();
 
-                    // Start with no pending work, then let the initial empty
-                    // sweep finish before a later erasure request arrives.
-                    crate::user::start_pending_erasure_recovery();
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    // No startup worker: this also models an earlier idle sweep
+                    // having stopped. Persisting authorization must register
+                    // recovery before room preparation can return an error.
                     let user = provision_user("recovery", "password", "recovery-token").await;
                     let unavailable_room = "!missing:pr7-review.example".try_into().unwrap();
                     assert!(
@@ -225,7 +224,7 @@ fn review_erase_recovery_survives_idle_and_early_room_failure() {
                         }
                     })
                     .await
-                    .expect("the idle recovery worker must finish the interrupted erasure");
+                    .expect("the registered worker must finish the interrupted erasure");
                     assert!(data::user::is_deactivated(&user).await.unwrap());
                     let devices_left: i64 = user_devices::table
                         .filter(user_devices::user_id.eq(&user))
