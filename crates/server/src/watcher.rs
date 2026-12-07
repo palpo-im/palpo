@@ -773,7 +773,7 @@ mod shutdown_and_index_review_tests {
             .unwrap();
         let peek_baseline_sync = authed_json(
             TestClient::get("http://localhost/_matrix/client/v3/sync")
-                .query("since", refreshed_sync["next_batch"].as_str().unwrap())
+                .query("since", &key_since)
                 .add_header("Authorization", "Bearer alice", true),
             &service,
         )
