@@ -1,13 +1,15 @@
+use std::collections::{BTreeSet, HashMap};
+use std::net::IpAddr;
 use std::str::FromStr;
-use std::sync::{Arc, LazyLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use diesel::prelude::*;
 use futures_util::{Stream, StreamExt};
 use horme::RunQueryDsl;
-use salvo::Response;
 use salvo::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
 use salvo::http::{HeaderMap, ResBody, StatusCode};
+use salvo::{Request, Response};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::{Dimension, FileMeta};
@@ -26,6 +28,239 @@ static REMOTE_DOWNLOADS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
         config::get().media.max_concurrent_remote_downloads,
     ))
 });
+
+static UNAUTHENTICATED_REMOTE_DOWNLOADS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
+    Arc::new(Semaphore::new(
+        config::get()
+            .media
+            .max_concurrent_unauthenticated_remote_downloads,
+    ))
+});
+
+const MAX_LEGACY_REMOTE_RATE_BUCKETS: usize = 16_384;
+
+struct LegacyRateBucket {
+    tokens: f64,
+    updated_at: Instant,
+    expires_at: Option<Instant>,
+}
+
+#[derive(Default)]
+struct LegacyRateBuckets {
+    buckets: HashMap<String, LegacyRateBucket>,
+    expiry: BTreeSet<(Instant, String)>,
+}
+
+struct LegacyRemoteRateLimiter {
+    buckets: Mutex<LegacyRateBuckets>,
+}
+
+impl LegacyRemoteRateLimiter {
+    fn new() -> Self {
+        Self {
+            buckets: Mutex::new(LegacyRateBuckets::default()),
+        }
+    }
+
+    fn check(&self, key: &str, cfg: &crate::config::RateLimitConfig) -> AppResult<()> {
+        if cfg.per_second <= 0.0 || cfg.burst == 0 {
+            return Ok(());
+        }
+        if !cfg.per_second.is_finite() {
+            return Err(Self::limited(None));
+        }
+
+        let now = Instant::now();
+        let mut state = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        while state.expiry.first().is_some_and(|(at, _)| *at <= now) {
+            let (_, expired_key) = state.expiry.pop_first().expect("expiry was checked");
+            state.buckets.remove(&expired_key);
+        }
+
+        let burst = cfg.burst as f64;
+        let Some(mut bucket) = state.buckets.remove(key) else {
+            if state.buckets.len() >= MAX_LEGACY_REMOTE_RATE_BUCKETS {
+                return Err(Self::limited(Some(Duration::from_secs(1))));
+            }
+            Self::store_bucket(&mut state, key, burst - 1.0, now, cfg);
+            return Ok(());
+        };
+        if let Some(at) = bucket.expires_at {
+            state.expiry.remove(&(at, key.to_owned()));
+        }
+        let now = now.max(bucket.updated_at);
+        let elapsed = now.duration_since(bucket.updated_at).as_secs_f64();
+        bucket.tokens = (bucket.tokens + elapsed * cfg.per_second).min(burst);
+        let result = if bucket.tokens >= 1.0 {
+            bucket.tokens -= 1.0;
+            Ok(())
+        } else {
+            let delay = Duration::try_from_secs_f64((1.0 - bucket.tokens) / cfg.per_second).ok();
+            Err(Self::limited(delay))
+        };
+        Self::store_bucket(&mut state, key, bucket.tokens, now, cfg);
+        result
+    }
+
+    fn store_bucket(
+        state: &mut LegacyRateBuckets,
+        key: &str,
+        tokens: f64,
+        now: Instant,
+        cfg: &crate::config::RateLimitConfig,
+    ) {
+        let deficit = cfg.burst as f64 - tokens;
+        if deficit <= 0.0 {
+            return;
+        }
+        let expires_at = Duration::try_from_secs_f64(deficit / cfg.per_second)
+            .ok()
+            .and_then(|delay| delay.checked_add(Duration::from_nanos(1)))
+            .and_then(|delay| now.checked_add(delay));
+        if let Some(at) = expires_at {
+            state.expiry.insert((at, key.to_owned()));
+        }
+        state.buckets.insert(
+            key.to_owned(),
+            LegacyRateBucket {
+                tokens,
+                updated_at: now,
+                expires_at,
+            },
+        );
+    }
+
+    fn limited(delay: Option<Duration>) -> AppError {
+        MatrixError::limit_exceeded(
+            "Too many unauthenticated remote media requests. Please try again later.",
+            delay.map(crate::core::error::RetryAfter::Delay),
+        )
+        .into()
+    }
+}
+
+static LEGACY_REMOTE_MEDIA_LIMITER: LazyLock<LegacyRemoteRateLimiter> =
+    LazyLock::new(LegacyRemoteRateLimiter::new);
+
+fn extract_client_ip_key(req: &Request) -> Option<String> {
+    let peer = match req.remote_addr() {
+        salvo::conn::SocketAddr::IPv4(a) => IpAddr::V4(*a.ip()),
+        salvo::conn::SocketAddr::IPv6(a) => IpAddr::V6(*a.ip()),
+        _ => return None,
+    };
+    let forwarded = req
+        .headers()
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok());
+    let trusted = &config::get().trusted_proxies;
+    let ip = match forwarded {
+        None => peer,
+        Some(forwarded) => {
+            let mut client = peer;
+            for hop in forwarded.split(',').rev() {
+                if !is_trusted_proxy_ip(client, trusted) {
+                    break;
+                }
+                let Ok(next) = hop.trim().parse() else {
+                    client = peer;
+                    break;
+                };
+                client = next;
+            }
+            client
+        }
+    };
+    Some(crate::hoops::rate_limit_ip_key(ip))
+}
+
+fn is_trusted_proxy_ip(ip: IpAddr, trusted_proxies: &[String]) -> bool {
+    let cidrs: Vec<ipaddress::IPAddress> = trusted_proxies
+        .iter()
+        .filter_map(|cidr| ipaddress::IPAddress::parse(cidr).ok())
+        .filter(|cidr| {
+            (cidr.is_ipv4() && cidr.prefix.num <= 32) || (cidr.is_ipv6() && cidr.prefix.num <= 128)
+        })
+        .collect();
+    if cidrs.is_empty() {
+        return false;
+    }
+    match ip {
+        IpAddr::V4(v4) => !config::ip_is_allowed_by_cidrs(IpAddr::V6(v4.to_ipv6_mapped()), &cidrs),
+        IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some() => {
+            !config::ip_is_allowed_by_cidrs(IpAddr::V6(v6), &cidrs)
+        }
+        IpAddr::V6(v6) => {
+            let v6_cidrs: Vec<ipaddress::IPAddress> =
+                cidrs.into_iter().filter(|cidr| cidr.is_ipv6()).collect();
+            !v6_cidrs.is_empty() && !config::ip_is_allowed_by_cidrs(IpAddr::V6(v6), &v6_cidrs)
+        }
+    }
+}
+
+async fn shares_joined_room_with_local_server(server_name: &ServerName) -> AppResult<bool> {
+    #[derive(diesel::QueryableByName)]
+    struct ExistsRow {
+        #[diesel(sql_type = diesel::sql_types::Bool)]
+        shared: bool,
+    }
+    let row = diesel::sql_query(
+        "SELECT EXISTS( \
+             SELECT 1 \
+             FROM room_joined_servers AS r_remote \
+             INNER JOIN room_joined_servers AS r_local \
+                 ON r_local.room_id = r_remote.room_id \
+             WHERE r_remote.server_id = $1 \
+               AND r_local.server_id = $2 \
+         ) AS shared",
+    )
+    .bind::<diesel::sql_types::Text, _>(server_name.as_str())
+    .bind::<diesel::sql_types::Text, _>(config::server_name().as_str())
+    .get_result::<ExistsRow>(&mut crate::data::db())
+    .await?;
+    Ok(row.shared)
+}
+
+pub(crate) fn admit_remote_download() -> AppResult<OwnedSemaphorePermit> {
+    admit_download(REMOTE_DOWNLOADS.clone())
+}
+
+pub(crate) async fn admit_unauthenticated_remote_fetch(
+    server_name: &ServerName,
+    req: &Request,
+) -> AppResult<OwnedSemaphorePermit> {
+    let conf = config::get();
+    if !conf.media.allow_unauthenticated_remote_fetch {
+        return Err(MatrixError::not_found("Media not found.").into());
+    }
+    if conf.media.require_known_server_for_legacy_remote
+        && !shares_joined_room_with_local_server(server_name).await?
+    {
+        warn!(
+            %server_name,
+            "Refusing unauthenticated legacy remote media fetch from server without shared room"
+        );
+        return Err(MatrixError::not_found("Media not found.").into());
+    }
+    let ip_key = extract_client_ip_key(req);
+    LEGACY_REMOTE_MEDIA_LIMITER.check(
+        ip_key.as_deref().unwrap_or("unknown"),
+        &conf.media.rc_legacy_remote_media,
+    )?;
+    admit_download(UNAUTHENTICATED_REMOTE_DOWNLOADS.clone())
+}
+
+pub(crate) fn is_cachable_remote_thumbnail(content_type: &str, bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    let Ok(parsed_mime) = content_type.parse::<mime::Mime>() else {
+        return false;
+    };
+    if parsed_mime.type_() != mime::IMAGE || parsed_mime.subtype() == mime::SVG {
+        return false;
+    }
+    image::guess_format(bytes).is_ok()
+}
 
 fn admit_download(slots: Arc<Semaphore>) -> AppResult<OwnedSemaphorePermit> {
     slots.try_acquire_owned().map_err(|_| {
@@ -49,9 +284,22 @@ where
     S: Stream<Item = Result<bytes::Bytes, E>> + Send + 'static,
     E: std::error::Error + Send + Sync + 'static,
 {
+    budgeted_stream_guarded(source, permit, max)
+}
+
+fn budgeted_stream_guarded<S, E, G>(
+    source: S,
+    guard: G,
+    max: usize,
+) -> impl Stream<Item = std::io::Result<bytes::Bytes>> + Send
+where
+    S: Stream<Item = Result<bytes::Bytes, E>> + Send + 'static,
+    E: std::error::Error + Send + Sync + 'static,
+    G: Send + 'static,
+{
     futures_util::stream::try_unfold(
-        (Box::pin(source), permit, 0usize),
-        move |(mut source, permit, used)| async move {
+        (Box::pin(source), guard, 0usize),
+        move |(mut source, guard, used)| async move {
             match source.next().await {
                 None => Ok(None),
                 Some(Err(error)) => Err(std::io::Error::other(error)),
@@ -62,7 +310,7 @@ where
                         ));
                     }
                     let used = used + chunk.len();
-                    Ok(Some((chunk, (source, permit, used))))
+                    Ok(Some((chunk, (source, guard, used))))
                 }
             }
         },
@@ -73,14 +321,21 @@ pub async fn fetch_remote_content(
     server_name: &ServerName,
     media_id: &str,
     requested_filename: Option<&str>,
+    authenticated: bool,
+    req: &Request,
     res: &mut Response,
 ) -> AppResult<()> {
-    let permit = admit_download(REMOTE_DOWNLOADS.clone())?;
     res.add_header("X-Content-Type-Options", "nosniff", true)?;
     check_fetch_authorized(&Mxc {
         server_name,
         media_id,
     })?;
+    let unauthed_permit = if authenticated {
+        None
+    } else {
+        Some(admit_unauthenticated_remote_fetch(server_name, req).await?)
+    };
+    let permit = admit_download(REMOTE_DOWNLOADS.clone())?;
 
     let content_req = crate::core::media::content_request(
         &server_name.origin().await,
@@ -109,7 +364,14 @@ pub async fn fetch_remote_content(
         crate::sending::send_federation_request(server_name, content_req, None).await?
     };
 
-    let max = config::get().media.max_remote_media_size;
+    let media_conf = &config::get().media;
+    let max = if authenticated {
+        media_conf.max_remote_media_size
+    } else {
+        media_conf
+            .max_remote_media_size
+            .min(media_conf.max_unauthenticated_remote_fetch_size)
+    };
     if content_response
         .content_length()
         .is_some_and(|length| length > max as u64)
@@ -124,16 +386,15 @@ pub async fn fetch_remote_content(
         let status = content_response.status();
         apply_legacy_response_headers(content_response.headers(), status, requested_filename, res)?;
         res.status_code(status);
-        res.stream(budgeted_stream(
+        res.stream(budgeted_stream_guarded(
             content_response.bytes_stream(),
-            permit,
+            (permit, unauthed_permit),
             max,
         ));
         return Ok(());
     };
 
-    let body =
-        read_response_limited(content_response, config::get().media.max_remote_media_size).await?;
+    let body = read_response_limited(content_response, max).await?;
 
     let content = match try_from_multipart_mixed(&content_type_header, &body) {
         Ok((_metadata, FileOrLocation::File(content))) => content,
@@ -177,9 +438,9 @@ pub async fn fetch_remote_content(
     res.add_header("Cross-Origin-Resource-Policy", "cross-origin", true)?;
     res.status_code(StatusCode::OK);
     let file = bytes::Bytes::from(content.file);
-    res.stream(budgeted_stream(
+    res.stream(budgeted_stream_guarded(
         futures_util::stream::once(async move { Ok::<_, std::io::Error>(file) }),
-        permit,
+        (permit, unauthed_permit),
         max,
     ));
 
@@ -408,14 +669,20 @@ async fn save_fetched_thumbnail(
     dim: &Dimension,
     meta: &FileMeta,
 ) {
-    let Some(file) = meta.content.as_deref().filter(|file| !file.is_empty()) else {
+    let Some(file) = meta.content.as_deref() else {
         return;
     };
+    let Some(content_type) = meta.content_type.as_deref() else {
+        return;
+    };
+    if !is_cachable_remote_thumbnail(content_type, file) {
+        return;
+    }
 
     if let Err(e) = crate::media::save_thumbnail(
         mxc,
         user,
-        meta.content_type.as_deref(),
+        Some(content_type),
         meta.content_disposition.as_ref(),
         dim,
         file,
@@ -651,7 +918,7 @@ async fn save_fetched_thumbnail(
 // Ok(response)
 // }
 
-fn check_fetch_authorized(mxc: &Mxc<'_>) -> AppResult<()> {
+pub(crate) fn check_fetch_authorized(mxc: &Mxc<'_>) -> AppResult<()> {
     let conf = config::get();
     if conf
         .media
@@ -664,7 +931,7 @@ fn check_fetch_authorized(mxc: &Mxc<'_>) -> AppResult<()> {
         // we'll lie to the client and say the blocked server's media was not found and
         // log. the client has no way of telling anyways so this is a security bonus.
         warn!(%mxc, "Received request for media on blocklisted server");
-        return Err(AppError::public("Media not found."));
+        return Err(MatrixError::not_found("Media not found.").into());
     }
 
     Ok(())

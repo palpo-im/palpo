@@ -48,6 +48,42 @@ pub const STICKY_KEY: &str = "msc4354_sticky";
 /// Unstable name of the remaining-stickiness hint added to `unsigned` in `/sync`.
 pub const STICKY_TTL_KEY: &str = "msc4354_sticky_duration_ttl_ms";
 
+/// Matrix specification fan-in limit on `prev_events` per PDU.
+pub const MAX_PREV_EVENTS: usize = 20;
+
+/// Matrix specification fan-in limit on `auth_events` per PDU.
+pub const MAX_AUTH_EVENTS: usize = 10;
+
+/// Enforce Matrix DAG fan-in limits on raw canonical JSON before signature verification
+/// or full PDU deserialization.
+pub fn validate_pdu_dag_bounds(value: &CanonicalJsonObject) -> AppResult<()> {
+    if let Some(prev_events) = value.get("prev_events") {
+        let arr = prev_events
+            .as_array()
+            .ok_or_else(|| MatrixError::invalid_param("prev_events must be an array"))?;
+        if arr.len() > MAX_PREV_EVENTS {
+            return Err(MatrixError::invalid_param(format!(
+                "PDU has {} prev_events, exceeding maximum of {MAX_PREV_EVENTS}",
+                arr.len()
+            ))
+            .into());
+        }
+    }
+    if let Some(auth_events) = value.get("auth_events") {
+        let arr = auth_events
+            .as_array()
+            .ok_or_else(|| MatrixError::invalid_param("auth_events must be an array"))?;
+        if arr.len() > MAX_AUTH_EVENTS {
+            return Err(MatrixError::invalid_param(format!(
+                "PDU has {} auth_events, exceeding maximum of {MAX_AUTH_EVENTS}",
+                arr.len()
+            ))
+            .into());
+        }
+    }
+    Ok(())
+}
+
 /// Content hashes of a PDU.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct EventHash {
@@ -1063,6 +1099,24 @@ impl PduEvent {
         Some(UnixMillis(start.saturating_add(duration.get() as u64)))
     }
 
+    pub fn check_dag_bounds(&self) -> AppResult<()> {
+        if self.prev_events.len() > MAX_PREV_EVENTS {
+            return Err(MatrixError::invalid_param(format!(
+                "PDU has {} prev_events, exceeding maximum of {MAX_PREV_EVENTS}",
+                self.prev_events.len()
+            ))
+            .into());
+        }
+        if self.auth_events.len() > MAX_AUTH_EVENTS {
+            return Err(MatrixError::invalid_param(format!(
+                "PDU has {} auth_events, exceeding maximum of {MAX_AUTH_EVENTS}",
+                self.auth_events.len()
+            ))
+            .into());
+        }
+        Ok(())
+    }
+
     pub fn is_room_state(&self) -> bool {
         self.state_key.as_deref() == Some("")
     }
@@ -1352,7 +1406,7 @@ impl PduBuilder {
         let prev_events: Vec<_> = state::get_forward_extremities(room_id)
             .await?
             .into_iter()
-            .take(20)
+            .take(MAX_PREV_EVENTS)
             .collect();
 
         let conf = crate::config::get();

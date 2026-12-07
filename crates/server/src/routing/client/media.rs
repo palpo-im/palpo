@@ -105,83 +105,143 @@ async fn stream_stored_media(
     Ok(true)
 }
 
-/// #GET /_matrix/media/r0/download/{server_name}/{media_id}
-/// Load media from our server or over federation.
-///
-/// - Only allows federation if `allow_remote` is true
+/// #GET /_matrix/client/v1/media/download/{server_name}/{media_id}
+/// Load media from our server or over federation (authenticated).
 #[endpoint]
 pub async fn get_content(
     args: ContentReqArgs,
-    _req: &mut Request,
+    req: &mut Request,
     res: &mut Response,
 ) -> AppResult<()> {
-    if let Some(metadata) =
-        crate::data::media::get_metadata(&args.server_name, &args.media_id).await?
-    {
-        let content_type = metadata
-            .content_type
-            .as_deref()
-            .and_then(|c| Mime::from_str(c).ok())
-            .unwrap_or_else(|| {
+    get_content_inner(
+        &args.server_name,
+        &args.media_id,
+        None,
+        args.allow_remote,
+        true,
+        req,
+        res,
+    )
+    .await
+}
+
+/// #GET /_matrix/media/r0/download/{server_name}/{media_id}
+/// Load media from our server or over federation (legacy unauthenticated).
+#[endpoint]
+pub async fn get_legacy_content(
+    args: ContentReqArgs,
+    req: &mut Request,
+    res: &mut Response,
+) -> AppResult<()> {
+    get_content_inner(
+        &args.server_name,
+        &args.media_id,
+        None,
+        args.allow_remote,
+        false,
+        req,
+        res,
+    )
+    .await
+}
+
+/// #GET /_matrix/client/v1/media/download/{server_name}/{media_id}/{file_name}
+/// Load media from our server or over federation, permitting desired filename (authenticated).
+#[endpoint]
+pub async fn get_content_with_filename(
+    args: ContentWithFileNameReqArgs,
+    req: &mut Request,
+    res: &mut Response,
+) -> AppResult<()> {
+    get_content_inner(
+        &args.server_name,
+        &args.media_id,
+        Some(&args.filename),
+        args.allow_remote,
+        true,
+        req,
+        res,
+    )
+    .await
+}
+
+/// #GET /_matrix/media/r0/download/{server_name}/{media_id}/{file_name}
+/// Load media from our server or over federation, permitting desired filename (legacy
+/// unauthenticated).
+#[endpoint]
+pub async fn get_legacy_content_with_filename(
+    args: ContentWithFileNameReqArgs,
+    req: &mut Request,
+    res: &mut Response,
+) -> AppResult<()> {
+    get_content_inner(
+        &args.server_name,
+        &args.media_id,
+        Some(&args.filename),
+        args.allow_remote,
+        false,
+        req,
+        res,
+    )
+    .await
+}
+
+async fn get_content_inner(
+    server_name: &ServerName,
+    media_id: &str,
+    requested_filename: Option<&str>,
+    allow_remote: bool,
+    authenticated: bool,
+    req: &mut Request,
+    res: &mut Response,
+) -> AppResult<()> {
+    if let Some(metadata) = crate::data::media::get_metadata(server_name, media_id).await? {
+        let content_type = if requested_filename.is_some() {
+            if let Some(content_type) = metadata.content_type.as_deref() {
+                content_type.to_owned()
+            } else {
                 metadata
                     .file_name
                     .as_ref()
                     .map(|name| mime_infer::from_path(name).first_or_octet_stream())
                     .unwrap_or(mime::APPLICATION_OCTET_STREAM)
-            });
-
-        let key = media_storage_key(&args.server_name, &args.media_id);
-        if stream_stored_media(
-            &key,
-            content_type.as_ref(),
-            metadata.file_name.as_deref(),
-            false,
-            res,
-        )
-        .await?
-        {
-            Ok(())
-        } else {
-            Err(MatrixError::not_yet_uploaded("Media has not been uploaded yet").into())
-        }
-    } else if *args.server_name != config::get().server_name && args.allow_remote {
-        fetch_remote_content(&args.server_name, &args.media_id, None, res).await
-    } else {
-        Err(MatrixError::not_yet_uploaded("Media has not been uploaded yet").into())
-    }
-}
-
-/// #GET /_matrix/media/r0/download/{server_name}/{media_id}/{file_name}
-/// Load media from our server or over federation, permitting desired filename.
-///
-/// - Only allows federation if `allow_remote` is true
-#[endpoint]
-pub async fn get_content_with_filename(
-    args: ContentWithFileNameReqArgs,
-    _req: &mut Request,
-    res: &mut Response,
-) -> AppResult<()> {
-    if let Some(metadata) =
-        crate::data::media::get_metadata(&args.server_name, &args.media_id).await?
-    {
-        let content_type = if let Some(content_type) = metadata.content_type.as_deref() {
-            content_type.to_owned()
+                    .to_string()
+            }
         } else {
             metadata
-                .file_name
-                .as_ref()
-                .map(|name| mime_infer::from_path(name).first_or_octet_stream())
-                .unwrap_or(mime::APPLICATION_OCTET_STREAM)
+                .content_type
+                .as_deref()
+                .and_then(|c| Mime::from_str(c).ok())
+                .unwrap_or_else(|| {
+                    metadata
+                        .file_name
+                        .as_ref()
+                        .map(|name| mime_infer::from_path(name).first_or_octet_stream())
+                        .unwrap_or(mime::APPLICATION_OCTET_STREAM)
+                })
                 .to_string()
         };
-        let key = media_storage_key(&args.server_name, &args.media_id);
-        if stream_stored_media(&key, &content_type, Some(&args.filename), false, res).await? {
+
+        let key = media_storage_key(server_name, media_id);
+        let download_name = requested_filename.or(metadata.file_name.as_deref());
+        if stream_stored_media(&key, &content_type, download_name, false, res).await? {
             return Ok(());
+        }
+        if requested_filename.is_none() {
+            return Err(MatrixError::not_yet_uploaded("Media has not been uploaded yet").into());
         }
     }
 
-    if *args.server_name != config::get().server_name && args.allow_remote {
-        fetch_remote_content(&args.server_name, &args.media_id, Some(&args.filename), res).await
+    if *server_name != config::get().server_name && allow_remote {
+        fetch_remote_content(
+            server_name,
+            media_id,
+            requested_filename,
+            authenticated,
+            req,
+            res,
+        )
+        .await
     } else {
         Err(MatrixError::not_yet_uploaded("Media has not been uploaded yet").into())
     }
@@ -353,64 +413,37 @@ pub async fn preview_url(
 ///
 /// For width,height <= 96 the server uses another thumbnailing algorithm which crops the image
 /// afterwards.
+/// #GET /_matrix/client/v1/media/thumbnail/{server_name}/{media_id}
+/// Load media thumbnail from our server or over federation (authenticated).
 #[endpoint]
 pub async fn get_thumbnail(
     _aa: AuthArgs,
     args: ThumbnailReqArgs,
-    _req: &mut Request,
+    req: &mut Request,
+    res: &mut Response,
+) -> AppResult<()> {
+    get_thumbnail_inner(args, true, req, res).await
+}
+
+/// #GET /_matrix/media/r0/thumbnail/{server_name}/{media_id}
+/// Load media thumbnail from our server or over federation (legacy unauthenticated).
+#[endpoint]
+pub async fn get_legacy_thumbnail(
+    _aa: AuthArgs,
+    args: ThumbnailReqArgs,
+    req: &mut Request,
+    res: &mut Response,
+) -> AppResult<()> {
+    get_thumbnail_inner(args, false, req, res).await
+}
+
+async fn get_thumbnail_inner(
+    args: ThumbnailReqArgs,
+    authenticated: bool,
+    req: &mut Request,
     res: &mut Response,
 ) -> AppResult<()> {
     crate::media::validate_thumbnail_dimensions(args.width, args.height)?;
-    if args.server_name.is_remote() && args.allow_remote {
-        let origin = args.server_name.origin().await;
-        let mut url = Url::parse(&format!(
-            "{}/_matrix/media/v3/thumbnail/{}/{}",
-            origin, args.server_name, args.media_id
-        ))?;
-        {
-            let mut query = url.query_pairs_mut();
-            query.append_pair("width", &args.width.to_string());
-            query.append_pair("height", &args.height.to_string());
-            query.append_pair("timeout_ms", &args.timeout_ms.as_millis().to_string());
-        }
-        let request = crate::sending::get(url).into_inner();
-        let response =
-            crate::sending::send_federation_request(&args.server_name, request, None).await?;
-        // A remote homeserver must not set cookies, redirects or browser
-        // policies under our origin. Only the media type is input to our own
-        // download policy; do not copy its response header map.
-        let content_type = response
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or("application/octet-stream")
-            .to_owned();
-        let bytes =
-            utils::read_response_limited(response, config::get().media.max_remote_thumbnail_size)
-                .await?;
-
-        // Register the cache object so media deletion can find and remove it.
-        if let Err(e) = crate::media::save_thumbnail(
-            &crate::core::Mxc {
-                server_name: &args.server_name,
-                media_id: &args.media_id,
-            },
-            None,
-            Some(&content_type),
-            None,
-            &Dimension::new(args.width, args.height, args.method.clone()),
-            &bytes,
-        )
-        .await
-        {
-            tracing::warn!("Failed to cache remote thumbnail: {e}");
-        }
-
-        apply_download_headers(res, &content_type, None)?;
-        res.add_header("Cross-Origin-Resource-Policy", "cross-origin", true)?;
-        res.body = ResBody::Once(bytes);
-        return Ok(());
-    }
 
     match crate::media::cached_thumbnail(&args.server_name, &args.media_id, args.width, args.height)
         .await
@@ -425,31 +458,39 @@ pub async fn get_thumbnail(
             if stream_stored_media(&key, ct, None, true, res).await? {
                 return Ok(());
             }
-            return Err(MatrixError::not_found("Media not found.").into());
+            if !args.server_name.is_remote() || !args.allow_remote {
+                return Err(MatrixError::not_found("Media not found.").into());
+            }
         }
         Err(e) => {
             tracing::error!(error = ?e, "get_thumbnail error");
             return Err(MatrixError::not_found("Media not found.").into());
         }
-        _ => {}
+        Ok(None) => {}
     }
 
     let (width, height, crop) =
         crate::media::thumbnail_properties(args.width, args.height).unwrap_or((0, 0, false)); // 0, 0 because that's the original file
 
-    if let Some(DbThumbnail {
-        id, content_type, ..
-    }) = crate::media::cached_thumbnail(&args.server_name, &args.media_id, width, height).await?
+    if (width, height) != (args.width, args.height)
+        && let Some(DbThumbnail {
+            id, content_type, ..
+        }) =
+            crate::media::cached_thumbnail(&args.server_name, &args.media_id, width, height).await?
     {
         let key = thumbnail_storage_key(&args.server_name, &args.media_id, id);
         let ct = content_type
             .as_deref()
             .unwrap_or("application/octet-stream");
-        if stream_stored_media(&key, ct, None, false, res).await? {
+        if stream_stored_media(&key, ct, None, args.server_name.is_remote(), res).await? {
             return Ok(());
         }
-        Err(MatrixError::not_found("Media not found.").into())
-    } else if let Ok(Some(DbMetadata {
+        if !args.server_name.is_remote() || !args.allow_remote {
+            return Err(MatrixError::not_found("Media not found.").into());
+        }
+    }
+
+    if let Ok(Some(DbMetadata {
         disposition_type: _,
         content_type,
         ..
@@ -485,16 +526,91 @@ pub async fn get_thumbnail(
             apply_download_headers(res, "image/png", None)?;
             res.add_header(CONTENT_LENGTH, thumbnail_bytes.len().to_string(), true)?;
             res.body = ResBody::Once(thumbnail_bytes.into());
-            Ok(())
+            return Ok(());
         } else {
             // Couldn't parse file to generate thumbnail, send original
             apply_download_headers(res, ct, None)?;
             res.body = ResBody::Once(image_data.into());
-            Ok(())
+            return Ok(());
         }
-    } else {
-        Err(MatrixError::not_found("file not found").into())
     }
+
+    if args.server_name.is_remote() && args.allow_remote {
+        let mxc = crate::core::Mxc {
+            server_name: &args.server_name,
+            media_id: &args.media_id,
+        };
+        crate::media::check_fetch_authorized(&mxc)?;
+        let _unauthed_permit = if authenticated {
+            None
+        } else {
+            Some(crate::media::admit_unauthenticated_remote_fetch(&args.server_name, req).await?)
+        };
+        let _remote_permit = crate::media::admit_remote_download()?;
+
+        let origin = args.server_name.origin().await;
+        let mut url = Url::parse(&format!(
+            "{}/_matrix/media/v3/thumbnail/{}/{}",
+            origin, args.server_name, args.media_id
+        ))?;
+        {
+            let mut query = url.query_pairs_mut();
+            query.append_pair("width", &args.width.to_string());
+            query.append_pair("height", &args.height.to_string());
+            query.append_pair("timeout_ms", &args.timeout_ms.as_millis().to_string());
+        }
+        let request = crate::sending::get(url).into_inner();
+        let response =
+            crate::sending::send_federation_request(&args.server_name, request, None).await?;
+        // A remote homeserver must not set cookies, redirects or browser
+        // policies under our origin. Only the media type is input to our own
+        // download policy; do not copy its response header map.
+        let content_type = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("application/octet-stream")
+            .to_owned();
+        let media_conf = &config::get().media;
+        let max_size = if authenticated {
+            media_conf.max_remote_thumbnail_size
+        } else {
+            media_conf
+                .max_remote_thumbnail_size
+                .min(media_conf.max_unauthenticated_remote_fetch_size)
+        };
+        if response
+            .content_length()
+            .is_some_and(|length| length > max_size as u64)
+        {
+            return Err(MatrixError::too_large("Remote thumbnail exceeds download budget").into());
+        }
+        let bytes = utils::read_response_limited(response, max_size).await?;
+
+        // Never persist unauthenticated legacy remote thumbnail fetches or
+        // non-image / malformed payloads to storage or database tables.
+        if authenticated
+            && crate::media::is_cachable_remote_thumbnail(&content_type, &bytes)
+            && let Err(e) = crate::media::save_thumbnail(
+                &mxc,
+                None,
+                Some(&content_type),
+                None,
+                &Dimension::new(args.width, args.height, args.method.clone()),
+                &bytes,
+            )
+            .await
+        {
+            tracing::warn!("Failed to cache remote thumbnail: {e}");
+        }
+
+        apply_download_headers(res, &content_type, None)?;
+        res.add_header("Cross-Origin-Resource-Policy", "cross-origin", true)?;
+        res.body = ResBody::Once(bytes);
+        return Ok(());
+    }
+
+    Err(MatrixError::not_found("file not found").into())
 }
 
 #[cfg(test)]

@@ -24,10 +24,12 @@ use crate::core::to_device::DeviceIdOrAllDevices;
 use crate::data::user::NewDbPresence;
 use crate::event::{handler, parse_incoming_pdu};
 use crate::sending::{EDU_LIMIT, PDU_LIMIT};
-use crate::{AppError, AppResult, DepotExt, JsonResult, MatrixError, data, json_ok, room};
+use crate::{AppError, AppResult, DepotExt, JsonResult, MatrixError, data, hoops, json_ok, room};
 
 pub fn router() -> Router {
-    Router::with_path("send/{txn_id}").put(send_message)
+    Router::with_path("send/{txn_id}")
+        .hoop(hoops::limit_rate)
+        .put(send_message)
 }
 
 /// Decode ephemeral events independently so one malformed EDU cannot reject the
@@ -773,6 +775,7 @@ mod device_version_tests {
         crate::test_database::init();
         let mut config: crate::config::ServerConfig = serde_json::from_value(json!({
             "server_name":LOCAL,"db":{"url":"unused-test-config"},
+            "rc_message":{"per_second":1000.0,"burst":1000},
             "presence":{"allow_local":false,"allow_incoming":false,"allow_outgoing":false}
         }))
         .unwrap();

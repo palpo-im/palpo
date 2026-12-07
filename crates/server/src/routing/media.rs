@@ -26,22 +26,17 @@ pub fn router() -> Router {
         // only withholds the outbound-fetching `preview_url` endpoint.
         let mut authed_routes = Router::with_path(v)
             .hoop(hoops::auth_by_access_token)
+            .hoop(hoops::limit_rate)
             .push(Router::with_path("create").post(create_mxc_uri))
             .push(
                 Router::with_path("upload")
                     .post(create_content)
                     .push(Router::with_path("{server_name}/{media_id}").put(upload_content)),
             )
-            .push(
-                Router::with_hoop(hoops::limit_rate)
-                    .push(Router::with_path("config").get(get_config)),
-            );
+            .push(Router::with_path("config").get(get_config));
 
         if legacy_url_preview_enabled(media_config) {
-            authed_routes = authed_routes.push(
-                Router::with_hoop(hoops::limit_rate)
-                    .push(Router::with_path("preview_url").get(preview_url)),
-            );
+            authed_routes = authed_routes.push(Router::with_path("preview_url").get(preview_url));
         }
 
         media = media.push(authed_routes).push(
@@ -49,10 +44,15 @@ pub fn router() -> Router {
                 .hoop(hoops::limit_rate)
                 .push(
                     Router::with_path("download/{server_name}/{media_id}")
-                        .get(get_content)
-                        .push(Router::with_path("{filename}").get(get_content_with_filename)),
+                        .get(get_legacy_content)
+                        .push(
+                            Router::with_path("{filename}").get(get_legacy_content_with_filename),
+                        ),
                 )
-                .push(Router::with_path("thumbnail/{server_name}/{media_id}").get(get_thumbnail)),
+                .push(
+                    Router::with_path("thumbnail/{server_name}/{media_id}")
+                        .get(get_legacy_thumbnail),
+                ),
         )
     }
     media

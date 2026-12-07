@@ -17,10 +17,11 @@ use crate::core::serde::{Base64, CanonicalJsonObject, JsonValue};
 use crate::core::signatures::{self, PublicKeyMap, PublicKeySet};
 use crate::event::BatchToken;
 use crate::user::key;
-use crate::{AuthArgs, CjsonResult, DepotExt, JsonResult, cjson_ok, data, json_ok};
+use crate::{AuthArgs, CjsonResult, DepotExt, JsonResult, cjson_ok, data, hoops, json_ok};
 
 pub fn authed_router() -> Router {
     Router::with_path("keys")
+        .hoop(hoops::limit_rate)
         .push(Router::with_path("claim").post(claim_keys))
         .push(Router::with_path("query").post(query_keys))
         .push(Router::with_path("upload").post(upload_keys))

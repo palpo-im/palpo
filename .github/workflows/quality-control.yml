@@ -273,6 +273,7 @@ jobs:
             routing::client::room::receipt::review_tests::review_receipts_preserve_notifications_scopes_and_authorization
             routing::client::room::event::redaction_review_tests::review_redactions_enforce_permissions_room_bounds_v11_and_threads
             routing::federation::event::review_tests::review_missing_events_deduplicates_dag_and_honors_depth
+            sync_v5::multi_instance_fence_review_tests::review_multi_instance_sync_v5_fences_room_locks_and_dag_bounds
             room::push_action::tests::review_push_actions_are_atomic_idempotent_and_receipt_serialized
             sending::push_authorization_tests::http_push_authorization_tracks_membership_and_current_invitation
             routing::client::oidc::redirect_tests::http_oidc_redirect_requires_trusted_client
@@ -287,6 +288,7 @@ jobs:
             user::profile::tests::review_profile_writes_propagate_across_routes_and_retry_partial_rooms
             sync_v5::typing_batch_review_tests::review_sliding_typing_batches_queries_without_read_deletes
             routing::client::protocol_gaps_review_tests::review_appservice_alias_search_visibility_key_cache_and_notifications
+            routing::client::route_rate_remote_media_review_tests::review_unmounted_route_rate_limits_and_remote_media_guards
           )
           # The shared PostgreSQL batch selects this substring, including in
           # module names. Global-owning cases must never enter that process.
