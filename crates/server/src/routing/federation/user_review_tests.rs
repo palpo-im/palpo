@@ -312,24 +312,28 @@ async fn run_review_federation_keys_reject_relay_spoofing_and_client_panics() {
     let service = Service::new(crate::routing::root());
 
     // Upload identity keys and two one-time keys for `@local:example.org`.
+    let device_pair =
+        Ed25519KeyPair::from_der(&Ed25519KeyPair::generate().unwrap(), "LOCAL_DEV".into()).unwrap();
+    let device_public = crate::core::serde::Base64::<crate::core::serde::base64::Standard, _>::new(
+        device_pair.public_key(),
+    )
+    .encode();
+    let mut device_keys: CanonicalJsonObject = serde_json::from_value(json!({
+        "user_id": local_user,
+        "device_id": "LOCAL_DEV",
+        "algorithms": ["m.olm.v1.curve25519-aes-sha2"],
+        "keys": {
+            "curve25519:LOCAL_DEV": device_public.clone(),
+            "ed25519:LOCAL_DEV": device_public
+        }
+    }))
+    .unwrap();
+    sign_json(local_user.as_str(), &device_pair, &mut device_keys).unwrap();
     let (status, upload_body) = send_json(
         TestClient::post("http://localhost/_matrix/client/v3/keys/upload")
             .add_header("Authorization", format!("Bearer {LOCAL_TOKEN}"), true)
             .json(&json!({
-                "device_keys": {
-                    "user_id": local_user,
-                    "device_id": "LOCAL_DEV",
-                    "algorithms": ["m.olm.v1.curve25519-aes-sha2"],
-                    "keys": {
-                        "curve25519:LOCAL_DEV": "bG9jYWxfY3VydmU",
-                        "ed25519:LOCAL_DEV": "bG9jYWxfZWQ"
-                    },
-                    "signatures": {
-                        (local_user.as_str()): {
-                            "ed25519:LOCAL_DEV": "bG9jYWxfc2ln"
-                        }
-                    }
-                },
+                "device_keys": device_keys,
                 "one_time_keys": {
                     "signed_curve25519:otk1": {
                         "key": "bG9jYWxfb3RrMQ",
