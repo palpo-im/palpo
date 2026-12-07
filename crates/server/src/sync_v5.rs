@@ -3326,7 +3326,7 @@ mod tests {
         assert!(invites.rooms.is_empty());
         let body: SyncEventsReqBody = serde_json::from_value(json!({})).unwrap();
         let device: OwnedDeviceId = "SUBSCRIPTION".into();
-        let mut response = SyncEventsResBody::new("2".into());
+        let mut response = SyncEventsResBody::new((invites.until_sn + 1).to_string());
         let rooms = process_rooms(
             SyncInfo {
                 sender_id: &recipient,
@@ -3334,7 +3334,6 @@ mod tests {
                 since_sn: 0,
                 req_body: &body,
             },
-            invites.until_sn + 1,
             &invites,
             &HashSet::new(),
             &BTreeSet::new(),
@@ -4146,7 +4145,7 @@ mod tests {
             .unwrap();
         let body: SyncEventsReqBody = serde_json::from_value(json!({})).unwrap();
         let device: OwnedDeviceId = "SNAPSHOT".into();
-        let mut response = SyncEventsResBody::new("2".into());
+        let mut response = SyncEventsResBody::new((snapshot.until_sn + 1).to_string());
         response.rooms = process_rooms(
             SyncInfo {
                 sender_id: &recipient,
@@ -4154,7 +4153,6 @@ mod tests {
                 since_sn: 0,
                 req_body: &body,
             },
-            snapshot.until_sn + 1,
             &snapshot,
             &HashSet::new(),
             &BTreeSet::new(),
