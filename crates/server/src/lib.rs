@@ -42,6 +42,7 @@ pub mod sending;
 pub mod server_key;
 pub mod state;
 pub mod storage;
+pub mod supervisor;
 pub mod transaction_id;
 pub mod uiaa;
 pub mod user;
@@ -207,7 +208,9 @@ impl PreparedResources {
     async fn prepare(
         conf: &ServerConfig,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let keypair = config::prepare_keypair(conf)?;
+        if let Some(configured_keypair) = &conf.keypair {
+            config::prepare_configured_keypair(configured_keypair)?;
+        }
         let db_conf = conf.db.clone().into_data_db_config();
         let storage_conf = conf.storage.clone();
         let (database, storage) = tokio::task::spawn_blocking(move || -> AppResult<_> {
@@ -216,6 +219,7 @@ impl PreparedResources {
             Ok((database, storage))
         })
         .await??;
+        let keypair = config::load_or_persist_keypair_with_db(conf, Some(&database)).await?;
         let appservices = crate::global::prepare_appservices(conf, Some(&database)).await?;
         Ok(Self {
             keypair,
@@ -330,6 +334,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .serve(service)
         .instrument(tracing::info_span!("server.serve"))
         .await;
+    crate::supervisor::shutdown_and_drain(shutdown_timeout).await;
     Ok(())
 }
 
@@ -338,6 +343,7 @@ pub(crate) fn trigger_graceful_shutdown(
     grace_period: Duration,
 ) {
     crate::shutdown();
+    crate::supervisor::notify_shutdown();
     handle.stop_graceful(Some(grace_period));
 }
 
@@ -802,10 +808,56 @@ impl MatrixServer {
         }
 
         sending_guard.start();
-        crate::room::typing::start_expiry_sweeper();
-        crate::user::start_pending_erasure_recovery();
+        {
+            let clamped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let ticks = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+            crate::supervisor::spawn_periodic(
+                "typing_expiry_sweeper",
+                Duration::from_secs(1),
+                true,
+                move || {
+                    let clamped = std::sync::Arc::clone(&clamped);
+                    let ticks = std::sync::Arc::clone(&ticks);
+                    async move {
+                        if !clamped.swap(true, std::sync::atomic::Ordering::AcqRel)
+                            && let Err(e) = crate::room::typing::clamp_stale_typings().await
+                        {
+                            tracing::warn!(error = ?e, "failed to clamp stale typing deadlines");
+                        }
+                        if let Err(e) = crate::room::typing::publish_expired_typings().await {
+                            tracing::warn!(error = ?e, "failed to publish expired typing notifications");
+                        }
+                        let tick = ticks
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                            .wrapping_add(1);
+                        if tick.is_multiple_of(60)
+                            && let Err(e) = crate::data::room::typing::delete_all_expired_typings(
+                                crate::core::UnixMillis::now().get() as i64,
+                            )
+                            .await
+                        {
+                            tracing::warn!(error = ?e, "failed to prune expired typing rows");
+                        }
+                    }
+                },
+            );
+        }
+        crate::supervisor::spawn_periodic(
+            "pending_erasure_recovery",
+            Duration::from_secs(30),
+            true,
+            || async {
+                if let Err(e) = crate::user::retry_pending_account_erasures().await {
+                    tracing::warn!("background account erasure retry incomplete: {e}");
+                }
+            },
+        );
         #[cfg(feature = "unstable-msc4532")]
         crate::user::presence::revised::start();
+        #[cfg(not(feature = "unstable-msc4532"))]
+        if conf.presence.allow_local {
+            crate::user::presence::start_timeout_sweeper();
+        }
 
         tokio::spawn(async move {
             if let Err(error) = admin.run(console).await {
@@ -824,37 +876,41 @@ impl MatrixServer {
         // MSC4140: send scheduled delayed events once their delay elapses; on
         // startup this also recovers events that became due while the server was
         // offline.
-        if config::get().delayed_events.enable {
+        if conf.delayed_events.enable {
             crate::delayed_event::start();
         }
         #[cfg(feature = "unstable-msc1763")]
         if crate::retention::enabled() {
-            crate::retention::start();
+            crate::supervisor::spawn_periodic(
+                "retention_sweeper",
+                Duration::from_secs(60),
+                false,
+                || async {
+                    if let Err(error) = crate::retention::sweep().await {
+                        tracing::error!(?error, "message retention sweep failed; will retry");
+                    }
+                },
+            );
         }
 
         // MSC2444: periodically renew our outbound room peeks and drop lapsed inbound
         // peekers.
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
-            loop {
-                interval.tick().await;
-                crate::federation::peek::run_maintenance().await;
-            }
-        });
+        crate::federation::peek::start();
 
         // MSC4354: reclaim the sticky-event index once events fall out of their sticky
         // window. Delivery already filters on the expiry, so this only frees space.
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
-            loop {
-                interval.tick().await;
+        crate::supervisor::spawn_periodic(
+            "sticky_event_reaper",
+            Duration::from_secs(300),
+            false,
+            || async {
                 if let Err(e) =
                     crate::event::sticky::delete_expired(crate::core::UnixMillis::now()).await
                 {
                     tracing::warn!(error = ?e, "failed to reap expired sticky events");
                 }
-            }
-        });
+            },
+        );
 
         crate::readiness::mark_startup_complete();
         Ok(Some(Self { _private: () }))

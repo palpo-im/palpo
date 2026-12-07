@@ -828,6 +828,18 @@ diesel::table! {
     use diesel::sql_types::*;
     use crate::full_text_search::*;
 
+    server_local_keypairs (server_id) {
+        server_id -> Text,
+        version -> Text,
+        document -> Text,
+        created_at -> Int8,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use crate::full_text_search::*;
+
     server_signing_keys (server_id) {
         server_id -> Text,
         key_data -> Json,
@@ -1371,6 +1383,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     room_users,
     rooms,
     sliding_sync_connections,
+    server_local_keypairs,
     server_signing_keys,
     stats_monthly_active_users,
     stats_room_currents,

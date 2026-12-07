@@ -188,23 +188,26 @@ async fn ingest_peek_snapshot(
         }
     }
 
+    let compressed_state = Arc::new(
+        state_map
+            .into_iter()
+            .map(|(k, (_event_id, event_sn))| Ok(CompressedEvent::new(k, event_sn)))
+            .collect::<AppResult<_>>()?,
+    );
     let state_lock = room::lock_state(room_id).await;
-    let DeltaInfo {
-        frame_id,
-        appended,
-        disposed,
-    } = state::save_state(
-        room_id,
-        Arc::new(
-            state_map
-                .into_iter()
-                .map(|(k, (_event_id, event_sn))| Ok(CompressedEvent::new(k, event_sn)))
-                .collect::<AppResult<_>>()?,
-        ),
-    )
-    .await?;
-    state::force_state(room_id, frame_id, appended, disposed).await?;
-    state::set_room_state(room_id, frame_id).await?;
+    crate::data::coordination_connect()
+        .transaction::<_, AppError, _>(async |conn| {
+            crate::data::room::timeline::lock_event_append(conn, room_id).await?;
+            let DeltaInfo {
+                frame_id,
+                appended,
+                disposed,
+            } = state::save_state(room_id, compressed_state).await?;
+            state::force_state(room_id, frame_id, appended, disposed).await?;
+            state::set_room_state(room_id, frame_id).await?;
+            Ok(())
+        })
+        .await?;
     drop(state_lock);
 
     // Seed recent timeline (best effort); ongoing events arrive via /send.
@@ -341,6 +344,18 @@ pub async fn run_maintenance() {
             let _ = data::room::peek::remove_room_user_peeks(&peek.room_id).await;
         }
     }
+}
+
+/// Launch the supervised periodic federated peek maintenance worker.
+pub fn start() {
+    crate::supervisor::spawn_periodic(
+        "peek_maintenance",
+        std::time::Duration::from_secs(60),
+        false,
+        || async {
+            run_maintenance().await;
+        },
+    );
 }
 
 /// Generate an opaque peek id.

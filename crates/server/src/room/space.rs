@@ -1,5 +1,6 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -28,12 +29,47 @@ pub use pagination_token::PaginationToken;
 
 use super::state::get_full_state;
 
+const SPACE_CHUNK_CACHE_CAPACITY: usize = 512;
+pub(crate) const REMOTE_SPACE_SUMMARY_TTL: Duration = Duration::from_secs(300);
+
 type CacheItem = LruCache<(OwnedRoomId, bool), Option<CachedSpaceHierarchySummary>>;
 pub static ROOM_ID_SPACE_CHUNK_CACHE: LazyLock<Mutex<CacheItem>> =
-    LazyLock::new(|| Mutex::new(LruCache::new(100)));
+    LazyLock::new(|| Mutex::new(LruCache::new(SPACE_CHUNK_CACHE_CAPACITY)));
 
 pub struct CachedSpaceHierarchySummary {
     summary: SpaceHierarchyParentSummary,
+    state_frame_id: Option<i64>,
+    cached_at: Instant,
+}
+
+impl CachedSpaceHierarchySummary {
+    fn is_fresh_for(&self, current_frame_id: Option<i64>) -> bool {
+        match current_frame_id {
+            Some(frame_id) => self.state_frame_id == Some(frame_id),
+            None => {
+                self.state_frame_id.is_none() && self.cached_at.elapsed() < REMOTE_SPACE_SUMMARY_TTL
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn insert_cached_summary_for_test(
+    room_id: OwnedRoomId,
+    suggested_only: bool,
+    summary: SpaceHierarchyParentSummary,
+    state_frame_id: Option<i64>,
+    age: Duration,
+) {
+    let cached_at = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
+    ROOM_ID_SPACE_CHUNK_CACHE.lock().unwrap().insert(
+        (room_id, suggested_only),
+        Some(CachedSpaceHierarchySummary {
+            summary,
+            state_frame_id,
+            cached_at,
+        }),
+    );
 }
 
 #[derive(Clone, Debug)]
@@ -115,6 +151,8 @@ pub async fn get_summary_and_children_local(
         return Ok(None);
     }
 
+    let current_frame_id = super::get_current_frame_id(current_room).await?;
+
     // Snapshot the cache entry and drop the guard before any `.await` so the
     // `MutexGuard` is never held across an await point.
     enum CacheLookup {
@@ -122,22 +160,26 @@ pub async fn get_summary_and_children_local(
         Negative,
         Hit(SpaceHierarchyParentSummary),
     }
+    let cache_key = (current_room.to_owned(), suggested_only);
     let lookup = {
         let mut cache = ROOM_ID_SPACE_CHUNK_CACHE.lock().unwrap();
-        match cache
-            .get_mut(&(current_room.to_owned(), suggested_only))
-            .as_ref()
-        {
+        match cache.get_mut(&cache_key) {
             None => CacheLookup::Miss,
             Some(None) => CacheLookup::Negative,
-            Some(Some(cached)) => CacheLookup::Hit(cached.summary.clone()),
+            Some(Some(cached)) if cached.is_fresh_for(current_frame_id) => {
+                CacheLookup::Hit(cached.summary.clone())
+            }
+            Some(_) => {
+                cache.remove(&cache_key);
+                CacheLookup::Miss
+            }
         }
     };
     match lookup {
         CacheLookup::Miss => (),
         CacheLookup::Negative => return Ok(None),
         CacheLookup::Hit(cached_summary) => {
-            let summary = if super::get_frame_id(current_room, None).await.is_ok() {
+            let summary = if current_frame_id.is_some() {
                 build_local_room_summary(current_room, cached_summary.children_state).await
             } else {
                 cached_summary
@@ -148,7 +190,7 @@ pub async fn get_summary_and_children_local(
         }
     }
 
-    let Ok(frame_id) = super::get_frame_id(current_room, None).await else {
+    let Some(frame_id) = current_frame_id else {
         return Ok(None);
     };
     let children_pdus =
@@ -156,9 +198,11 @@ pub async fn get_summary_and_children_local(
     let summary = build_local_room_summary(current_room, children_pdus).await;
 
     ROOM_ID_SPACE_CHUNK_CACHE.lock().unwrap().insert(
-        (current_room.to_owned(), suggested_only),
+        cache_key,
         Some(CachedSpaceHierarchySummary {
             summary: summary.clone(),
+            state_frame_id: Some(frame_id),
+            cached_at: Instant::now(),
         }),
     );
 
@@ -192,10 +236,16 @@ async fn get_summary_and_children_federation(
         if let Ok(response) = crate::sending::send_federation_request(server, request, None).await
             && let Ok(body) = response.json::<HierarchyResBody>().await
         {
+            let current_frame_id = super::get_current_frame_id(current_room)
+                .await
+                .ok()
+                .flatten();
             ROOM_ID_SPACE_CHUNK_CACHE.lock().unwrap().insert(
                 (current_room.to_owned(), suggested_only),
                 Some(CachedSpaceHierarchySummary {
                     summary: body.room.clone(),
+                    state_frame_id: current_frame_id,
+                    cached_at: Instant::now(),
                 }),
             );
             res_body = Some(body);
@@ -209,9 +259,16 @@ async fn get_summary_and_children_federation(
     };
 
     for child in res_body.children {
+        let child_frame_id = super::get_current_frame_id(&child.room_id)
+            .await
+            .ok()
+            .flatten();
         // Check (and short-circuit) without holding the guard across the await.
         let should_insert = match ROOM_ID_SPACE_CHUNK_CACHE.lock() {
-            Ok(mut cache) => !cache.contains_key(&(child.room_id.clone(), suggested_only)),
+            Ok(mut cache) => !cache
+                .get_mut(&(child.room_id.clone(), suggested_only))
+                .and_then(Option::as_ref)
+                .is_some_and(|cached| cached.is_fresh_for(child_frame_id)),
             Err(_) => false,
         };
         if should_insert {
@@ -606,8 +663,13 @@ async fn cache_insert(child: SpaceHierarchyChildSummary, suggested_only: bool) {
     // A remote SpaceHierarchyChildSummary omits children_state. For child
     // subspaces we don't host locally, avoid caching an empty children_state so
     // visiting the subspace fetches its full hierarchy over federation.
+    let current_frame_id = super::get_current_frame_id(&room_id).await.ok().flatten();
     let children_state = if room_type.as_ref() == Some(&RoomType::Space) {
-        let Ok(children_state) = get_stripped_space_child_events(&room_id, suggested_only).await
+        let Some(frame_id) = current_frame_id else {
+            return;
+        };
+        let Ok(children_state) =
+            get_stripped_space_child_events_from_frame(frame_id, suggested_only).await
         else {
             return;
         };
@@ -636,7 +698,11 @@ async fn cache_insert(child: SpaceHierarchyChildSummary, suggested_only: bool) {
     if let Ok(mut cache) = ROOM_ID_SPACE_CHUNK_CACHE.lock() {
         cache.insert(
             (room_id, suggested_only),
-            Some(CachedSpaceHierarchySummary { summary }),
+            Some(CachedSpaceHierarchySummary {
+                summary,
+                state_frame_id: current_frame_id,
+                cached_at: Instant::now(),
+            }),
         );
     }
 }

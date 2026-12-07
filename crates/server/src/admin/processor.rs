@@ -93,10 +93,11 @@ async fn process_command(input: &CommandInput) -> ProcessorResult {
     }
 }
 
+pub(crate) const BUG_REPORT_URL: &str = "https://github.com/palpo-im/palpo/issues/new";
+
 #[allow(clippy::result_large_err)]
 fn handle_panic(error: &AppError, command: &CommandInput) -> ProcessorResult {
-    let link = "Please submit a [bug report](https://github.com/matrix-construct/tuwunel/issues/new). \
-		 🥺";
+    let link = format!("Please submit a [bug report]({BUG_REPORT_URL}). 🥺");
     let msg = format!("Panic occurred while processing command:\n```\n{error:#?}\n```\n{link}");
     let content = RoomMessageEventContent::notice_markdown(msg);
     error!("Panic while processing command: {error:?}");

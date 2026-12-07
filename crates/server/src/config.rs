@@ -367,19 +367,96 @@ pub fn appservice_registration_dir() -> Option<&'static str> {
 
 static KEYPAIR: OnceLock<Ed25519KeyPair> = OnceLock::new();
 
+pub(crate) fn prepare_configured_keypair(keypair: &KeypairConfig) -> AppResult<Ed25519KeyPair> {
+    let bytes = STANDARD
+        .decode(&keypair.document)
+        .map_err(|_| AppError::internal("server keypair is invalid base64"))?;
+    Ed25519KeyPair::from_der(&bytes, keypair.version.clone())
+        .map_err(|error| AppError::internal(format!("invalid server Ed25519 keypair: {error}")))
+}
+
 pub(crate) fn prepare_keypair(conf: &ServerConfig) -> AppResult<Ed25519KeyPair> {
-    let keypair = if let Some(keypair) = &conf.keypair {
-        let bytes = STANDARD
-            .decode(&keypair.document)
-            .map_err(|_| AppError::internal("server keypair is invalid base64"))?;
-        Ed25519KeyPair::from_der(&bytes, keypair.version.clone())
+    if let Some(keypair) = &conf.keypair {
+        prepare_configured_keypair(keypair)
     } else {
         let bytes = Ed25519KeyPair::generate().map_err(|error| {
             AppError::internal(format!("failed to generate server keypair: {error}"))
         })?;
         Ed25519KeyPair::from_der(&bytes, crate::utils::random_string(8))
+            .map_err(|error| AppError::internal(format!("invalid server Ed25519 keypair: {error}")))
+    }
+}
+
+/// Resolve the server Ed25519 keypair:
+/// - If `[keypair]` is explicitly configured in `ServerConfig`, validate and return it directly.
+/// - Otherwise, when PostgreSQL is initialized (or a `PreparedDatabase` is supplied), atomically
+///   insert a generated candidate into `server_local_keypairs` with `ON CONFLICT DO NOTHING` and
+///   select back the winning `(version, document)` row so restarts and concurrent active-active
+///   instances deterministically converge on the exact same server signing identity.
+/// - Falls back to in-memory `prepare_keypair` only when no database pool is initialized.
+pub(crate) async fn load_or_persist_keypair(conf: &ServerConfig) -> AppResult<Ed25519KeyPair> {
+    load_or_persist_keypair_with_db(conf, None).await
+}
+
+pub(crate) async fn load_or_persist_keypair_with_db(
+    conf: &ServerConfig,
+    database: Option<&crate::data::PreparedDatabase>,
+) -> AppResult<Ed25519KeyPair> {
+    use diesel::sql_types::{BigInt, Text};
+    use horme::RunQueryDsl;
+
+    if let Some(configured) = &conf.keypair {
+        return prepare_configured_keypair(configured);
+    }
+
+    let maybe_conn = database
+        .map(crate::data::PreparedDatabase::connect)
+        .or_else(|| crate::data::DIESEL_POOL.get().map(|pool| pool.db()));
+    let Some(mut conn) = maybe_conn else {
+        return prepare_keypair(conf);
     };
-    keypair.map_err(|error| AppError::internal(format!("invalid server Ed25519 keypair: {error}")))
+
+    #[derive(diesel::QueryableByName)]
+    struct StoredLocalKeypair {
+        #[diesel(sql_type = Text)]
+        version: String,
+        #[diesel(sql_type = Text)]
+        document: String,
+    }
+
+    let candidate_der = Ed25519KeyPair::generate().map_err(|error| {
+        AppError::internal(format!("failed to generate server keypair: {error}"))
+    })?;
+    let candidate_version = crate::utils::random_string(8);
+    let candidate_document = STANDARD.encode(&candidate_der);
+    let created_at = crate::core::UnixMillis::now().get() as i64;
+    let server_id = conf.server_name.as_str();
+
+    diesel::sql_query(
+        "INSERT INTO server_local_keypairs (server_id, version, document, created_at) \
+         VALUES ($1, $2, $3, $4) \
+         ON CONFLICT (server_id) DO NOTHING",
+    )
+    .bind::<Text, _>(server_id)
+    .bind::<Text, _>(&candidate_version)
+    .bind::<Text, _>(&candidate_document)
+    .bind::<BigInt, _>(created_at)
+    .execute(&mut conn)
+    .await?;
+
+    let stored = diesel::sql_query(
+        "SELECT version, document FROM server_local_keypairs WHERE server_id = $1",
+    )
+    .bind::<Text, _>(server_id)
+    .get_result::<StoredLocalKeypair>(&mut conn)
+    .await?;
+
+    let der_bytes = STANDARD
+        .decode(&stored.document)
+        .map_err(|_| AppError::internal("persisted server keypair is invalid base64"))?;
+    Ed25519KeyPair::from_der(&der_bytes, stored.version).map_err(|error| {
+        AppError::internal(format!("invalid persisted server Ed25519 keypair: {error}"))
+    })
 }
 
 pub(crate) fn install_keypair(keypair: Ed25519KeyPair) -> AppResult<()> {
