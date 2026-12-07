@@ -9,6 +9,12 @@ updates:
     labels:
       - "dependencies"
     open-pull-requests-limit: 10
+    groups:
+      salvo:
+        patterns:
+          - "salvo"
+          - "salvo_*"
+          - "salvo-*"
 
   - package-ecosystem: "github-actions"
     directory: "/"
