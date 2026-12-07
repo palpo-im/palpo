@@ -202,12 +202,17 @@ fn spawn_pending_erasure_retry_loop(run_immediately: bool) {
     handle.spawn(async move {
         let mut first_pass = run_immediately;
         loop {
+            if crate::SHUTDOWN.load(Ordering::Acquire) {
+                break;
+            }
             if !first_pass {
                 tokio::time::sleep(Duration::from_secs(30)).await;
             }
             first_pass = false;
             match pending_erasure_users().await {
-                Ok(users) if users.is_empty() => break,
+                // Remain available for later requests. Stopping on an empty
+                // snapshot races with a new marker and can lose its retry.
+                Ok(users) if users.is_empty() => continue,
                 Ok(_) => {
                     if let Err(e) = retry_pending_account_erasures().await {
                         tracing::warn!("background account erasure retry incomplete: {e}");
@@ -238,6 +243,9 @@ async fn persist_pending_account_erasure(user_id: &UserId) -> AppResult<()> {
         .do_nothing()
         .execute(&mut data::db())
         .await?;
+    // Register recovery before any subsequent fallible work (or cancellation),
+    // including room-version lookup and power-level preparation.
+    spawn_pending_erasure_retry_loop(false);
     Ok(())
 }
 

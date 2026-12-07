@@ -148,6 +148,99 @@ async fn review_deactivate_erase_knocks_and_space_hierarchy_pagination() {
     .unwrap();
 }
 
+#[test]
+#[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL; run alone"]
+fn review_erase_recovery_survives_idle_and_early_room_failure() {
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    crate::test_database::init();
+                    let media_dir = tempfile::tempdir().unwrap();
+                    config::CONFIG
+                        .set(serde_json::from_value(json!({
+                            "server_name": SERVER,
+                            "db": {"url": "unused"},
+                            "auto_join_rooms": [],
+                            "storage": {"backend": "fs", "root": media_dir.path().to_str().unwrap()}
+                        })).unwrap())
+                        .unwrap();
+                    storage::init(&config::get().storage).unwrap();
+                    let (wakeups, _rx) = tokio::sync::mpsc::channel(4096);
+                    crate::sending::MPSC_SENDER.set(wakeups).unwrap();
+
+                    // Start with no pending work, then let the initial empty
+                    // sweep finish before a later erasure request arrives.
+                    crate::user::start_pending_erasure_recovery();
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    let user = provision_user("recovery", "password", "recovery-token").await;
+                    let unavailable_room = "!missing:pr7-review.example".try_into().unwrap();
+                    assert!(
+                        crate::user::full_user_deactivate_with_erase(
+                            &user,
+                            &[unavailable_room],
+                            true,
+                        )
+                        .await
+                        .is_err()
+                    );
+                    let pending: i64 = user_sessions::table
+                        .filter(user_sessions::user_id.eq(&user))
+                        .filter(
+                            user_sessions::session_type
+                                .eq(crate::user::PENDING_ERASURE_SESSION_TYPE),
+                        )
+                        .count()
+                        .get_result(&mut data::db())
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        pending, 1,
+                        "the early failure must retain recovery authorization"
+                    );
+
+                    // No manual retry and no server restart: the worker must
+                    // pick up the marker despite the early return above.
+                    tokio::time::timeout(std::time::Duration::from_secs(45), async {
+                        loop {
+                            let pending: i64 = user_sessions::table
+                                .filter(user_sessions::user_id.eq(&user))
+                                .filter(
+                                    user_sessions::session_type
+                                        .eq(crate::user::PENDING_ERASURE_SESSION_TYPE),
+                                )
+                                .count()
+                                .get_result(&mut data::db())
+                                .await
+                                .unwrap();
+                            if pending == 0 {
+                                break;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        }
+                    })
+                    .await
+                    .expect("the idle recovery worker must finish the interrupted erasure");
+                    assert!(data::user::is_deactivated(&user).await.unwrap());
+                    let devices_left: i64 = user_devices::table
+                        .filter(user_devices::user_id.eq(&user))
+                        .count()
+                        .get_result(&mut data::db())
+                        .await
+                        .unwrap();
+                    assert_eq!(devices_left, 0);
+                });
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 async fn run() {
     crate::test_database::init();
     let media_dir = tempfile::tempdir().unwrap();
