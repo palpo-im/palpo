@@ -331,6 +331,283 @@ pub(crate) async fn prepare_scrubbed_thread_roots(
     Ok(updates)
 }
 
+/// Collect thread roots in `room_id` that reference `expired_event_id` before its
+/// relation and thread-point rows are cleared by message retention.
+#[cfg(feature = "unstable-msc1763")]
+pub(crate) async fn collect_affected_thread_roots_with_conn(
+    conn: &mut diesel_async::AsyncPgConnection,
+    room_id: &RoomId,
+    expired_event_id: &EventId,
+) -> AppResult<std::collections::BTreeSet<OwnedEventId>> {
+    use std::collections::BTreeSet;
+
+    use diesel::prelude::*;
+    use horme::{OptionalExtension as _, RunQueryDsl};
+
+    use crate::data::schema::{event_points, event_relations, threads};
+
+    let mut candidate_roots = BTreeSet::new();
+    if let Some(Some(root_id)) = event_points::table
+        .find(expired_event_id)
+        .select(event_points::thread_id)
+        .first::<Option<OwnedEventId>>(conn)
+        .await
+        .optional()?
+    {
+        candidate_roots.insert(root_id);
+    }
+    for root_id in threads::table
+        .filter(threads::room_id.eq(room_id))
+        .filter(threads::last_id.eq(expired_event_id))
+        .select(threads::event_id)
+        .load::<OwnedEventId>(conn)
+        .await?
+    {
+        candidate_roots.insert(root_id);
+    }
+    for root_id in event_relations::table
+        .filter(event_relations::room_id.eq(room_id))
+        .filter(event_relations::child_id.eq(expired_event_id))
+        .filter(event_relations::rel_type.eq("m.thread"))
+        .select(event_relations::event_id)
+        .load::<OwnedEventId>(conn)
+        .await?
+    {
+        candidate_roots.insert(root_id);
+    }
+
+    diesel::update(event_points::table.find(expired_event_id))
+        .set(event_points::thread_id.eq(None::<OwnedEventId>))
+        .execute(conn)
+        .await?;
+
+    Ok(candidate_roots)
+}
+
+/// Recompute affected thread roots' `threads` index rows and persisted
+/// `unsigned.m.relations.m.thread` bundles after an expired reply's `event_relations`
+/// have been removed inside the retention transaction.
+#[cfg(feature = "unstable-msc1763")]
+pub(crate) async fn refresh_thread_roots_after_expiry_with_conn(
+    conn: &mut diesel_async::AsyncPgConnection,
+    room_id: &RoomId,
+    expired_event_id: &EventId,
+    candidate_roots: std::collections::BTreeSet<OwnedEventId>,
+    cutoff_ts: Option<u64>,
+) -> AppResult<()> {
+    use std::collections::HashSet;
+
+    use diesel::prelude::*;
+    use horme::{OptionalExtension as _, RunQueryDsl};
+
+    use crate::AppError;
+    use crate::core::UnixMillis;
+    use crate::core::serde::to_canonical_object;
+    use crate::data::schema::{
+        event_datas, event_forward_extremities, event_relations, events, threads,
+    };
+
+    if candidate_roots.is_empty() {
+        return Ok(());
+    }
+
+    #[derive(QueryableByName)]
+    struct RootExpired {
+        #[diesel(sql_type = diesel::sql_types::Bool)]
+        expired: bool,
+    }
+
+    let forward_tips: HashSet<OwnedEventId> = if cutoff_ts.is_some() {
+        event_forward_extremities::table
+            .filter(event_forward_extremities::room_id.eq(room_id))
+            .select(event_forward_extremities::event_id)
+            .load::<OwnedEventId>(conn)
+            .await?
+            .into_iter()
+            .collect()
+    } else {
+        HashSet::new()
+    };
+
+    for root_id in candidate_roots {
+        if root_id.as_str() == expired_event_id.as_str() {
+            continue;
+        }
+        let surviving_candidates = event_relations::table
+            .inner_join(
+                events::table.on(events::id
+                    .eq(event_relations::child_id)
+                    .and(events::room_id.eq(event_relations::room_id))),
+            )
+            .filter(event_relations::room_id.eq(room_id))
+            .filter(event_relations::event_id.eq(&root_id))
+            .filter(event_relations::rel_type.eq("m.thread"))
+            .filter(events::is_outlier.eq(false))
+            .filter(events::soft_failed.eq(false))
+            .filter(events::is_rejected.eq(false))
+            .filter(diesel::dsl::sql::<diesel::sql_types::Bool>(
+                "NOT EXISTS (SELECT 1 FROM event_retention_expired WHERE event_retention_expired.event_id = event_relations.child_id)",
+            ))
+            .order_by(event_relations::child_sn.desc())
+            .select((
+                event_relations::child_id,
+                event_relations::child_sn,
+                events::origin_server_ts,
+                events::stream_ordering,
+            ))
+            .load::<(OwnedEventId, i64, UnixMillis, i64)>(conn)
+            .await?;
+
+        let surviving: Vec<(OwnedEventId, i64, i64)> = surviving_candidates
+            .into_iter()
+            .filter(|(cid, _, ts, _)| {
+                cutoff_ts.is_none_or(|c| ts.get() > c || forward_tips.contains(cid))
+            })
+            .map(|(cid, csn, _, stream_ord)| (cid, csn, stream_ord))
+            .collect();
+
+        let root_is_expired = diesel::sql_query(
+            "SELECT EXISTS(SELECT 1 FROM event_retention_expired WHERE event_id = $1) AS expired",
+        )
+        .bind::<diesel::sql_types::Text, _>(root_id.as_str())
+        .get_result::<RootExpired>(conn)
+        .await?
+        .expired;
+
+        if let Some((latest_id, latest_sn, latest_stream_ord)) = surviving.first() {
+            if let Some(root_sn) = events::table
+                .find(&root_id)
+                .select(events::sn)
+                .first::<i64>(conn)
+                .await
+                .optional()?
+            {
+                diesel::insert_into(threads::table)
+                    .values(DbThread {
+                        event_id: root_id.clone(),
+                        event_sn: root_sn,
+                        room_id: room_id.to_owned(),
+                        last_id: latest_id.clone(),
+                        last_sn: *latest_sn,
+                    })
+                    .on_conflict(threads::event_id)
+                    .do_update()
+                    .set((
+                        threads::last_id.eq(latest_id),
+                        threads::last_sn.eq(*latest_sn),
+                    ))
+                    .execute(conn)
+                    .await?;
+            }
+
+            if !root_is_expired
+                && let Some((root_room_id, mut root_json)) = event_datas::table
+                    .filter(event_datas::event_id.eq(&root_id))
+                    .select((event_datas::room_id, event_datas::json_data))
+                    .first::<(OwnedRoomId, serde_json::Value)>(conn)
+                    .await
+                    .optional()?
+                && root_room_id.as_str() == room_id.as_str()
+                && let Some(latest_json) = event_datas::table
+                    .filter(event_datas::event_id.eq(latest_id))
+                    .select(event_datas::json_data)
+                    .first::<serde_json::Value>(conn)
+                    .await
+                    .optional()?
+            {
+                let latest_pdu = SnPduEvent::from_json_value(
+                    room_id,
+                    latest_id,
+                    *latest_sn,
+                    latest_json,
+                    false,
+                    false,
+                    *latest_stream_ord < 0,
+                )
+                .map_err(|_| AppError::internal("invalid surviving thread reply pdu in db"))?;
+                let bundled = BundledThread {
+                    latest_event: latest_pdu.to_message_like_event_without_transaction_id(),
+                    count: surviving.len() as u64,
+                    current_user_participated: false,
+                };
+                let bundled_val =
+                    serde_json::to_value(bundled).expect("BundledThread always serializes");
+                if !root_json["unsigned"].is_object() {
+                    root_json["unsigned"] = json!({});
+                }
+                if !root_json["unsigned"]["m.relations"].is_object() {
+                    root_json["unsigned"]["m.relations"] = json!({});
+                }
+                root_json["unsigned"]["m.relations"]["m.thread"] = bundled_val;
+                let canonical = to_canonical_object(&root_json)
+                    .map(|obj| serde_json::to_value(obj).expect("CanonicalJsonObject serializes"))
+                    .unwrap_or(root_json);
+                diesel::update(event_datas::table.filter(event_datas::event_id.eq(&root_id)))
+                    .set(event_datas::json_data.eq(canonical))
+                    .execute(conn)
+                    .await?;
+            }
+        } else {
+            diesel::delete(
+                threads::table
+                    .filter(threads::room_id.eq(room_id))
+                    .filter(threads::event_id.eq(&root_id)),
+            )
+            .execute(conn)
+            .await?;
+
+            if !root_is_expired
+                && let Some((root_room_id, mut root_json)) = event_datas::table
+                    .filter(event_datas::event_id.eq(&root_id))
+                    .select((event_datas::room_id, event_datas::json_data))
+                    .first::<(OwnedRoomId, serde_json::Value)>(conn)
+                    .await
+                    .optional()?
+                && root_room_id.as_str() == room_id.as_str()
+            {
+                let mut changed = false;
+                if let Some(unsigned_obj) = root_json
+                    .get_mut("unsigned")
+                    .and_then(|u| u.as_object_mut())
+                {
+                    let remove_relations = if let Some(relations_obj) = unsigned_obj
+                        .get_mut("m.relations")
+                        .and_then(|r| r.as_object_mut())
+                    {
+                        if relations_obj.remove("m.thread").is_some() {
+                            changed = true;
+                        }
+                        relations_obj.is_empty()
+                    } else {
+                        false
+                    };
+                    if remove_relations {
+                        unsigned_obj.remove("m.relations");
+                    }
+                    if unsigned_obj.is_empty()
+                        && let Some(top_obj) = root_json.as_object_mut()
+                    {
+                        top_obj.remove("unsigned");
+                    }
+                }
+                if changed {
+                    let canonical = to_canonical_object(&root_json)
+                        .map(|obj| {
+                            serde_json::to_value(obj).expect("CanonicalJsonObject serializes")
+                        })
+                        .unwrap_or(root_json);
+                    diesel::update(event_datas::table.filter(event_datas::event_id.eq(&root_id)))
+                        .set(event_datas::json_data.eq(canonical))
+                        .execute(conn)
+                        .await?;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod pagination_tests {
     use std::collections::HashSet;

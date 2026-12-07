@@ -373,22 +373,27 @@ pub async fn send_typing(
     depot: &mut Depot,
 ) -> EmptyResult {
     let authed = depot.authed_info()?;
+    if authed.user_id() != args.user_id {
+        return Err(MatrixError::forbidden(
+            "You cannot update typing state for another user.",
+            None,
+        )
+        .into());
+    }
 
-    if !room::user::is_joined(authed.user_id(), &args.room_id).await? {
+    if !room::user::is_joined(&args.user_id, &args.room_id).await? {
         return Err(MatrixError::forbidden("You are not in this room.", None).into());
     }
 
     if let Typing::Yes(info) = body.state {
-        let duration = info.timeout;
-        room::typing::add_typing(
-            authed.user_id(),
-            &args.room_id,
-            duration.as_millis() as u64 + UnixMillis::now().get(),
-            true,
-        )
-        .await?;
+        let duration_ms = u64::try_from(info.timeout.as_millis()).unwrap_or(u64::MAX);
+        let timeout_at = UnixMillis::now()
+            .get()
+            .saturating_add(duration_ms)
+            .min(i64::MAX as u64);
+        room::typing::add_typing(&args.user_id, &args.room_id, timeout_at, true).await?;
     } else {
-        room::typing::remove_typing(authed.user_id(), &args.room_id, true).await?;
+        room::typing::remove_typing(&args.user_id, &args.room_id, true).await?;
     }
     empty_ok()
 }

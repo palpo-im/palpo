@@ -463,6 +463,7 @@ pub async fn put_user_v2(
     if let Some(deactivated) = body.deactivated {
         if deactivated {
             data::user::deactivate(&user_id).await?;
+            user::remove_all_devices(&user_id).await?;
         } else {
             data::user::reactivate(&user_id).await?;
         }

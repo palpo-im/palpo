@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 
 use diesel::prelude::*;
@@ -183,9 +184,226 @@ pub async fn get_actions_flattened<'a>(
     Ok(ruleset.get_actions_flattened(pdu, &ctx).await)
 }
 
+/// Preloaded per-recipient push evaluation inputs fetched in batched queries.
+#[derive(Debug, Clone)]
+pub struct RecipientPushInput {
+    pub membership: String,
+    pub membership_event_id: OwnedEventId,
+    pub display_name: String,
+    pub raw_push_rules: Option<JsonValue>,
+    pub is_direct: bool,
+    pub sender_ignored: bool,
+    pub push_keys: Vec<String>,
+}
+
+/// Batch-load membership eligibility, room/global display names, ignored-sender flags,
+/// global `m.push_rules` (and `m.direct` when enabled), and enabled push keys for `recipients`.
+pub async fn load_recipient_push_inputs(
+    room_id: &RoomId,
+    recipients: &[OwnedUserId],
+    sender: &UserId,
+) -> DataResult<HashMap<OwnedUserId, RecipientPushInput>> {
+    if recipients.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let mut memberships: HashMap<OwnedUserId, (String, OwnedEventId, Option<String>)> =
+        HashMap::with_capacity(recipients.len());
+    for chunk in recipients.chunks(512) {
+        let rows = room_users::table
+            .inner_join(users::table.on(users::id.eq(room_users::user_id)))
+            .filter(room_users::room_id.eq(room_id))
+            .filter(room_users::user_id.eq_any(chunk))
+            .filter(users::is_local.eq(true))
+            .filter(users::deactivated_at.is_null())
+            .filter(users::locked_at.is_null())
+            .filter(users::suspended_at.is_null())
+            .distinct_on(room_users::user_id)
+            .order_by((room_users::user_id.asc(), room_users::id.desc()))
+            .select((
+                room_users::user_id,
+                room_users::membership,
+                room_users::event_id,
+                room_users::display_name,
+            ))
+            .load::<(OwnedUserId, String, OwnedEventId, Option<String>)>(&mut crate::db())
+            .await?;
+        for (uid, membership, event_id, room_display_name) in rows {
+            memberships.insert(uid, (membership, event_id, room_display_name));
+        }
+    }
+
+    if memberships.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let active_users: Vec<OwnedUserId> = memberships.keys().cloned().collect();
+    let mut global_display_names: HashMap<OwnedUserId, String> =
+        HashMap::with_capacity(active_users.len());
+    let mut ignored_set: HashSet<OwnedUserId> = HashSet::new();
+    let mut raw_rules_map: HashMap<OwnedUserId, JsonValue> =
+        HashMap::with_capacity(active_users.len());
+    let mut raw_direct_map: HashMap<OwnedUserId, JsonValue> = HashMap::new();
+    let mut push_keys_map: HashMap<OwnedUserId, Vec<String>> = HashMap::new();
+
+    for chunk in active_users.chunks(512) {
+        let profile_rows = user_profiles::table
+            .filter(user_profiles::user_id.eq_any(chunk))
+            .filter(user_profiles::room_id.is_null())
+            .select((user_profiles::user_id, user_profiles::display_name))
+            .load::<(OwnedUserId, Option<String>)>(&mut crate::db())
+            .await?;
+        for (uid, name) in profile_rows {
+            if let Some(name) = name.filter(|s| !s.is_empty()) {
+                global_display_names.insert(uid, name);
+            }
+        }
+
+        let ignore_rows = user_ignores::table
+            .filter(user_ignores::user_id.eq_any(chunk))
+            .filter(user_ignores::ignored_id.eq(sender))
+            .select(user_ignores::user_id)
+            .load::<OwnedUserId>(&mut crate::db())
+            .await?;
+        ignored_set.extend(ignore_rows);
+
+        let data_rows = user_datas::table
+            .filter(user_datas::user_id.eq_any(chunk))
+            .filter(user_datas::room_id.is_null())
+            .filter(user_datas::data_type.eq_any([
+                "m.push_rules",
+                "m.direct",
+                "m.ignored_user_list",
+            ]))
+            .distinct_on((user_datas::user_id, user_datas::data_type))
+            .order_by((
+                user_datas::user_id.asc(),
+                user_datas::data_type.asc(),
+                user_datas::id.desc(),
+            ))
+            .select((
+                user_datas::user_id,
+                user_datas::data_type,
+                user_datas::json_data,
+                user_datas::is_deleted,
+            ))
+            .load::<(OwnedUserId, String, JsonValue, bool)>(&mut crate::db())
+            .await?;
+        for (uid, data_type, json_data, is_deleted) in data_rows {
+            if is_deleted {
+                continue;
+            }
+            match data_type.as_str() {
+                "m.push_rules" => {
+                    raw_rules_map.insert(uid, json_data);
+                }
+                "m.direct" => {
+                    raw_direct_map.insert(uid, json_data);
+                }
+                "m.ignored_user_list" => {
+                    let has_sender = json_data
+                        .get("ignored_users")
+                        .or_else(|| {
+                            json_data
+                                .get("content")
+                                .and_then(|c| c.get("ignored_users"))
+                        })
+                        .and_then(JsonValue::as_object)
+                        .is_some_and(|map| map.contains_key(sender.as_str()));
+                    if has_sender {
+                        ignored_set.insert(uid);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let pusher_rows = user_pushers::table
+            .filter(user_pushers::user_id.eq_any(chunk))
+            .filter(user_pushers::enabled.eq(true))
+            .select((user_pushers::user_id, user_pushers::pushkey))
+            .load::<(OwnedUserId, String)>(&mut crate::db())
+            .await?;
+        for (uid, pushkey) in pusher_rows {
+            push_keys_map.entry(uid).or_default().push(pushkey);
+        }
+    }
+
+    let mut out = HashMap::with_capacity(memberships.len());
+    for (uid, (membership, membership_event_id, room_display_name)) in memberships {
+        let display_name = room_display_name
+            .filter(|s| !s.is_empty())
+            .or_else(|| global_display_names.remove(&uid))
+            .unwrap_or_else(|| uid.localpart().to_owned());
+        let raw_direct = raw_direct_map.remove(&uid);
+        #[cfg(feature = "unstable-msc4563")]
+        let is_direct = raw_direct
+            .and_then(|val| {
+                serde_json::from_value::<palpo_core::events::direct::DirectEventContent>(val).ok()
+            })
+            .is_some_and(|direct| direct.0.values().flatten().any(|id| id == room_id));
+        #[cfg(not(feature = "unstable-msc4563"))]
+        let is_direct = {
+            let _ = raw_direct;
+            false
+        };
+        out.insert(
+            uid.clone(),
+            RecipientPushInput {
+                membership,
+                membership_event_id,
+                display_name,
+                raw_push_rules: raw_rules_map.remove(&uid),
+                is_direct,
+                sender_ignored: ignored_set.contains(&uid),
+                push_keys: push_keys_map.remove(&uid).unwrap_or_default(),
+            },
+        );
+    }
+
+    Ok(out)
+}
+
+/// Evaluates `ruleset` for a pre-flattened `pdu` using preloaded recipient context
+/// without issuing per-user database queries.
+#[allow(clippy::too_many_arguments)]
+pub async fn evaluate_actions_with_ctx<'a>(
+    user: &UserId,
+    display_name: String,
+    is_direct: bool,
+    ruleset: &'a Ruleset,
+    power_levels: &PushConditionPowerLevelsCtx,
+    pdu: &FlattenedJson,
+    room_id: &RoomId,
+    member_count: u64,
+) -> &'a [Action] {
+    if pdu
+        .get_str("sender")
+        .is_some_and(|sender| sender == user.as_str())
+    {
+        return &[];
+    }
+    let mut ctx = PushConditionRoomCtx::new(
+        room_id.to_owned(),
+        member_count,
+        user.to_owned(),
+        display_name,
+    );
+    ctx.power_levels = Some(power_levels.clone());
+    #[cfg(feature = "unstable-msc4563")]
+    {
+        ctx.is_direct = is_direct;
+    }
+    #[cfg(not(feature = "unstable-msc4563"))]
+    let _ = is_direct;
+
+    ruleset.get_actions_flattened(pdu, &ctx).await
+}
+
 pub async fn get_push_keys(user_id: &UserId) -> DataResult<Vec<String>> {
     user_pushers::table
         .filter(user_pushers::user_id.eq(user_id))
+        .filter(user_pushers::enabled.eq(true))
         .select(user_pushers::pushkey)
         .load::<String>(&mut crate::db())
         .await
