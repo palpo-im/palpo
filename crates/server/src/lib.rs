@@ -803,6 +803,7 @@ impl MatrixServer {
 
         sending_guard.start();
         crate::room::typing::start_expiry_sweeper();
+        crate::user::start_pending_erasure_recovery();
         #[cfg(feature = "unstable-msc4532")]
         crate::user::presence::revised::start();
 
