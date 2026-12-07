@@ -505,11 +505,13 @@ pub async fn invite_user(
             },
         )?
         .into_inner();
-        let send_join_response =
-            sending::send_federation_request(invitee_id.server_name(), invite_request, None)
-                .await?
-                .json::<InviteUserResBodyV2>()
-                .await?;
+        let send_join_response = {
+            let response =
+                sending::send_federation_request(invitee_id.server_name(), invite_request, None)
+                    .await?;
+            let bytes = crate::utils::read_response_limited(response, 256 * 1024).await?;
+            serde_json::from_slice::<InviteUserResBodyV2>(&bytes)?
+        };
 
         // We do not add the event_id field to the pdu here because of signature and hashes checks
         let (event_id, value) =
@@ -613,18 +615,8 @@ mod tests {
     impl InviteSyncStream {
         async fn capture_cursor(self, user: &UserId, device: &DeviceId) -> AppResult<i64> {
             match self {
-                Self::Ordinary => {
+                Self::Ordinary | Self::Sliding => {
                     crate::event::sticky::curr_sn_after_sync_writes(user, device).await
-                }
-                Self::Sliding => {
-                    #[cfg(feature = "unstable-msc4262")]
-                    let sn =
-                        data::user::curr_sn_after_presence_profile_and_inbox_writes(user, device)
-                            .await?;
-                    #[cfg(not(feature = "unstable-msc4262"))]
-                    let sn =
-                        data::user::curr_sn_after_presence_writes(Some((user, device))).await?;
-                    Ok(sn)
                 }
             }
         }
@@ -868,16 +860,12 @@ mod tests {
 
         use crate::data::schema::device_inboxes;
 
-        async fn capture_cursor(user: &UserId, device: &DeviceId, sliding: bool) -> AppResult<i64> {
-            if !sliding {
-                return crate::event::sticky::curr_sn_after_sync_writes(user, device).await;
-            }
-            #[cfg(feature = "unstable-msc4262")]
-            let sn =
-                data::user::curr_sn_after_presence_profile_and_inbox_writes(user, device).await?;
-            #[cfg(not(feature = "unstable-msc4262"))]
-            let sn = data::user::curr_sn_after_presence_writes(Some((user, device))).await?;
-            Ok(sn)
+        async fn capture_cursor(
+            user: &UserId,
+            device: &DeviceId,
+            _sliding: bool,
+        ) -> AppResult<i64> {
+            crate::event::sticky::curr_sn_after_sync_writes(user, device).await
         }
 
         crate::test_database::init();
