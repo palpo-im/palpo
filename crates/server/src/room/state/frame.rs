@@ -1,4 +1,5 @@
-use std::sync::{Arc, LazyLock, Mutex};
+use std::convert::Infallible;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use lru_cache::LruCache;
 
@@ -6,8 +7,91 @@ use super::{CompressedState, StateDiff};
 use crate::core::identifiers::*;
 use crate::{AppResult, MatrixError, data};
 
-pub static STATE_INFO_CACHE: LazyLock<Mutex<LruCache<i64, Vec<FrameInfo>>>> =
-    LazyLock::new(|| Mutex::new(LruCache::new(100_000)));
+const FRAME_CACHE_SHARDS: usize = 16;
+
+#[inline]
+fn frame_shard_index(frame_id: i64) -> usize {
+    let mut z = frame_id as u64;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    (z as usize) & (FRAME_CACHE_SHARDS - 1)
+}
+
+pub struct ShardedFrameInfoCache {
+    shards: [Mutex<LruCache<i64, Arc<[FrameInfo]>>>; FRAME_CACHE_SHARDS],
+}
+
+pub struct ShardedFrameInfoCacheGuard<'a> {
+    guards: [MutexGuard<'a, LruCache<i64, Arc<[FrameInfo]>>>; FRAME_CACHE_SHARDS],
+}
+
+impl ShardedFrameInfoCacheGuard<'_> {
+    pub fn clear(&mut self) {
+        for guard in &mut self.guards {
+            guard.clear();
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.guards.iter().map(|guard| guard.len()).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl ShardedFrameInfoCache {
+    pub fn new(total_capacity: usize) -> Self {
+        let per_shard = total_capacity.div_ceil(FRAME_CACHE_SHARDS).max(1);
+        Self {
+            shards: std::array::from_fn(|_| Mutex::new(LruCache::new(per_shard))),
+        }
+    }
+
+    pub fn get(&self, frame_id: i64) -> Option<Arc<[FrameInfo]>> {
+        self.shards[frame_shard_index(frame_id)]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&frame_id)
+            .cloned()
+    }
+
+    pub fn insert(&self, frame_id: i64, info: Arc<[FrameInfo]>) {
+        self.shards[frame_shard_index(frame_id)]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(frame_id, info);
+    }
+
+    pub fn clear(&self) {
+        for shard in &self.shards {
+            shard.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|shard| shard.lock().unwrap_or_else(|e| e.into_inner()).len())
+            .sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Acquire all shards in deterministic order for test inspection/reset callers.
+    pub fn lock(&self) -> Result<ShardedFrameInfoCacheGuard<'_>, Infallible> {
+        let guards =
+            std::array::from_fn(|idx| self.shards[idx].lock().unwrap_or_else(|e| e.into_inner()));
+        Ok(ShardedFrameInfoCacheGuard { guards })
+    }
+}
+
+pub static STATE_INFO_CACHE: LazyLock<ShardedFrameInfoCache> =
+    LazyLock::new(|| ShardedFrameInfoCache::new(100_000));
 
 #[derive(Clone, Default)]
 pub struct FrameInfo {
@@ -17,11 +101,11 @@ pub struct FrameInfo {
     pub disposed: Arc<CompressedState>,
 }
 
-/// Returns a stack with info on state_hash, full state, added diff and removed diff for the
-/// selected state_hash and each parent layer.
-pub async fn load_frame_info(frame_id: i64) -> AppResult<Vec<FrameInfo>> {
-    if let Some(r) = STATE_INFO_CACHE.lock().unwrap().get_mut(&frame_id) {
-        return Ok(r.clone());
+/// Returns an `Arc`-shared slice of frame layers from root to `frame_id`,
+/// avoiding deep `Vec<FrameInfo>` cloning on every cache hit.
+pub async fn load_frame_info_arc(frame_id: i64) -> AppResult<Arc<[FrameInfo]>> {
+    if let Some(cached) = STATE_INFO_CACHE.get(frame_id) {
+        return Ok(cached);
     }
 
     let StateDiff {
@@ -31,39 +115,42 @@ pub async fn load_frame_info(frame_id: i64) -> AppResult<Vec<FrameInfo>> {
     } = super::load_state_diff(frame_id).await?;
 
     if let Some(parent_id) = parent_id {
-        let mut info = Box::pin(load_frame_info(parent_id)).await?;
-        let mut full_state = (*info.last().expect("at least one frame").full_state).clone();
+        let parent_info = Box::pin(load_frame_info_arc(parent_id)).await?;
+        let mut full_state = (*parent_info.last().expect("at least one frame").full_state).clone();
         full_state.extend(appended.iter().copied());
-        let disposed = (*disposed).clone();
-        for r in &disposed {
+        for r in disposed.iter() {
             full_state.remove(r);
         }
 
+        let mut info = Vec::with_capacity(parent_info.len() + 1);
+        info.extend_from_slice(&parent_info);
         info.push(FrameInfo {
             frame_id,
             full_state: Arc::new(full_state),
             appended,
-            disposed: Arc::new(disposed),
+            disposed,
         });
-        STATE_INFO_CACHE
-            .lock()
-            .unwrap()
-            .insert(frame_id, info.clone());
+        let arc: Arc<[FrameInfo]> = info.into();
+        STATE_INFO_CACHE.insert(frame_id, Arc::clone(&arc));
 
-        Ok(info)
+        Ok(arc)
     } else {
-        let info = vec![FrameInfo {
+        let arc: Arc<[FrameInfo]> = vec![FrameInfo {
             frame_id,
-            full_state: appended.clone(),
+            full_state: Arc::clone(&appended),
             appended,
             disposed,
-        }];
-        STATE_INFO_CACHE
-            .lock()
-            .unwrap()
-            .insert(frame_id, info.clone());
-        Ok(info)
+        }]
+        .into();
+        STATE_INFO_CACHE.insert(frame_id, Arc::clone(&arc));
+        Ok(arc)
     }
+}
+
+/// Returns a stack with info on state_hash, full state, added diff and removed diff for the
+/// selected state_hash and each parent layer.
+pub async fn load_frame_info(frame_id: i64) -> AppResult<Vec<FrameInfo>> {
+    Ok(load_frame_info_arc(frame_id).await?.to_vec())
 }
 
 pub async fn get_room_frame_id(room_id: &RoomId, until_sn: Option<i64>) -> AppResult<i64> {

@@ -14,23 +14,33 @@ where
     run_with_slots(slots(), task).await
 }
 
+pub(crate) fn compute_slot_budget(cores: usize, env_override: Option<&str>) -> usize {
+    if let Some(raw) = env_override
+        && let Ok(parsed) = raw.trim().parse::<usize>()
+        && parsed >= 1
+    {
+        return parsed.clamp(1, 256);
+    }
+    (cores.saturating_mul(3) / 4).clamp(2, 32)
+}
+
+fn default_slot_budget() -> usize {
+    let parallelism = std::thread::available_parallelism().map_or(1, usize::from);
+    let env_override = std::env::var("PALPO_CPU_SLOTS").ok();
+    compute_slot_budget(parallelism, env_override.as_deref())
+}
+
 fn slots() -> Arc<Semaphore> {
     static SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
     SLOTS
-        .get_or_init(|| {
-            let parallelism = std::thread::available_parallelism().map_or(1, usize::from);
-            Arc::new(Semaphore::new(parallelism.clamp(1, 4)))
-        })
+        .get_or_init(|| Arc::new(Semaphore::new(default_slot_budget())))
         .clone()
 }
 
 fn thumbnail_pipeline_slots() -> Arc<Semaphore> {
     static PIPELINES: OnceLock<Arc<Semaphore>> = OnceLock::new();
     PIPELINES
-        .get_or_init(|| {
-            let parallelism = std::thread::available_parallelism().map_or(1, usize::from);
-            Arc::new(Semaphore::new(parallelism.clamp(1, 4)))
-        })
+        .get_or_init(|| Arc::new(Semaphore::new(default_slot_budget())))
         .clone()
 }
 
@@ -259,5 +269,23 @@ mod tests {
         assert_eq!(second.await.unwrap().unwrap(), 4096);
         assert_eq!(pipeline_slots.available_permits(), 1);
         assert_eq!(cpu_slots.available_permits(), 1);
+    }
+
+    #[test]
+    fn slot_budget_scales_with_cores_and_honors_env_override() {
+        assert_eq!(compute_slot_budget(1, None), 2);
+        assert_eq!(compute_slot_budget(2, None), 2);
+        assert_eq!(compute_slot_budget(4, None), 3);
+        assert_eq!(compute_slot_budget(8, None), 6);
+        assert_eq!(compute_slot_budget(16, None), 12);
+        assert_eq!(compute_slot_budget(32, None), 24);
+        assert_eq!(compute_slot_budget(64, None), 32);
+        assert_eq!(compute_slot_budget(128, None), 32);
+
+        assert_eq!(compute_slot_budget(16, Some("10")), 10);
+        assert_eq!(compute_slot_budget(16, Some(" 1 ")), 1);
+        assert_eq!(compute_slot_budget(16, Some("999")), 256);
+        assert_eq!(compute_slot_budget(16, Some("0")), 12);
+        assert_eq!(compute_slot_budget(16, Some("invalid")), 12);
     }
 }
