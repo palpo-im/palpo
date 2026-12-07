@@ -326,7 +326,7 @@ async fn run_review_case() {
 
     // Start programmable TLS remote homeserver for federation `/query/directory` auth &
     // `/user/keys/query`.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let remote_acceptor = TcpListener::new("127.0.0.1:0")
         .rustls(RustlsConfig::new(
             Keycert::new().cert(tls_fixture::CERT).key(tls_fixture::KEY),
