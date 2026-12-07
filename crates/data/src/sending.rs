@@ -406,7 +406,8 @@ pub async fn verify_destination_lease_in_tx(
          FROM outgoing_destination_leases \
          WHERE destination_key = $1 \
            AND lease_token = $2 \
-           AND lease_until > (floor(extract(epoch FROM clock_timestamp()) * 1000))::bigint",
+           AND lease_until > (floor(extract(epoch FROM clock_timestamp()) * 1000))::bigint \
+         FOR UPDATE",
     )
     .bind::<Text, _>(&lease.destination_key)
     .bind::<Text, _>(&lease.lease_token)

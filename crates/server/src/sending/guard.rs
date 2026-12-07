@@ -182,7 +182,9 @@ async fn process(receiver: &mut mpsc::Receiver<super::WakeupMessage>) -> AppResu
     data::sending::release_owner_destination_leases(instance_owner_id()).await?;
     // Only destination identities are recovered at startup; payload/EDU SQL
     // belongs to bounded destination futures, never the heartbeat loop.
-    for kind in super::queued_kinds().await? {
+    // A crashed process may still own an unexpired lease. Probe it once so
+    // acquisition schedules recovery at expiry, before the next periodic sweep.
+    for kind in super::queued_kinds_with_leases(true).await? {
         enqueue_destination(
             kind,
             &mut queue,
@@ -447,7 +449,7 @@ impl LeaseHeartbeatGuard {
                 return;
             }
         }
-        pending::<()>().await;
+        // A terminated heartbeat can no longer maintain ownership.
     }
 }
 

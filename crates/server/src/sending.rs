@@ -1266,6 +1266,10 @@ async fn active_requests_for(
 /// requests left queued by a previous process, without waking destinations
 /// that are still backing off across instances.
 async fn queued_kinds() -> AppResult<Vec<OutgoingKind>> {
+    queued_kinds_with_leases(false).await
+}
+
+async fn queued_kinds_with_leases(include_leased: bool) -> AppResult<Vec<OutgoingKind>> {
     #[derive(QueryableByName)]
     struct QueuedKindRow {
         #[diesel(sql_type = diesel::sql_types::Text)]
@@ -1308,7 +1312,7 @@ async fn queued_kinds() -> AppResult<Vec<OutgoingKind>> {
                 ) <= c.now_ms \
          ) \
            AND ( \
-               l.lease_until IS NULL \
+               $1 OR l.lease_until IS NULL \
                OR l.lease_until <= c.now_ms \
            ) \
            AND ( \
@@ -1338,6 +1342,7 @@ async fn queued_kinds() -> AppResult<Vec<OutgoingKind>> {
                      ) > c.now_ms \
            )",
     )
+    .bind::<diesel::sql_types::Bool, _>(include_leased)
     .load::<QueuedKindRow>(&mut crate::data::db())
     .await?;
 

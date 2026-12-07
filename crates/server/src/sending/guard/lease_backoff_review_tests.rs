@@ -384,6 +384,18 @@ async fn run_review() {
         .await
         .unwrap();
     assert_eq!(midflight_rows.len(), 2);
+    assert!(
+        super::super::queued_kinds_with_leases(true)
+            .await
+            .unwrap()
+            .contains(&as_kind)
+    );
+    assert!(
+        !super::super::queued_kinds()
+            .await
+            .unwrap()
+            .contains(&as_kind)
+    );
     assert_eq!(
         (midflight_rows[0].id, midflight_rows[0].state.as_str()),
         (row_1, "pending")
