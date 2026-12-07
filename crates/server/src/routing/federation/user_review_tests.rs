@@ -151,7 +151,7 @@ async fn run_review_federation_keys_reject_relay_spoofing_and_client_panics() {
 
     // 1. Start a loopback HTTPS federation peer to detect any unintended outbound relay traffic AND
     //    serve a malicious `/_matrix/federation/v1/user/keys/claim` payload.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let acceptor = TcpListener::new("127.0.0.1:0")
         .rustls(RustlsConfig::new(
             Keycert::new().cert(tls_fixture::CERT).key(tls_fixture::KEY),

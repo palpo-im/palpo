@@ -682,25 +682,18 @@ mod shutdown_and_index_review_tests {
             seeded_sync["device_unused_fallback_key_types"],
             json!(["signed_curve25519"])
         );
-        let key_since = seeded_sync["next_batch"].as_str().unwrap().to_owned();
+        let mut key_since = seeded_sync["next_batch"].as_str().unwrap().to_owned();
 
-        let service_claim = Service::new(crate::routing::root());
-        let claim_during_poll = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            // Claim both the OTK and then the fallback key while alice's long-poll is sleeping.
-            for _ in 0..2 {
-                authed_json(
-                    TestClient::post("http://localhost/_matrix/client/v3/keys/claim")
-                        .add_header("Authorization", "Bearer bob", true)
-                        .json(&json!({
-                            "one_time_keys": { "@alice:pr4.example": { "D": "signed_curve25519" } }
-                        })),
-                    &service_claim,
-                )
-                .await;
-            }
-            // Also trigger a peer device key update for @bob:pr4.example.
-            authed_json(
+        // Each mutation can wake sync independently. A response to the first
+        // claim need not include the later fallback claim or peer upload.
+        for step in 0..3 {
+            let update = if step < 2 {
+                TestClient::post("http://localhost/_matrix/client/v3/keys/claim")
+                    .add_header("Authorization", "Bearer bob", true)
+                    .json(&json!({
+                        "one_time_keys": { "@alice:pr4.example": { "D": "signed_curve25519" } }
+                    }))
+            } else {
                 TestClient::post("http://localhost/_matrix/client/v3/keys/upload")
                     .add_header("Authorization", "Bearer bob", true)
                     .json(&json!({
@@ -711,37 +704,47 @@ mod shutdown_and_index_review_tests {
                             "keys": {},
                             "signatures": {}
                         }
-                    })),
-                &service_claim,
+                    }))
+            };
+            let service_update = Service::new(crate::routing::root());
+            let update_during_poll = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                authed_json(update, &service_update).await;
+            });
+            let refreshed_sync = authed_json(
+                TestClient::get("http://localhost/_matrix/client/v3/sync")
+                    .query("since", &key_since)
+                    .query("timeout", "5000")
+                    .add_header("Authorization", "Bearer alice", true),
+                &service,
             )
             .await;
-        });
-        let refreshed_sync = authed_json(
-            TestClient::get("http://localhost/_matrix/client/v3/sync")
-                .query("since", &key_since)
-                .query("timeout", "150")
-                .add_header("Authorization", "Bearer alice", true),
-            &service,
-        )
-        .await;
-        claim_during_poll.await.unwrap();
-        assert!(
-            refreshed_sync["device_one_time_keys_count"]
-                .as_object()
-                .is_none_or(|m| m.is_empty()),
-            "claimed OTK during long-poll must refresh sync response: {refreshed_sync}"
-        );
-        assert_eq!(
-            refreshed_sync["device_unused_fallback_key_types"],
-            json!([]),
-            "claimed fallback key during long-poll must refresh sync response: {refreshed_sync}"
-        );
-        assert!(
-            refreshed_sync["device_lists"]["changed"]
-                .as_array()
-                .is_some_and(|arr| arr.iter().any(|u| u == "@bob:pr4.example")),
-            "peer device key change during long-poll must refresh sync response: {refreshed_sync}"
-        );
+            update_during_poll.await.unwrap();
+            assert!(
+                refreshed_sync["device_one_time_keys_count"]
+                    .as_object()
+                    .is_none_or(|m| m.is_empty()),
+                "claimed OTK during long-poll must refresh sync response: {refreshed_sync}"
+            );
+            assert_eq!(
+                refreshed_sync["device_unused_fallback_key_types"],
+                if step == 0 {
+                    json!(["signed_curve25519"])
+                } else {
+                    json!([])
+                },
+                "fallback usage must match the completed claim: {refreshed_sync}"
+            );
+            if step == 2 {
+                assert!(
+                    refreshed_sync["device_lists"]["changed"]
+                        .as_array()
+                        .is_some_and(|arr| arr.iter().any(|u| u == "@bob:pr4.example")),
+                    "peer device key change during long-poll must refresh sync response: {refreshed_sync}"
+                );
+            }
+            key_since = refreshed_sync["next_batch"].as_str().unwrap().to_owned();
+        }
 
         // 4c. Verify events arriving in a world-readable peeked room (where alice is NOT a
         //     member) during an idle long-poll refresh sync and deliver `rooms.peek`.
@@ -770,7 +773,7 @@ mod shutdown_and_index_review_tests {
             .unwrap();
         let peek_baseline_sync = authed_json(
             TestClient::get("http://localhost/_matrix/client/v3/sync")
-                .query("since", refreshed_sync["next_batch"].as_str().unwrap())
+                .query("since", &key_since)
                 .add_header("Authorization", "Bearer alice", true),
             &service,
         )

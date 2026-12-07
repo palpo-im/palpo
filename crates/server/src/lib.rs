@@ -244,7 +244,7 @@ pub fn run_cli() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
 async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Install rustls CryptoProvider for TLS (federation + outbound HTTPS)
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     if dotenvy::from_filename(".env.local").is_err() {
         tracing::debug!(".env.local file is not found");
@@ -730,7 +730,7 @@ impl MatrixServer {
         if config::CONFIG.get().is_some() || data::is_initialized() || storage::is_initialized() {
             return Err("MatrixServer is already initialized in this process".into());
         }
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let prepared = PreparedResources::prepare(&conf).await?;
         config::CONFIG
             .set(conf)
