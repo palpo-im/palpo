@@ -19,6 +19,8 @@ mod register;
 mod retention;
 mod room;
 mod room_key;
+#[cfg(test)]
+mod route_rate_remote_media_review_tests;
 mod rtc;
 mod session;
 pub mod sync_msc4186;
@@ -74,6 +76,8 @@ fn router_inner() -> Router {
                     .push(media::self_auth_router())
                     .push(
                         Router::with_path("publicRooms")
+                            .hoop(optional_auth_by_access_token)
+                            .hoop(hoops::limit_rate)
                             .get(room::get_public_rooms)
                             .post(room::get_filtered_public_rooms),
                     ),
@@ -105,7 +109,11 @@ fn router_inner() -> Router {
                         Router::with_path("join/{room_id_or_alias}")
                             .post(room::membership::join_room_by_id_or_alias),
                     )
-                    .push(Router::with_path("createRoom").post(room::create_room))
+                    .push(
+                        Router::with_path("createRoom")
+                            .hoop(hoops::limit_rate)
+                            .post(room::create_room),
+                    )
                     .push(Router::with_path("notifications").get(get_notifications))
                     .push(Router::with_path("sync").get(sync_v3::sync_events_v3))
                     .push(
@@ -123,7 +131,11 @@ fn router_inner() -> Router {
             .push(
                 Router::with_path(v)
                     .hoop(hoops::auth_by_access_token)
-                    .push(Router::with_path("search").post(search))
+                    .push(
+                        Router::with_path("search")
+                            .hoop(hoops::limit_rate)
+                            .post(search),
+                    )
                     .push(Router::with_path("capabilities").get(get_capabilities))
                     .push(
                         Router::with_path("knock/{room_id_or_alias}")
@@ -173,6 +185,21 @@ fn router_inner() -> Router {
                 .push(Router::with_path("login").post(oidc::oidc_login)),
         )
         .push(unstable::router())
+}
+
+#[handler]
+async fn optional_auth_by_access_token(
+    aa: AuthArgs,
+    req: &mut Request,
+    depot: &mut Depot,
+    res: &mut Response,
+    ctrl: &mut FlowCtrl,
+) {
+    if aa.authorization.is_some() || aa.access_token.is_some() {
+        hoops::auth_by_access_token
+            .handle(req, depot, res, ctrl)
+            .await;
+    }
 }
 
 /// #POST /_matrix/client/r0/search
