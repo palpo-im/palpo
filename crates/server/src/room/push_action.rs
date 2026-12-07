@@ -66,6 +66,43 @@ pub async fn upsert_push_action(
     crate::data::db()
         .transaction::<_, AppError, _>(async |conn| {
             lock_summary(conn, user_id, room_id).await?;
+            if notify || highlight {
+                let session_id = format!("notify:{event_id}");
+                let session_type = if highlight {
+                    "notification_highlight"
+                } else {
+                    "notification"
+                };
+                let history_value = serde_json::json!({
+                    "room_id": room_id,
+                    "event_id": event_id,
+                    "event_sn": event_sn,
+                    "profile_tag": action.profile_tag,
+                    "actions": action.actions,
+                    "notify": notify,
+                    "highlight": highlight,
+                    "thread_id": action.thread_id,
+                });
+                diesel::sql_query(
+                    "INSERT INTO user_sessions \
+                     (user_id, session_id, session_type, value, expires_at, created_at) \
+                     VALUES ($1, $2, $3, $4::jsonb::json, $5, $6) \
+                     ON CONFLICT (user_id, session_id) DO UPDATE SET \
+                     session_type = CASE WHEN user_sessions.session_type = 'notification_highlight' \
+                                         OR EXCLUDED.session_type = 'notification_highlight' \
+                                         THEN 'notification_highlight' ELSE 'notification' END, \
+                     value = EXCLUDED.value, \
+                     created_at = EXCLUDED.created_at",
+                )
+                .bind::<Text, _>(user_id.as_str())
+                .bind::<Text, _>(&session_id)
+                .bind::<Text, _>(session_type)
+                .bind::<Text, _>(history_value.to_string())
+                .bind::<BigInt, _>(i64::MAX)
+                .bind::<BigInt, _>(event_sn)
+                .execute(conn)
+                .await?;
+            }
             // A retried append must not resurrect an action already removed by
             // a receipt. Unthreaded covers all scopes; main and each thread
             // cover only their own timeline.
@@ -193,6 +230,16 @@ pub async fn remove_actions_for_room(user_id: &UserId, room_id: &RoomId) -> AppR
                     .filter(event_push_actions::user_id.eq(user_id))
                     .filter(event_push_actions::room_id.eq(room_id)),
             )
+            .execute(conn)
+            .await?;
+            diesel::sql_query(
+                "DELETE FROM user_sessions \
+                 WHERE user_id = $1 \
+                   AND session_type IN ('notification', 'notification_highlight') \
+                   AND value->>'room_id' = $2",
+            )
+            .bind::<Text, _>(user_id.as_str())
+            .bind::<Text, _>(room_id.as_str())
             .execute(conn)
             .await?;
             refresh_locked(conn, user_id, room_id).await

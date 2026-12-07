@@ -142,20 +142,15 @@ pub async fn query_keys<F: Fn(&UserId) -> bool + Send + Sync>(
                     failures.insert(server.to_string(), json!({}));
                 }
                 for (user_id, mut master_key) in response.master_keys {
-                    if let Some(our_master_key) = crate::user::get_allowed_master_key(
-                        sender_id,
-                        &user_id,
-                        &allowed_signatures,
-                    )
-                    .await?
-                    {
-                        master_key.signatures.extend(our_master_key.signatures);
-                    }
-                    let json = serde_json::to_value(master_key).expect("to_value always works");
-                    let raw =
-                        serde_json::from_value(json).expect("RawJson::from_value always works");
+                    let Ok(to_store) =
+                        sanitize_cross_signing_key_for_storage(&user_id, &master_key)
+                    else {
+                        back_off(server.to_owned());
+                        failures.insert(server.to_string(), json!({}));
+                        continue;
+                    };
                     if crate::user::add_cross_signing_keys(
-                        &user_id, &raw, &None, &None,
+                        &user_id, &to_store, &None, &None,
                         false, /* Dont notify. A notification would trigger another key request
                                * resulting in an endless loop */
                     )
@@ -166,10 +161,70 @@ pub async fn query_keys<F: Fn(&UserId) -> bool + Send + Sync>(
                         failures.insert(server.to_string(), json!({}));
                         continue;
                     }
-                    master_keys.insert(user_id.to_owned(), raw);
+                    if let Some(our_master_key) = crate::user::get_allowed_master_key(
+                        sender_id,
+                        &user_id,
+                        &allowed_signatures,
+                    )
+                    .await?
+                    {
+                        for (sig_user, sigs) in our_master_key.signatures {
+                            master_key
+                                .signatures
+                                .entry(sig_user)
+                                .or_default()
+                                .extend(sigs);
+                        }
+                    }
+                    let cleaned = sanitize_cross_signing_key_for_response(
+                        sender_id,
+                        &user_id,
+                        master_key,
+                        &allowed_signatures,
+                    )?;
+                    master_keys.insert(user_id, cleaned);
                 }
 
-                self_signing_keys.extend(response.self_signing_keys);
+                for (user_id, mut self_signing_key) in response.self_signing_keys {
+                    let Ok(to_store) =
+                        sanitize_cross_signing_key_for_storage(&user_id, &self_signing_key)
+                    else {
+                        back_off(server.to_owned());
+                        failures.insert(server.to_string(), json!({}));
+                        continue;
+                    };
+                    if data::user::key::add_cross_signing_key(&user_id, "self_signing", &to_store)
+                        .await
+                        .is_err()
+                    {
+                        back_off(server.to_owned());
+                        failures.insert(server.to_string(), json!({}));
+                        continue;
+                    }
+                    if let Some(our_self_signing_key) = crate::user::get_allowed_self_signing_key(
+                        sender_id,
+                        &user_id,
+                        &allowed_signatures,
+                    )
+                    .await?
+                    {
+                        for (sig_user, sigs) in our_self_signing_key.signatures {
+                            self_signing_key
+                                .signatures
+                                .entry(sig_user)
+                                .or_default()
+                                .extend(sigs);
+                        }
+                    }
+                    let cleaned = sanitize_cross_signing_key_for_response(
+                        sender_id,
+                        &user_id,
+                        self_signing_key,
+                        &allowed_signatures,
+                    )?;
+                    self_signing_keys.insert(user_id, cleaned);
+                }
+
                 for (user_id, devices) in &response.device_keys {
                     if user_id.server_name() != server {
                         back_off(server.to_owned());
@@ -193,9 +248,19 @@ pub async fn query_keys<F: Fn(&UserId) -> bool + Send + Sync>(
                 }
                 device_keys.extend(response.device_keys);
             }
-            _ => {
+            Err(_) => {
                 back_off(server.to_owned());
                 failures.insert(server.to_string(), json!({}));
+                load_cached_remote_keys_for_server(
+                    server,
+                    sender_id,
+                    device_keys_input,
+                    &allowed_signatures,
+                    &mut device_keys,
+                    &mut master_keys,
+                    &mut self_signing_keys,
+                )
+                .await?;
             }
         }
     }
@@ -207,6 +272,75 @@ pub async fn query_keys<F: Fn(&UserId) -> bool + Send + Sync>(
         device_keys,
         failures,
     })
+}
+
+fn sanitize_cross_signing_key_for_storage(
+    user_id: &UserId,
+    key: &CrossSigningKey,
+) -> AppResult<CrossSigningKey> {
+    let mut json = serde_json::to_value(key)?;
+    clean_signatures(&mut json, None, user_id, |_| false)?;
+    Ok(serde_json::from_value(json)?)
+}
+
+fn sanitize_cross_signing_key_for_response<F: Fn(&UserId) -> bool>(
+    sender_id: Option<&UserId>,
+    user_id: &UserId,
+    key: CrossSigningKey,
+    allowed_signatures: &F,
+) -> AppResult<CrossSigningKey> {
+    let mut json = serde_json::to_value(key)?;
+    clean_signatures(&mut json, sender_id, user_id, allowed_signatures)?;
+    Ok(serde_json::from_value(json)?)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn load_cached_remote_keys_for_server<F: Fn(&UserId) -> bool + Send + Sync>(
+    server: &ServerName,
+    sender_id: Option<&UserId>,
+    device_keys_input: &BTreeMap<OwnedUserId, Vec<OwnedDeviceId>>,
+    allowed_signatures: &F,
+    device_keys: &mut BTreeMap<OwnedUserId, BTreeMap<OwnedDeviceId, DeviceKeys>>,
+    master_keys: &mut BTreeMap<OwnedUserId, CrossSigningKey>,
+    self_signing_keys: &mut BTreeMap<OwnedUserId, CrossSigningKey>,
+) -> AppResult<()> {
+    for (user_id, device_ids) in device_keys_input {
+        if user_id.server_name() != server {
+            continue;
+        }
+        let mut container = BTreeMap::new();
+        if device_ids.is_empty() {
+            for device_id in data::user::key::all_device_key_ids(user_id).await? {
+                if let Some(keys) =
+                    data::user::get_device_keys_and_sigs(user_id, &device_id).await?
+                {
+                    container.insert(device_id, keys);
+                }
+            }
+        } else {
+            for device_id in device_ids {
+                if let Some(keys) = data::user::get_device_keys_and_sigs(user_id, device_id).await?
+                {
+                    container.insert(device_id.to_owned(), keys);
+                }
+            }
+        }
+        if !container.is_empty() {
+            device_keys.insert(user_id.to_owned(), container);
+        }
+        if let Some(master_key) =
+            crate::user::get_allowed_master_key(sender_id, user_id, allowed_signatures).await?
+        {
+            master_keys.insert(user_id.to_owned(), master_key);
+        }
+        if let Some(self_signing_key) =
+            crate::user::get_allowed_self_signing_key(sender_id, user_id, allowed_signatures)
+                .await?
+        {
+            self_signing_keys.insert(user_id.to_owned(), self_signing_key);
+        }
+    }
+    Ok(())
 }
 
 /// Keep the peer identity even when request construction or transport fails.

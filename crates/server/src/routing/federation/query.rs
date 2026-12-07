@@ -98,7 +98,13 @@ async fn get_directory(
     _aa: AuthArgs,
     room_alias: QueryParam<OwnedRoomAliasId, true>,
 ) -> JsonResult<RoomInfoResBody> {
-    let room_id = crate::room::resolve_local_alias(&room_alias).await?;
+    if room_alias.server_name().is_remote() {
+        return Err(MatrixError::not_found("Room alias not found.").into());
+    }
+    let room_id = match crate::room::resolve_local_alias(&room_alias).await {
+        Ok(room_id) => room_id,
+        Err(_) => crate::room::resolve_appservice_alias(&room_alias).await?,
+    };
     let mut servers = crate::room::lookup_servers(&room_id).await?;
     servers.insert(0, config::get().server_name.to_owned());
     servers.dedup();

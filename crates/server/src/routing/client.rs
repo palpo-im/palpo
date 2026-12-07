@@ -10,6 +10,8 @@ mod oidc;
 mod presence;
 mod profile;
 mod profile_query;
+#[cfg(test)]
+mod protocol_gaps_review_tests;
 mod push_rule;
 mod pusher;
 mod register;
@@ -32,10 +34,13 @@ mod voip;
 
 pub(crate) mod media;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use horme::RunQueryDsl;
+use salvo::oapi::ToParameters;
 use salvo::oapi::extract::*;
 use salvo::prelude::*;
+use serde::Deserialize;
 use serde_json::json;
 
 use crate::config;
@@ -45,7 +50,9 @@ use crate::core::client::discovery::capabilities::{
     ThirdPartyIdChangesCapability,
 };
 use crate::core::client::discovery::versions::{Server, VersionsResBody};
+use crate::core::client::push::{Notification, NotificationsResBody};
 use crate::core::client::search::{ResultCategories, SearchReqArgs, SearchReqBody, SearchResBody};
+use crate::core::push::{Action, HighlightTweakValue, Tweak};
 use crate::routing::prelude::*;
 
 pub fn router() -> Router {
@@ -562,9 +569,282 @@ mod router_tests {
     }
 }
 
+#[derive(ToParameters, Deserialize, Debug)]
+struct NotificationsReqArgs {
+    /// Pagination token given to retrieve the next set of events.
+    #[salvo(parameter(parameter_in = Query))]
+    #[serde(default)]
+    from: Option<String>,
+
+    /// Limit on the number of events to return in this request.
+    #[salvo(parameter(parameter_in = Query))]
+    #[serde(default)]
+    limit: Option<usize>,
+
+    /// Supply `"highlight"` to return only events with the highlight tweak set.
+    #[salvo(parameter(parameter_in = Query))]
+    #[serde(default)]
+    only: Option<String>,
+}
+
+/// #GET /_matrix/client/v3/notifications
+/// Paginate through the list of events that the user has been notified about.
 #[endpoint]
-fn get_notifications(_aa: AuthArgs, depot: &mut Depot) -> EmptyResult {
-    // TODO: get_notifications
-    let _authed = depot.authed_info()?;
-    empty_ok()
+async fn get_notifications(
+    _aa: AuthArgs,
+    args: NotificationsReqArgs,
+    depot: &mut Depot,
+) -> JsonResult<NotificationsResBody> {
+    let authed = depot.authed_info()?;
+    let user_id = authed.user_id();
+    let device_id = authed.device_id();
+
+    let from_sn = match args.from.as_deref() {
+        Some(token) => {
+            let sn = token
+                .parse::<i64>()
+                .map_err(|_| MatrixError::invalid_param("Invalid pagination token."))?;
+            Some(sn)
+        }
+        None => None,
+    };
+
+    let limit = args.limit.unwrap_or(20).min(100);
+    if limit == 0 {
+        return json_ok(NotificationsResBody::new(Vec::new()));
+    }
+    let only_highlight = args.only.as_deref() == Some("highlight");
+
+    let batch_size = (limit + 1).clamp(32, 200);
+    let mut scan_sn = from_sn;
+    let mut seen_events = BTreeSet::new();
+    let mut ruleset = None;
+    let mut room_ctx_cache: BTreeMap<
+        OwnedRoomId,
+        (
+            Option<crate::core::events::room::power_levels::RoomPowerLevels>,
+            u64,
+        ),
+    > = BTreeMap::new();
+    let mut collected: Vec<(i64, Notification)> = Vec::with_capacity(limit + 1);
+
+    #[allow(clippy::redundant_field_names)]
+    #[derive(diesel::QueryableByName)]
+    struct SeenReceipt {
+        #[diesel(sql_type = diesel::sql_types::Bool)]
+        seen: bool,
+    }
+
+    #[allow(clippy::redundant_field_names)]
+    #[derive(diesel::QueryableByName)]
+    struct NotificationCandidateRow {
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        event_sn: i64,
+        #[diesel(sql_type = diesel::sql_types::Text)]
+        room_id: String,
+        #[diesel(sql_type = diesel::sql_types::Text)]
+        event_id: String,
+        #[diesel(sql_type = diesel::sql_types::Text)]
+        profile_tag: String,
+        #[diesel(sql_type = diesel::sql_types::Text)]
+        actions_json: String,
+        #[diesel(sql_type = diesel::sql_types::Bool)]
+        highlight: bool,
+        #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
+        thread_id: Option<String>,
+    }
+
+    while collected.len() <= limit {
+        let rows = diesel::sql_query(
+            "WITH combined AS ( \
+                 SELECT \
+                     s.created_at AS event_sn, \
+                     s.value->>'room_id' AS room_id, \
+                     s.value->>'event_id' AS event_id, \
+                     COALESCE(s.value->>'profile_tag', '') AS profile_tag, \
+                     COALESCE((s.value->'actions')::text, '[]') AS actions_json, \
+                     (s.session_type = 'notification_highlight' \
+                      OR COALESCE((s.value->>'highlight')::boolean, false)) AS highlight, \
+                     NULLIF(s.value->>'thread_id', '') AS thread_id \
+                 FROM user_sessions AS s \
+                 WHERE s.user_id = $1 \
+                   AND s.session_type IN ('notification', 'notification_highlight') \
+                   AND ($2::bigint IS NULL OR s.created_at < $2) \
+                   AND (NOT $3 OR s.session_type = 'notification_highlight' \
+                        OR COALESCE((s.value->>'highlight')::boolean, false)) \
+                 UNION ALL \
+                 SELECT \
+                     a.event_sn AS event_sn, \
+                     a.room_id AS room_id, \
+                     a.event_id AS event_id, \
+                     a.profile_tag AS profile_tag, \
+                     a.actions::text AS actions_json, \
+                     a.highlight AS highlight, \
+                     a.thread_id AS thread_id \
+                 FROM event_push_actions AS a \
+                 WHERE a.user_id = $1 \
+                   AND ($2::bigint IS NULL OR a.event_sn < $2) \
+                   AND (CASE WHEN $3 THEN a.highlight ELSE (a.notify OR a.highlight) END) \
+             ), \
+             dedup AS ( \
+                 SELECT DISTINCT ON (c.event_sn, c.event_id) \
+                     c.event_sn, \
+                     c.room_id, \
+                     c.event_id, \
+                     c.profile_tag, \
+                     c.actions_json, \
+                     c.highlight, \
+                     c.thread_id \
+                 FROM combined AS c \
+                 INNER JOIN events AS e ON e.id = c.event_id \
+                 WHERE c.room_id IS NOT NULL \
+                   AND c.event_id IS NOT NULL \
+                   AND NOT e.is_redacted \
+                   AND NOT e.is_rejected \
+                   AND NOT e.is_outlier \
+                   AND NOT e.soft_failed \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM event_retention_expired AS exp WHERE exp.event_id = e.id \
+                   ) \
+                   AND NOT COALESCE(( \
+                       SELECT ru.forgotten \
+                       FROM room_users AS ru \
+                       WHERE ru.user_id = $1 AND ru.room_id = c.room_id \
+                       ORDER BY ru.id DESC \
+                       LIMIT 1 \
+                   ), false) \
+                 ORDER BY c.event_sn DESC, c.event_id DESC, c.highlight DESC \
+             ) \
+             SELECT event_sn, room_id, event_id, profile_tag, actions_json, highlight, thread_id \
+             FROM dedup \
+             ORDER BY event_sn DESC, event_id DESC \
+             LIMIT $4",
+        )
+        .bind::<diesel::sql_types::Text, _>(user_id.as_str())
+        .bind::<diesel::sql_types::Nullable<diesel::sql_types::BigInt>, _>(scan_sn)
+        .bind::<diesel::sql_types::Bool, _>(only_highlight)
+        .bind::<diesel::sql_types::BigInt, _>(batch_size as i64)
+        .load::<NotificationCandidateRow>(&mut crate::data::db())
+        .await?;
+
+        if rows.is_empty() {
+            break;
+        }
+        let exhausted = rows.len() < batch_size;
+        if let Some(last) = rows.last() {
+            scan_sn = Some(last.event_sn);
+        }
+
+        for candidate in rows {
+            let event_sn = candidate.event_sn;
+            let Ok(room_id) = RoomId::parse(&candidate.room_id) else {
+                continue;
+            };
+            let Ok(event_id) = EventId::parse(&candidate.event_id) else {
+                continue;
+            };
+            let profile_tag = candidate.profile_tag;
+            let highlight = candidate.highlight;
+            let thread_id = candidate
+                .thread_id
+                .as_deref()
+                .and_then(|s| EventId::parse(s).ok());
+            if !seen_events.insert(event_id.clone()) {
+                continue;
+            }
+            let Ok(mut pdu) = crate::room::timeline::get_pdu(&event_id).await else {
+                continue;
+            };
+            if pdu.room_id != room_id || pdu.is_outlier || pdu.soft_failed {
+                continue;
+            }
+            if !pdu.user_can_see(user_id).await.unwrap_or(false) {
+                continue;
+            }
+            let _ = pdu.load_client_metadata().await;
+            pdu.load_thread_summary_for(user_id).await;
+            let event = pdu.to_sync_room_event_for(user_id, device_id);
+
+            let mut actions = serde_json::from_str::<Vec<Action>>(&candidate.actions_json)
+                .ok()
+                .unwrap_or_default();
+            if actions.is_empty() {
+                if ruleset.is_none() {
+                    ruleset = Some(crate::user::get_push_rules(user_id).await?.global);
+                }
+                if !room_ctx_cache.contains_key(&room_id) {
+                    let pls = crate::room::get_power_levels(&room_id).await.ok();
+                    let members = crate::room::joined_member_count(&room_id)
+                        .await
+                        .unwrap_or(0);
+                    room_ctx_cache.insert(room_id.clone(), (pls, members));
+                }
+                if let (Some(rules), Some((Some(pls), members))) =
+                    (ruleset.as_ref(), room_ctx_cache.get(&room_id))
+                    && let Ok(evaluated) = crate::data::user::pusher::get_actions(
+                        user_id, rules, pls, &event, &room_id, *members,
+                    )
+                    .await
+                    && !evaluated.is_empty()
+                {
+                    actions = evaluated.to_vec();
+                }
+                if actions.is_empty() {
+                    actions.push(Action::Notify);
+                    if highlight {
+                        actions.push(Action::SetTweak(Tweak::Highlight(HighlightTweakValue::Yes)));
+                    }
+                }
+            }
+
+            let scope = thread_id.as_deref().map_or("main", EventId::as_str);
+            let read = diesel::sql_query(
+                "SELECT EXISTS (SELECT 1 FROM event_receipts \
+                 WHERE user_id = $1 AND room_id = $2 AND event_sn >= $3 \
+                 AND ty IN ('m.read', 'm.read.private') \
+                 AND COALESCE(json_data->>'thread_id', '') IN ('', $4)) AS seen",
+            )
+            .bind::<diesel::sql_types::Text, _>(user_id.as_str())
+            .bind::<diesel::sql_types::Text, _>(room_id.as_str())
+            .bind::<diesel::sql_types::BigInt, _>(event_sn)
+            .bind::<diesel::sql_types::Text, _>(scope)
+            .get_result::<SeenReceipt>(&mut crate::data::db())
+            .await
+            .map(|r| r.seen)
+            .unwrap_or(false);
+
+            collected.push((
+                event_sn,
+                Notification {
+                    actions,
+                    event,
+                    profile_tag: (!profile_tag.is_empty()).then_some(profile_tag),
+                    read,
+                    room_id,
+                    ts: pdu.origin_server_ts,
+                },
+            ));
+            if collected.len() > limit {
+                break;
+            }
+        }
+        if exhausted {
+            break;
+        }
+    }
+
+    let has_more = collected.len() > limit;
+    if has_more {
+        collected.truncate(limit);
+    }
+    let next_token = if has_more {
+        collected.last().map(|(sn, _)| sn.to_string())
+    } else {
+        None
+    };
+    let notifications = collected.into_iter().map(|(_, n)| n).collect();
+    json_ok(NotificationsResBody {
+        next_token,
+        notifications,
+    })
 }
