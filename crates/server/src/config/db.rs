@@ -90,7 +90,7 @@ fn default_db_url() -> String {
 }
 
 fn default_db_pool_size() -> u32 {
-    10
+    24
 }
 fn default_tcp_timeout() -> u64 {
     10_000
