@@ -10,11 +10,15 @@ mod federation;
 mod media;
 mod policy;
 
+use std::net::IpAddr;
+use std::time::Duration;
+
 use bytes::Bytes;
 use salvo::http::StatusCode;
-use salvo::http::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderValue};
+use salvo::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HeaderValue};
 use salvo::prelude::*;
 use salvo::serve_static::StaticDir;
+use subtle::ConstantTimeEq;
 
 use crate::core::MatrixError;
 use crate::core::client::discovery::client::{AuthenticationInfo, ClientResBody, HomeServerInfo};
@@ -28,6 +32,7 @@ const DEFAULT_HOME_PAGE_CONTENT_TYPE: &str = "text/html; charset=utf-8";
 const DEFAULT_HOME_PAGE_BODY: &str = "Palpo works";
 const HEALTH_CHECK_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
 const HEALTH_CHECK_BODY: &str = "ok";
+const PROMETHEUS_METRICS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 
 // Cache-Control for the federation/client discovery documents. Peers cache the
 // well-known per this header; with no header they default to 24h (per the
@@ -83,6 +88,7 @@ pub fn root() -> Router {
         .push(Router::with_path("healthz").get(health))
         .push(Router::with_path("ready").get(ready))
         .push(Router::with_path("diagnostics").get(diagnostics))
+        .push(Router::with_path("metrics").get(metrics))
         .push(Router::with_path("{*path}").get(StaticDir::new("./static")))
 }
 
@@ -164,11 +170,170 @@ async fn ready(res: &mut Response) {
     res.render(Json(readiness));
 }
 
-#[handler]
-async fn diagnostics(res: &mut Response) {
+fn is_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
+fn parse_forwarded_for_token(raw: &str) -> Option<IpAddr> {
+    let trimmed = raw.trim().trim_matches('"');
+    if let Some(bracketed) = trimmed.strip_prefix('[') {
+        let (host, _) = bracketed.split_once(']')?;
+        host.parse::<IpAddr>().ok()
+    } else if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        Some(ip)
+    } else if let Ok(sock) = trimmed.parse::<std::net::SocketAddrV4>() {
+        Some(IpAddr::V4(*sock.ip()))
+    } else {
+        None
+    }
+}
+
+fn forwarded_ips_are_all_loopback(req: &Request) -> bool {
+    for value in req.headers().get_all("x-forwarded-for") {
+        let Ok(raw) = value.to_str() else {
+            return false;
+        };
+        for hop in raw.split(',') {
+            let trimmed = hop.trim();
+            if trimmed.is_empty() {
+                return false;
+            }
+            let Ok(ip) = trimmed.parse::<IpAddr>() else {
+                return false;
+            };
+            if !is_loopback_ip(ip) {
+                return false;
+            }
+        }
+    }
+
+    for value in req.headers().get_all("x-real-ip") {
+        let Ok(raw) = value.to_str() else {
+            return false;
+        };
+        let Ok(ip) = raw.trim().parse::<IpAddr>() else {
+            return false;
+        };
+        if !is_loopback_ip(ip) {
+            return false;
+        }
+    }
+
+    for value in req.headers().get_all("forwarded") {
+        let Ok(raw) = value.to_str() else {
+            return false;
+        };
+        for element in raw.split(',') {
+            for param in element.split(';') {
+                let Some((key, val)) = param.trim().split_once('=') else {
+                    continue;
+                };
+                if key.trim().eq_ignore_ascii_case("for") {
+                    let Some(ip) = parse_forwarded_for_token(val) else {
+                        return false;
+                    };
+                    if !is_loopback_ip(ip) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
+    true
+}
+
+fn extract_bearer_token(req: &Request) -> Option<&str> {
+    let header = req.headers().get(AUTHORIZATION)?.to_str().ok()?.trim();
+    let (scheme, rest) = header.split_once(char::is_whitespace)?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = rest.trim();
+    (!token.is_empty()).then_some(token)
+}
+
+pub(crate) async fn ensure_ops_endpoint_authorized(req: &Request) -> bool {
+    if let Some(token) = extract_bearer_token(req) {
+        if let Some(conf) = config::CONFIG.get()
+            && let Some(mas_secret) = conf.admin.mas_secret.as_ref().filter(|s| !s.is_empty())
+        {
+            let token_bytes = token.as_bytes();
+            let secret_bytes = mas_secret.as_bytes();
+            let matches: bool =
+                token_bytes.len() == secret_bytes.len() && token_bytes.ct_eq(secret_bytes).into();
+            if matches {
+                return true;
+            }
+        }
+
+        if crate::data::DIESEL_POOL.get().is_some()
+            && let Ok(Some(auth)) =
+                crate::data::user::authenticate_token(token, Duration::ZERO).await
+            && auth.user.is_local
+            && auth.user.is_admin
+            && !auth.user.is_deactivated()
+            && !auth.user.is_locked()
+            && !auth.user.is_suspended()
+        {
+            return true;
+        }
+    }
+
+    match req.remote_addr() {
+        salvo::conn::SocketAddr::IPv4(addr) => {
+            is_loopback_ip(IpAddr::V4(*addr.ip())) && forwarded_ips_are_all_loopback(req)
+        }
+        salvo::conn::SocketAddr::IPv6(addr) => {
+            is_loopback_ip(IpAddr::V6(*addr.ip())) && forwarded_ips_are_all_loopback(req)
+        }
+        salvo::conn::SocketAddr::Unknown => forwarded_ips_are_all_loopback(req),
+        #[cfg(unix)]
+        salvo::conn::SocketAddr::Unix(_) => forwarded_ips_are_all_loopback(req),
+        _ => false,
+    }
+}
+
+fn render_ops_forbidden(res: &mut Response) {
+    res.status_code(StatusCode::FORBIDDEN);
     res.headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res.render(Json(serde_json::json!({
+        "errcode": "M_FORBIDDEN",
+        "error": "Operational endpoint requires loopback or administrator authentication"
+    })));
+}
+
+#[handler]
+async fn diagnostics(req: &mut Request, res: &mut Response) {
+    res.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if !ensure_ops_endpoint_authorized(req).await {
+        render_ops_forbidden(res);
+        return;
+    }
     res.render(Json(crate::observability::check().await));
+}
+
+#[handler]
+async fn metrics(req: &mut Request, res: &mut Response) {
+    res.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if !ensure_ops_endpoint_authorized(req).await {
+        render_ops_forbidden(res);
+        return;
+    }
+    res.status_code(StatusCode::OK);
+    res.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static(PROMETHEUS_METRICS_CONTENT_TYPE),
+    );
+    let _ = res.write_body(crate::observability::prometheus_metrics().await);
 }
 
 async fn fetch_remote_home_page(url: &str) -> Option<(Bytes, String)> {

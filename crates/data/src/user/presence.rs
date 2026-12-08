@@ -94,13 +94,19 @@ pub async fn last_presence(user_id: &UserId) -> DataResult<PresenceEvent> {
         .ok_or_else(|| MatrixError::not_found("No presence data found for user").into())
 }
 
-/// Returns the user's current presence, or `None` when they have no presence row.
-pub async fn maybe_last_presence(user_id: &UserId) -> DataResult<Option<PresenceEvent>> {
-    let presence = user_presences::table
+/// Returns the raw presence row for `user_id`, if one exists.
+pub async fn get_presence(user_id: &UserId) -> DataResult<Option<DbPresence>> {
+    user_presences::table
         .filter(user_presences::user_id.eq(user_id))
         .first::<DbPresence>(&mut crate::db())
         .await
-        .optional()?;
+        .optional()
+        .map_err(Into::into)
+}
+
+/// Returns the user's current presence, or `None` when they have no presence row.
+pub async fn maybe_last_presence(user_id: &UserId) -> DataResult<Option<PresenceEvent>> {
+    let presence = get_presence(user_id).await?;
     if let Some(data) = presence {
         Ok(Some(data.to_presence_event(user_id).await?))
     } else {
@@ -353,6 +359,118 @@ pub async fn presence_sns_between(
         .load(&mut crate::db())
         .await
         .map_err(Into::into)
+}
+
+#[derive(Debug, Clone)]
+pub struct ExpiredPresenceUpdate {
+    pub user_id: OwnedUserId,
+    pub state: PresenceState,
+    pub status_msg: Option<String>,
+    pub last_active_ago_ms: u64,
+}
+
+/// Transition active presence rows whose `COALESCE(last_active_at, updated_at)` has
+/// exceeded `idle_timeout_ms` (`online` -> `unavailable`) or `offline_timeout_ms`
+/// (`online`/`unavailable` -> `offline`) under `lock_presence_stream`.
+pub async fn expire_stale_presences(
+    now: UnixMillis,
+    idle_timeout_ms: u64,
+    offline_timeout_ms: u64,
+    local_server: &ServerName,
+    timeout_remote_users: bool,
+) -> DataResult<Vec<ExpiredPresenceUpdate>> {
+    if idle_timeout_ms == 0 && offline_timeout_ms == 0 {
+        return Ok(Vec::new());
+    }
+
+    connect()
+        .transaction::<_, crate::DataError, _>(async |conn| {
+            lock_presence_stream(conn).await?;
+            let cutoff = |timeout| {
+                now.0
+                    .checked_sub(timeout)
+                    .filter(|_| timeout > 0)
+                    .map(|value| i64::try_from(value).unwrap_or(i64::MAX))
+            };
+            let due = diesel::dsl::sql::<diesel::sql_types::Bool>(
+                "(COALESCE(last_active_at, updated_at) <= ",
+            )
+            .bind::<diesel::sql_types::Nullable<diesel::sql_types::BigInt>, _>(cutoff(
+                offline_timeout_ms,
+            ))
+            .sql(" OR (state = 'online' AND COALESCE(last_active_at, updated_at) <= ")
+            .bind::<diesel::sql_types::Nullable<diesel::sql_types::BigInt>, _>(cutoff(
+                idle_timeout_ms,
+            ))
+            .sql("))");
+            let mut query = user_presences::table
+                .filter(user_presences::state.eq_any(["online", "unavailable"]))
+                .filter(due)
+                .into_boxed();
+            if !timeout_remote_users {
+                query = query.filter(
+                    diesel::dsl::sql::<diesel::sql_types::Bool>(
+                        "substr(user_id, strpos(user_id, ':') + 1) = ",
+                    )
+                    .bind::<diesel::sql_types::Text, _>(local_server.as_str()),
+                );
+            }
+            let candidates = query
+                .order((user_presences::updated_at.asc(), user_presences::id.asc()))
+                .limit(500)
+                .load::<DbPresence>(conn)
+                .await?;
+
+            let mut changed = Vec::new();
+            for row in candidates {
+                let activity_at = row.last_active_at.unwrap_or(row.updated_at);
+                let elapsed_ms = now.0.saturating_sub(activity_at.0);
+                let current_state = row.state.as_deref().unwrap_or_default();
+
+                let target_state = if offline_timeout_ms > 0
+                    && elapsed_ms >= offline_timeout_ms
+                    && current_state != "offline"
+                {
+                    Some(PresenceState::Offline)
+                } else if idle_timeout_ms > 0
+                    && elapsed_ms >= idle_timeout_ms
+                    && current_state == "online"
+                {
+                    Some(PresenceState::Unavailable)
+                } else {
+                    None
+                };
+
+                let Some(new_state) = target_state else {
+                    continue;
+                };
+
+                let occur_sn =
+                    diesel::dsl::sql::<diesel::sql_types::BigInt>("SELECT nextval('occur_sn_seq')")
+                        .get_result::<i64>(conn)
+                        .await?;
+
+                diesel::update(user_presences::table.filter(user_presences::id.eq(row.id)))
+                    .set((
+                        user_presences::state.eq(Some(new_state.to_string())),
+                        user_presences::currently_active.eq(Some(false)),
+                        user_presences::last_active_at.eq(Some(activity_at)),
+                        user_presences::occur_sn.eq(occur_sn),
+                        user_presences::updated_at.eq(now),
+                    ))
+                    .execute(conn)
+                    .await?;
+
+                changed.push(ExpiredPresenceUpdate {
+                    user_id: row.user_id,
+                    state: new_state,
+                    status_msg: row.status_msg,
+                    last_active_ago_ms: elapsed_ms,
+                });
+            }
+            Ok(changed)
+        })
+        .await
 }
 
 // Unset online/unavailable presence to offline on startup

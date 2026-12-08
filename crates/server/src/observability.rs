@@ -1,4 +1,5 @@
 //! Process-local bounded diagnostics, separate from cheap readiness probes.
+use std::fmt::Write as _;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -378,6 +379,7 @@ mod tests;
 pub struct Diagnostics {
     pub readiness: crate::readiness::Readiness,
     pub worker: WorkerSnapshot,
+    pub supervised_workers: Vec<crate::supervisor::SupervisedWorkerSnapshot>,
     pub queue: QueueReport,
     pub query_pool_wait: WaitSnapshot,
     pub coordination_pool_wait: WaitSnapshot,
@@ -396,6 +398,7 @@ pub async fn check() -> Diagnostics {
     Diagnostics {
         readiness,
         worker: worker_snapshot(),
+        supervised_workers: crate::supervisor::snapshots(),
         queue,
         query_pool_wait: data::telemetry::QUERY_POOL_WAIT.snapshot(),
         coordination_pool_wait: data::telemetry::COORDINATION_POOL_WAIT.snapshot(),
@@ -412,4 +415,271 @@ pub async fn check() -> Diagnostics {
         latency_bucket_upper_us: data::telemetry::LATENCY_BUCKET_UPPER_US,
         federation_deadline_exceeded: AtomicU64::load(&FEDERATION_DEADLINES, Ordering::Relaxed),
     }
+}
+
+fn escape_prometheus_label(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Render bounded process-local diagnostics in Prometheus text exposition format.
+pub async fn prometheus_metrics() -> String {
+    let diag = check().await;
+    let mut out = String::with_capacity(2048);
+
+    let bool_gauge = |flag: bool| u8::from(flag);
+
+    let _ = writeln!(
+        out,
+        "# HELP palpo_ready Overall homeserver readiness status (1 = ready, 0 = not ready)."
+    );
+    let _ = writeln!(out, "# TYPE palpo_ready gauge");
+    let _ = writeln!(out, "palpo_ready {}", bool_gauge(diag.readiness.ready));
+
+    let _ = writeln!(
+        out,
+        "# HELP palpo_startup_complete Whether startup initialization has completed."
+    );
+    let _ = writeln!(out, "# TYPE palpo_startup_complete gauge");
+    let _ = writeln!(
+        out,
+        "palpo_startup_complete {}",
+        bool_gauge(diag.readiness.startup_complete)
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP palpo_shutting_down Whether graceful shutdown is in progress."
+    );
+    let _ = writeln!(out, "# TYPE palpo_shutting_down gauge");
+    let _ = writeln!(
+        out,
+        "palpo_shutting_down {}",
+        bool_gauge(diag.readiness.shutting_down)
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP palpo_database_ready Whether the bounded PostgreSQL readiness probe succeeded."
+    );
+    let _ = writeln!(out, "# TYPE palpo_database_ready gauge");
+    let _ = writeln!(
+        out,
+        "palpo_database_ready {}",
+        bool_gauge(diag.readiness.database == crate::readiness::DatabaseProbe::Ready)
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP palpo_outbound_worker_running Whether the durable outbound sender worker is running."
+    );
+    let _ = writeln!(out, "# TYPE palpo_outbound_worker_running gauge");
+    let _ = writeln!(
+        out,
+        "palpo_outbound_worker_running {}",
+        bool_gauge(diag.readiness.outbound_worker.running)
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP palpo_outbound_worker_ready Whether the durable outbound sender worker completed startup recovery."
+    );
+    let _ = writeln!(out, "# TYPE palpo_outbound_worker_ready gauge");
+    let _ = writeln!(
+        out,
+        "palpo_outbound_worker_ready {}",
+        bool_gauge(diag.readiness.outbound_worker.ready)
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP palpo_outbound_worker_restarts_total Total restarts of the durable outbound sender worker."
+    );
+    let _ = writeln!(out, "# TYPE palpo_outbound_worker_restarts_total counter");
+    let _ = writeln!(
+        out,
+        "palpo_outbound_worker_restarts_total {}",
+        diag.readiness.outbound_worker.restart_count
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP palpo_supervised_workers_healthy Whether all started supervised background workers are healthy."
+    );
+    let _ = writeln!(out, "# TYPE palpo_supervised_workers_healthy gauge");
+    let _ = writeln!(
+        out,
+        "palpo_supervised_workers_healthy {}",
+        bool_gauge(diag.readiness.supervised_workers_healthy)
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP palpo_db_pool_connections PostgreSQL connection pool state by pool and connection state."
+    );
+    let _ = writeln!(out, "# TYPE palpo_db_pool_connections gauge");
+    if let Some(pools) = &diag.readiness.database_pools {
+        for (pool_name, status) in [
+            ("query", &pools.query),
+            ("coordination", &pools.coordination),
+        ] {
+            let _ = writeln!(
+                out,
+                "palpo_db_pool_connections{{pool=\"{pool_name}\",state=\"max\"}} {}",
+                status.max_size
+            );
+            let _ = writeln!(
+                out,
+                "palpo_db_pool_connections{{pool=\"{pool_name}\",state=\"size\"}} {}",
+                status.size
+            );
+            let _ = writeln!(
+                out,
+                "palpo_db_pool_connections{{pool=\"{pool_name}\",state=\"available\"}} {}",
+                status.available
+            );
+            let _ = writeln!(
+                out,
+                "palpo_db_pool_connections{{pool=\"{pool_name}\",state=\"waiting\"}} {}",
+                status.waiting
+            );
+        }
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP palpo_outbound_queue_rows Durable outgoing_requests row counts by state."
+    );
+    let _ = writeln!(out, "# TYPE palpo_outbound_queue_rows gauge");
+    if let Some(queue) = &diag.queue.snapshot {
+        for (state, count) in [
+            ("total", queue.total_rows),
+            ("queued", queue.queued_rows),
+            ("claimed", queue.claimed_rows),
+            ("retry_marked", queue.retry_marked_rows),
+            ("unknown_age", queue.unknown_age_rows),
+            ("future_timestamp", queue.future_timestamp_rows),
+        ] {
+            let _ = writeln!(
+                out,
+                "palpo_outbound_queue_rows{{state=\"{state}\"}} {count}"
+            );
+        }
+        if let Some(oldest_ms) = queue.oldest_known_age_ms {
+            let _ = writeln!(
+                out,
+                "# HELP palpo_outbound_queue_oldest_age_ms Age in milliseconds of the oldest queued request."
+            );
+            let _ = writeln!(out, "# TYPE palpo_outbound_queue_oldest_age_ms gauge");
+            let _ = writeln!(out, "palpo_outbound_queue_oldest_age_ms {oldest_ms}");
+        }
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP palpo_outbound_active_attempts In-flight outbound delivery attempts by destination kind."
+    );
+    let _ = writeln!(out, "# TYPE palpo_outbound_active_attempts gauge");
+    for send in &diag.outbound {
+        let _ = writeln!(
+            out,
+            "palpo_outbound_active_attempts{{kind=\"{}\"}} {}",
+            send.kind, send.active_attempts
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP palpo_outbound_outcomes_total Total outbound delivery outcomes by destination kind and outcome."
+    );
+    let _ = writeln!(out, "# TYPE palpo_outbound_outcomes_total counter");
+    for send in &diag.outbound {
+        for (idx, outcome) in diag.outcome_names.iter().enumerate() {
+            let _ = writeln!(
+                out,
+                "palpo_outbound_outcomes_total{{kind=\"{}\",outcome=\"{outcome}\"}} {}",
+                send.kind, send.outcome_counts[idx]
+            );
+        }
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP palpo_federation_deadline_exceeded_total Total federation requests that exceeded their deadline."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE palpo_federation_deadline_exceeded_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "palpo_federation_deadline_exceeded_total {}",
+        diag.federation_deadline_exceeded
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP palpo_supervised_worker_running Whether a supervised background worker is running."
+    );
+    let _ = writeln!(out, "# TYPE palpo_supervised_worker_running gauge");
+    for worker in &diag.supervised_workers {
+        let label = escape_prometheus_label(&worker.name);
+        let _ = writeln!(
+            out,
+            "palpo_supervised_worker_running{{worker=\"{label}\"}} {}",
+            bool_gauge(worker.running)
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP palpo_supervised_worker_degraded Whether a supervised background worker is in a crash-loop degraded state."
+    );
+    let _ = writeln!(out, "# TYPE palpo_supervised_worker_degraded gauge");
+    for worker in &diag.supervised_workers {
+        let label = escape_prometheus_label(&worker.name);
+        let _ = writeln!(
+            out,
+            "palpo_supervised_worker_degraded{{worker=\"{label}\"}} {}",
+            bool_gauge(worker.degraded)
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP palpo_supervised_worker_panics_total Total caught panics for each supervised background worker."
+    );
+    let _ = writeln!(out, "# TYPE palpo_supervised_worker_panics_total counter");
+    for worker in &diag.supervised_workers {
+        let label = escape_prometheus_label(&worker.name);
+        let _ = writeln!(
+            out,
+            "palpo_supervised_worker_panics_total{{worker=\"{label}\"}} {}",
+            worker.panic_count
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP palpo_supervised_worker_restarts_total Total panic-triggered restarts for each supervised background worker."
+    );
+    let _ = writeln!(out, "# TYPE palpo_supervised_worker_restarts_total counter");
+    for worker in &diag.supervised_workers {
+        let label = escape_prometheus_label(&worker.name);
+        let _ = writeln!(
+            out,
+            "palpo_supervised_worker_restarts_total{{worker=\"{label}\"}} {}",
+            worker.restart_count
+        );
+    }
+
+    out
 }

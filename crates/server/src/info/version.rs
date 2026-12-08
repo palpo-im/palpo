@@ -7,7 +7,7 @@
 
 use std::sync::OnceLock;
 
-static BRANDING: &str = "Tuwunel";
+static BRANDING: &str = "Palpo";
 static SEMANTIC: &str = env!("CARGO_PKG_VERSION");
 crate::macros::git_commit! {}
 crate::macros::git_semantic! {}

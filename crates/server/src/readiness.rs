@@ -60,6 +60,7 @@ pub struct Readiness {
     pub shutting_down: bool,
     pub database: DatabaseProbe,
     pub outbound_worker: OutboundWorker,
+    pub supervised_workers_healthy: bool,
     pub database_pools: Option<DatabasePools>,
 }
 
@@ -69,7 +70,8 @@ impl Readiness {
             && !self.shutting_down
             && self.database == DatabaseProbe::Ready
             && self.outbound_worker.running
-            && self.outbound_worker.ready;
+            && self.outbound_worker.ready
+            && self.supervised_workers_healthy;
     }
 }
 
@@ -122,6 +124,7 @@ pub async fn check() -> Readiness {
             ready: sending::guard::is_ready(),
             restart_count: sending::guard::restart_count(),
         },
+        supervised_workers_healthy: crate::supervisor::all_healthy(),
         database_pools,
     };
     status.evaluate();
@@ -159,6 +162,7 @@ mod tests {
                 ready: true,
                 restart_count: 0,
             },
+            supervised_workers_healthy: true,
             database_pools: None,
         };
         status.evaluate();
@@ -174,13 +178,14 @@ mod tests {
             unhealthy.evaluate();
             assert!(!unhealthy.ready);
         }
-        for field in 0..4 {
+        for field in 0..5 {
             let mut unhealthy = status.clone();
             match field {
                 0 => unhealthy.startup_complete = false,
                 1 => unhealthy.shutting_down = true,
                 2 => unhealthy.outbound_worker.running = false,
-                _ => unhealthy.outbound_worker.ready = false,
+                3 => unhealthy.outbound_worker.ready = false,
+                _ => unhealthy.supervised_workers_healthy = false,
             }
             unhealthy.evaluate();
             assert!(!unhealthy.ready);

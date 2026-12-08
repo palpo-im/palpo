@@ -1,8 +1,9 @@
 use std::collections::HashSet;
-use std::sync::OnceLock;
+use std::sync::{LazyLock, Mutex, OnceLock};
 
 use diesel::prelude::*;
 use horme::{OptionalExtension as _, RunQueryDsl};
+use lru_cache::LruCache;
 use serde::de::DeserializeOwned;
 
 use crate::appservice::RegistrationInfo;
@@ -30,8 +31,8 @@ use crate::data::diesel_exists;
 use crate::data::room::{DbRoomCurrent, NewDbRoom};
 use crate::data::schema::*;
 use crate::{
-    APPSERVICE_IN_ROOM_CACHE, AppError, AppResult, IsRemoteOrLocal, RoomMutexGuard, RoomMutexMap,
-    SnPduEvent, config, data, membership, room, utils,
+    AppError, AppResult, IsRemoteOrLocal, RoomMutexGuard, RoomMutexMap, SnPduEvent, config, data,
+    membership, room, utils,
 };
 
 pub mod alias;
@@ -261,51 +262,73 @@ pub async fn get_our_real_users(room_id: &RoomId) -> AppResult<Vec<OwnedUserId>>
         .map_err(Into::into)
 }
 
+const APPSERVICE_IN_ROOM_CACHE_CAPACITY: usize = 8192;
+
+#[derive(Clone, Copy, Debug)]
+struct CachedAppserviceMembership {
+    state_frame_id: i64,
+    in_room: bool,
+}
+
+static FRAME_APPSERVICE_IN_ROOM_CACHE: LazyLock<
+    Mutex<LruCache<(OwnedRoomId, String), CachedAppserviceMembership>>,
+> = LazyLock::new(|| Mutex::new(LruCache::new(APPSERVICE_IN_ROOM_CACHE_CAPACITY)));
+
 pub async fn appservice_in_room(
     room_id: &RoomId,
     appservice: &RegistrationInfo,
 ) -> AppResult<bool> {
-    let maybe = APPSERVICE_IN_ROOM_CACHE
-        .read()
-        .unwrap()
-        .get(room_id)
-        .and_then(|map| map.get(&appservice.registration.id))
-        .copied();
-
-    if let Some(b) = maybe {
-        Ok(b)
-    } else {
-        let bridge_user_id = UserId::parse_with_server_name(
-            appservice.registration.sender_localpart.as_str(),
-            &config::get().server_name,
-        )
-        .ok();
-
-        let bridge_user_joined = match bridge_user_id.as_ref() {
-            Some(id) => user::is_joined(id, room_id).await.unwrap_or(false),
-            None => false,
-        };
-
-        let in_room = bridge_user_joined || {
-            let user_ids = room_users::table
-                .filter(room_users::room_id.eq(room_id))
-                .select(room_users::user_id)
-                .load::<String>(&mut crate::data::db())
-                .await?;
-            user_ids
-                .iter()
-                .any(|user_id| appservice.users.is_match(user_id.as_str()))
-        };
-
-        APPSERVICE_IN_ROOM_CACHE
-            .write()
-            .unwrap()
-            .entry(room_id.to_owned())
-            .or_default()
-            .insert(appservice.registration.id.clone(), in_room);
-
-        Ok(in_room)
+    let current_frame_id = get_current_frame_id(room_id).await?;
+    if let Some(frame_id) = current_frame_id {
+        let cached = FRAME_APPSERVICE_IN_ROOM_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&(room_id.to_owned(), appservice.registration.id.clone()))
+            .copied();
+        if let Some(entry) = cached
+            && entry.state_frame_id == frame_id
+        {
+            return Ok(entry.in_room);
+        }
     }
+
+    let bridge_user_id = UserId::parse_with_server_name(
+        appservice.registration.sender_localpart.as_str(),
+        &config::get().server_name,
+    )
+    .ok();
+
+    let bridge_user_joined = match bridge_user_id.as_ref() {
+        Some(id) => user::is_joined(id, room_id).await.unwrap_or(false),
+        None => false,
+    };
+
+    let in_room = bridge_user_joined || {
+        let user_ids = room_users::table
+            .filter(room_users::room_id.eq(room_id))
+            .filter(room_users::membership.eq("join"))
+            .select(room_users::user_id)
+            .load::<String>(&mut crate::data::db())
+            .await?;
+        user_ids
+            .iter()
+            .any(|user_id| appservice.users.is_match(user_id.as_str()))
+    };
+
+    if let Some(frame_id) = current_frame_id {
+        FRAME_APPSERVICE_IN_ROOM_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                (room_id.to_owned(), appservice.registration.id.clone()),
+                CachedAppserviceMembership {
+                    state_frame_id: frame_id,
+                    in_room,
+                },
+            );
+    }
+
+    Ok(in_room)
 }
 pub async fn is_room_exists(room_id: &RoomId) -> AppResult<bool> {
     diesel_exists!(
