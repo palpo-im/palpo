@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::core::serde::default_false;
 
 fn default_db_pool_size() -> u32 {
-    10
+    24
 }
 fn default_tcp_timeout() -> u64 {
     10000
