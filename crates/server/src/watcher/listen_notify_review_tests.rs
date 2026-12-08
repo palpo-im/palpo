@@ -94,7 +94,7 @@ async fn run_review() {
              INNER JOIN pg_namespace n ON n.oid = c.relnamespace
              WHERE n.nspname = 'public'
                AND NOT t.tgisinternal
-               AND t.tgname = 'palpo_sync_wakeup_notify'",
+               AND t.tgname = 'palpo_sync_wakeup_update'",
         )
         .load(&mut crate::data::db())
         .await
@@ -110,10 +110,11 @@ async fn run_review() {
         .collect();
     assert_eq!(query_triggers().await, expected_tables);
 
-    let down_sql =
-        include_str!("../../../data/migrations/2026-12-08-000001_sync_wakeup_notify/down.sql");
+    let down_sql = include_str!(
+        "../../../data/migrations/2026-12-08-000004_sync_wakeup_changed_rows/down.sql"
+    );
     let up_sql =
-        include_str!("../../../data/migrations/2026-12-08-000001_sync_wakeup_notify/up.sql");
+        include_str!("../../../data/migrations/2026-12-08-000004_sync_wakeup_changed_rows/up.sql");
     crate::data::checkout()
         .await
         .unwrap()
@@ -131,6 +132,35 @@ async fn run_review() {
         .await
         .unwrap();
     assert_eq!(query_triggers().await, expected_tables);
+
+    // The marker and the empty UPDATE commit together. PostgreSQL delivers
+    // notifications in statement order, so the marker must be the first one.
+    let url = std::env::var("PALPO_TEST_DATABASE_URL").unwrap();
+    let mut observer = diesel_async::AsyncPgConnection::establish(&url)
+        .await
+        .unwrap();
+    observer
+        .batch_execute("LISTEN palpo_sync_wakeup")
+        .await
+        .unwrap();
+    crate::data::checkout()
+        .await
+        .unwrap()
+        .batch_execute(
+            "BEGIN; UPDATE room_typings SET timeout_at = 0 WHERE false;
+         SELECT pg_notify('palpo_sync_wakeup', 'empty-update-marker'); COMMIT;",
+        )
+        .await
+        .unwrap();
+    {
+        let mut notifications = std::pin::pin!(observer.notifications_stream());
+        let first = tokio::time::timeout(Duration::from_secs(3), notifications.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.payload, "empty-update-marker");
+    }
 
     // Start the background LISTEN task and verify it reports healthy promptly.
     ensure_listener_started();
