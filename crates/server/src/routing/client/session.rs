@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use base64::Engine as _;
 use cookie::time::Duration as CookieDuration;
@@ -237,6 +237,7 @@ async fn login(
             //     }
             // } else {
             let Ok(user) = data::user::get_user(&user_id).await else {
+                utils::hash::verify_dummy_password(password).await;
                 return Err(MatrixError::forbidden("User not found.", None).into());
             };
             if let Err(e) = user::verify_password(&user, password).await {
@@ -1198,11 +1199,14 @@ pub(crate) async fn rotate_refresh_token(
     now: u64,
 ) -> AppResult<(OwnedUserId, u64)> {
     use horme::OptionalExtension as _;
+    let old_candidates = data::user::secret_token_lookup_candidates(old);
+    let hashed_access = data::user::hash_secret_token(access);
+    let hashed_refresh = data::user::hash_secret_token(refresh);
     data::connect()
         .transaction::<_, AppError, _>(async |conn| {
             // Discover the owner without locking a credential ahead of its device.
             let candidate = user_refresh_tokens::table
-                .filter(user_refresh_tokens::token.eq(old))
+                .filter(user_refresh_tokens::token.eq_any(&old_candidates))
                 .first::<data::user::DbRefreshToken>(conn)
                 .await
                 .optional()?
@@ -1227,7 +1231,7 @@ pub(crate) async fn rotate_refresh_token(
             // we waited for the device. Re-read and validate under the locks.
             let row = user_refresh_tokens::table
                 .find(candidate.id)
-                .filter(user_refresh_tokens::token.eq(old))
+                .filter(user_refresh_tokens::token.eq_any(&old_candidates))
                 .filter(user_refresh_tokens::user_id.eq(&candidate.user_id))
                 .filter(user_refresh_tokens::device_id.eq(&candidate.device_id))
                 .for_update()
@@ -1253,7 +1257,7 @@ pub(crate) async fn rotate_refresh_token(
             data::user::invalidate_user(&row.user_id);
             diesel::update(user_refresh_tokens::table.find(row.id))
                 .set((
-                    user_refresh_tokens::token.eq(refresh),
+                    user_refresh_tokens::token.eq(&hashed_refresh),
                     user_refresh_tokens::expires_at.eq(refresh_expires as i64),
                 ))
                 .execute(conn)
@@ -1264,7 +1268,7 @@ pub(crate) async fn rotate_refresh_token(
                     .filter(user_access_tokens::device_id.eq(&row.device_id)),
             )
             .set((
-                user_access_tokens::token.eq(access),
+                user_access_tokens::token.eq(&hashed_access),
                 user_access_tokens::refresh_token_id.eq(Some(row.id)),
                 user_access_tokens::expires_at.eq(Some(UnixMillis(expires))),
             ))
@@ -1305,19 +1309,147 @@ fn sso_action(req: &Request) -> Result<SsoAction, MatrixError> {
     }
 }
 
-struct DelegatedSsoSession {
-    client_redirect_url: String,
-    code_verifier: String,
-    created_at: Instant,
+const DELEGATED_SSO_SESSION_TYPE: &str = "delegated_sso";
+const DELEGATED_SSO_SESSION_USER_ID: &str = "@_delegated_sso";
+const DELEGATED_SSO_LOCK_KEY: i64 = 0x5041_4c50_4f53_534f;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct DelegatedSsoSessionPayload {
+    pub(crate) client_redirect_url: String,
+    pub(crate) code_verifier: String,
 }
 
-static DELEGATED_SSO_SESSIONS: LazyLock<Mutex<HashMap<String, DelegatedSsoSession>>> =
+struct InMemoryDelegatedSsoSession {
+    payload: DelegatedSsoSessionPayload,
+    expires_at_ms: i64,
+}
+
+// Fallback used only when `DIESEL_POOL` is uninitialized in pure unit tests.
+static DELEGATED_SSO_SESSIONS: LazyLock<Mutex<HashMap<String, InMemoryDelegatedSsoSession>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub(crate) async fn store_delegated_sso_session(
+    state: &str,
+    client_redirect_url: &str,
+    code_verifier: &str,
+    now_ms: i64,
+    ttl: Duration,
+) -> AppResult<()> {
+    let expires_at = now_ms.saturating_add(ttl.as_millis() as i64);
+    let payload = DelegatedSsoSessionPayload {
+        client_redirect_url: client_redirect_url.to_owned(),
+        code_verifier: code_verifier.to_owned(),
+    };
+
+    if crate::data::DIESEL_POOL.get().is_none() {
+        let mut sessions = DELEGATED_SSO_SESSIONS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        sessions.retain(|_, session| session.expires_at_ms > now_ms);
+        if sessions.len() >= DELEGATED_SSO_MAX_SESSIONS {
+            return Err(MatrixError::unknown("Too many pending SSO logins").into());
+        }
+        sessions.insert(
+            state.to_owned(),
+            InMemoryDelegatedSsoSession {
+                payload,
+                expires_at_ms: expires_at,
+            },
+        );
+        return Ok(());
+    }
+
+    let value = serde_json::to_value(&payload)
+        .map_err(|_| MatrixError::unknown("Failed to serialize SSO session"))?;
+    data::connect()
+        .transaction::<_, AppError, _>(async |conn| {
+            diesel::sql_query("SELECT pg_advisory_xact_lock($1)")
+                .bind::<diesel::sql_types::BigInt, _>(DELEGATED_SSO_LOCK_KEY)
+                .execute(conn)
+                .await?;
+            diesel::delete(
+                user_sessions::table
+                    .filter(user_sessions::session_type.eq(DELEGATED_SSO_SESSION_TYPE))
+                    .filter(user_sessions::expires_at.le(now_ms)),
+            )
+            .execute(conn)
+            .await?;
+            let active_count: i64 = user_sessions::table
+                .filter(user_sessions::session_type.eq(DELEGATED_SSO_SESSION_TYPE))
+                .count()
+                .get_result(conn)
+                .await?;
+            if active_count >= DELEGATED_SSO_MAX_SESSIONS as i64 {
+                return Err(MatrixError::unknown("Too many pending SSO logins").into());
+            }
+            diesel::insert_into(user_sessions::table)
+                .values((
+                    user_sessions::user_id.eq(DELEGATED_SSO_SESSION_USER_ID),
+                    user_sessions::session_id.eq(state),
+                    user_sessions::session_type.eq(DELEGATED_SSO_SESSION_TYPE),
+                    user_sessions::value.eq(value),
+                    user_sessions::expires_at.eq(expires_at),
+                    user_sessions::created_at.eq(now_ms),
+                ))
+                .execute(conn)
+                .await?;
+            Ok(())
+        })
+        .await
+}
+
+pub(crate) async fn take_delegated_sso_session(
+    state: &str,
+    now_ms: i64,
+) -> AppResult<DelegatedSsoSessionPayload> {
+    if crate::data::DIESEL_POOL.get().is_none() {
+        let mut sessions = DELEGATED_SSO_SESSIONS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = sessions
+            .remove(state)
+            .ok_or_else(|| MatrixError::forbidden("Unknown or used SSO state", None))?;
+        if entry.expires_at_ms <= now_ms {
+            return Err(MatrixError::forbidden("SSO session expired", None).into());
+        }
+        return Ok(entry.payload);
+    }
+
+    use horme::OptionalExtension as _;
+    let value = diesel::delete(
+        user_sessions::table
+            .filter(user_sessions::session_type.eq(DELEGATED_SSO_SESSION_TYPE))
+            .filter(user_sessions::session_id.eq(state))
+            .filter(user_sessions::expires_at.gt(now_ms)),
+    )
+    .returning(user_sessions::value)
+    .get_result::<serde_json::Value>(&mut data::db())
+    .await
+    .optional()?;
+
+    let Some(value) = value else {
+        let expired_removed = diesel::delete(
+            user_sessions::table
+                .filter(user_sessions::session_type.eq(DELEGATED_SSO_SESSION_TYPE))
+                .filter(user_sessions::session_id.eq(state))
+                .filter(user_sessions::expires_at.le(now_ms)),
+        )
+        .execute(&mut data::db())
+        .await?;
+        if expired_removed > 0 {
+            return Err(MatrixError::forbidden("SSO session expired", None).into());
+        }
+        return Err(MatrixError::forbidden("Unknown or used SSO state", None).into());
+    };
+
+    serde_json::from_value(value)
+        .map_err(|_| MatrixError::unknown("Corrupt delegated SSO session").into())
+}
 
 async fn build_sso_redirect_url(
     redirect_url: &str,
     action: SsoAction,
-) -> Result<(String, String), MatrixError> {
+) -> AppResult<(String, String)> {
     let conf = config::get();
     let da = conf
         .enabled_delegated_auth()
@@ -1337,10 +1469,7 @@ async fn build_sso_redirect_url(
     let client_redirect = url::Url::parse(redirect_url)
         .map_err(|e| MatrixError::invalid_param(format!("Invalid redirectUrl: {e}")))?;
     if !sso_redirect_allowed(&client_redirect, &da.sso_allowed_redirect_origins) {
-        return Err(MatrixError::forbidden(
-            "SSO redirectUrl is not allowed",
-            None,
-        ));
+        return Err(MatrixError::forbidden("SSO redirectUrl is not allowed", None).into());
     }
     url::Url::parse(callback_url)
         .map_err(|e| MatrixError::unknown(format!("Invalid sso_callback_url: {e}")))?;
@@ -1359,21 +1488,14 @@ async fn build_sso_redirect_url(
         action,
     )?;
 
-    let mut sessions = DELEGATED_SSO_SESSIONS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    sessions.retain(|_, session| session.created_at.elapsed() < DELEGATED_SSO_SESSION_TTL);
-    if sessions.len() >= DELEGATED_SSO_MAX_SESSIONS {
-        return Err(MatrixError::unknown("Too many pending SSO logins"));
-    }
-    sessions.insert(
-        state.clone(),
-        DelegatedSsoSession {
-            client_redirect_url: redirect_url.to_owned(),
-            code_verifier,
-            created_at: Instant::now(),
-        },
-    );
+    store_delegated_sso_session(
+        &state,
+        redirect_url,
+        &code_verifier,
+        UnixMillis::now().get() as i64,
+        DELEGATED_SSO_SESSION_TTL,
+    )
+    .await?;
     Ok((authorization_url, state))
 }
 
@@ -1436,14 +1558,7 @@ async fn delegated_sso_callback(req: &mut Request, res: &mut Response) -> AppRes
             .max_age(CookieDuration::ZERO)
             .build(),
     );
-    let session = DELEGATED_SSO_SESSIONS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(&state)
-        .ok_or_else(|| MatrixError::forbidden("Unknown or used SSO state", None))?;
-    if session.created_at.elapsed() >= DELEGATED_SSO_SESSION_TTL {
-        return Err(MatrixError::forbidden("SSO session expired", None).into());
-    }
+    let session = take_delegated_sso_session(&state, UnixMillis::now().get() as i64).await?;
     if let Some(error) = req.query::<String>("error") {
         return Err(
             MatrixError::forbidden(format!("SSO authorization failed: {error}"), None).into(),
@@ -1621,3 +1736,6 @@ async fn provider_url(
     ));
     Ok(())
 }
+
+#[cfg(test)]
+mod auth_ratelimit_security_review_tests;

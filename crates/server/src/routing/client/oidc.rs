@@ -2455,7 +2455,7 @@ async fn create_access_token_for_user(user: &DbUser, device_id: &str) -> AppResu
     let new_access_token = crate::data::user::NewDbAccessToken {
         user_id: user.id.clone(),
         device_id: parsed_device_id,
-        token: access_token.clone(),
+        token: crate::data::user::hash_secret_token(&access_token),
         puppets_user_id: None,
         last_validated: Some(UnixMillis::now()),
         refresh_token_id: None,
@@ -2778,7 +2778,10 @@ mod tests {
         );
         assert!(
             user_refresh_tokens::table
-                .filter(user_refresh_tokens::token.eq("refresh-old"))
+                .filter(
+                    user_refresh_tokens::token
+                        .eq(crate::data::user::hash_secret_token("refresh-old"))
+                )
                 .first::<crate::data::user::DbRefreshToken>(&mut crate::data::db())
                 .await
                 .is_ok()
@@ -2814,7 +2817,7 @@ mod tests {
                 .unwrap();
         assert_eq!(auth.expires_at, Some(UnixMillis(absolute)));
         let stored = user_refresh_tokens::table
-            .filter(user_refresh_tokens::token.eq(next))
+            .filter(user_refresh_tokens::token.eq(crate::data::user::hash_secret_token(next)))
             .first::<crate::data::user::DbRefreshToken>(&mut crate::data::db())
             .await
             .unwrap();
@@ -2901,7 +2904,11 @@ mod tests {
                     }
                 }).await.expect("refresh must block on the held device");
                 // Fails immediately with the old refresh-first locking order.
-                user_refresh_tokens::table.filter(user_refresh_tokens::token.eq("race-old"))
+                user_refresh_tokens::table
+                    .filter(
+                        user_refresh_tokens::token
+                            .eq(crate::data::user::hash_secret_token("race-old")),
+                    )
                     .for_update().no_wait()
                     .first::<crate::data::user::DbRefreshToken>(conn).await?;
                 diesel::delete(user_devices::table
@@ -2910,8 +2917,14 @@ mod tests {
                 diesel::delete(user_access_tokens::table
                     .filter(user_access_tokens::user_id.eq(&b.id))
                     .filter(user_access_tokens::device_id.eq(&race_device))).execute(conn).await?;
-                diesel::delete(user_refresh_tokens::table
-                    .filter(user_refresh_tokens::token.eq("race-old"))).execute(conn).await?;
+                diesel::delete(
+                    user_refresh_tokens::table.filter(
+                        user_refresh_tokens::token
+                            .eq(crate::data::user::hash_secret_token("race-old")),
+                    ),
+                )
+                .execute(conn)
+                .await?;
                 Ok(refresh)
             }).await.unwrap();
         let result = tokio::time::timeout(std::time::Duration::from_secs(4), refresh)

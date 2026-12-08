@@ -147,10 +147,18 @@ impl TryFrom<DbRegistration> for Registration {
     }
 }
 
-/// Insert a new appservice registration.
+/// Insert a new appservice registration, hashing `as_token` at rest while
+/// preserving `hs_token` intact for outbound homeserver-to-appservice requests.
 pub async fn insert_registration(registration: &DbRegistration) -> DataResult<()> {
+    let mut to_store = registration.clone();
+    if !to_store
+        .as_token
+        .starts_with(crate::user::SECRET_TOKEN_HASH_PREFIX)
+    {
+        to_store.as_token = crate::user::hash_secret_token(&to_store.as_token);
+    }
     diesel::insert_into(appservice_registrations::table)
-        .values(registration)
+        .values(&to_store)
         .execute(&mut crate::db())
         .await?;
     Ok(())

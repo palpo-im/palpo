@@ -41,7 +41,7 @@ impl NewDbRefreshToken {
         Self {
             user_id,
             device_id,
-            token,
+            token: super::access_token::hash_secret_token(&token),
             next_token_id: None,
             expires_at,
             ultimate_session_expires_at,
@@ -56,10 +56,11 @@ pub async fn get_refresh_token_expires_at(
     device_id: &DeviceId,
     token: &str,
 ) -> DataResult<Option<i64>> {
+    let candidates = super::access_token::secret_token_lookup_candidates(token);
     user_refresh_tokens::table
         .filter(user_refresh_tokens::user_id.eq(user_id))
         .filter(user_refresh_tokens::device_id.eq(device_id))
-        .filter(user_refresh_tokens::token.eq(token))
+        .filter(user_refresh_tokens::token.eq_any(&candidates))
         .filter(user_refresh_tokens::ultimate_session_expires_at.gt(UnixMillis::now().get() as i64))
         .select(user_refresh_tokens::expires_at)
         .first::<i64>(&mut crate::db())

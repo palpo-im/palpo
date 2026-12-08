@@ -2,10 +2,38 @@ use diesel::prelude::*;
 use horme::{OptionalExtension as _, RunQueryDsl};
 
 use crate::DataResult;
+use crate::core::UnixMillis;
 use crate::core::client::uiaa::UiaaInfo;
 use crate::core::identifiers::*;
 use crate::core::serde::{CanonicalJsonValue, JsonValue};
 use crate::schema::*;
+
+/// Default lifetime (30 minutes) for non-registration UIAA sessions.
+pub const UIAA_SESSION_TTL_MS: i64 = 30 * 60 * 1_000;
+const UIAA_META_KEY: &str = "palpo.uiaa_meta";
+const UIAA_PAYLOAD_KEY: &str = "palpo.uiaa_payload";
+const REGISTRATION_META_KEY: &str = "palpo.registration";
+
+fn now_ms() -> i64 {
+    UnixMillis::now().get() as i64
+}
+
+/// Prune expired non-registration UIAA sessions (`palpo.uiaa_meta.expires_at <= now`).
+/// Registration challenges (`palpo.registration`) manage their own fingerprint-scoped
+/// expiry and are never modified here.
+pub async fn prune_expired_sessions_at(now: i64) -> DataResult<usize> {
+    use diesel::sql_types::BigInt;
+    let deleted = diesel::sql_query(
+        "DELETE FROM user_uiaa_datas
+         WHERE (request_body IS NULL OR request_body->'palpo.registration' IS NULL)
+           AND jsonb_typeof(request_body->'palpo.uiaa_meta'->'expires_at') = 'number'
+           AND request_body->'palpo.uiaa_meta'->'expires_at' <= to_jsonb($1::bigint)",
+    )
+    .bind::<BigInt, _>(now)
+    .execute(&mut crate::db())
+    .await?;
+    Ok(deleted)
+}
 
 /// Upsert (when `uiaa_info` is `Some`) or delete (when `None`) the UIAA session
 /// row for a `(user, device, session)` triple.
@@ -15,24 +43,38 @@ pub async fn update_session(
     session: &str,
     uiaa_info: Option<&UiaaInfo>,
 ) -> DataResult<()> {
+    update_session_at(user_id, device_id, session, uiaa_info, now_ms()).await
+}
+
+pub async fn update_session_at(
+    user_id: &UserId,
+    device_id: &DeviceId,
+    session: &str,
+    uiaa_info: Option<&UiaaInfo>,
+    now: i64,
+) -> DataResult<()> {
+    prune_expired_sessions_at(now).await?;
     if let Some(uiaa_info) = uiaa_info {
         let uiaa_info = serde_json::to_value(uiaa_info)?;
-        diesel::insert_into(user_uiaa_datas::table)
-            .values((
-                user_uiaa_datas::user_id.eq(user_id),
-                user_uiaa_datas::device_id.eq(device_id),
-                user_uiaa_datas::session.eq(session),
-                user_uiaa_datas::uiaa_info.eq(&uiaa_info),
-            ))
-            .on_conflict((
-                user_uiaa_datas::user_id,
-                user_uiaa_datas::device_id,
-                user_uiaa_datas::session,
-            ))
-            .do_update()
-            .set(user_uiaa_datas::uiaa_info.eq(&uiaa_info))
-            .execute(&mut crate::db())
-            .await?;
+        let default_meta = serde_json::json!({
+            UIAA_META_KEY: { "expires_at": now.saturating_add(UIAA_SESSION_TTL_MS) }
+        });
+        use diesel::sql_types::{Json, Jsonb, Text};
+        diesel::sql_query(
+            "INSERT INTO user_uiaa_datas (user_id, device_id, session, uiaa_info, request_body)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (user_id, device_id, session)
+             DO UPDATE SET
+                 uiaa_info = EXCLUDED.uiaa_info,
+                 request_body = COALESCE(user_uiaa_datas.request_body, EXCLUDED.request_body)",
+        )
+        .bind::<Text, _>(user_id.as_str())
+        .bind::<Text, _>(device_id.as_str())
+        .bind::<Text, _>(session)
+        .bind::<Json, _>(&uiaa_info)
+        .bind::<Jsonb, _>(&default_meta)
+        .execute(&mut crate::db())
+        .await?;
     } else {
         diesel::delete(
             user_uiaa_datas::table
@@ -52,6 +94,16 @@ pub async fn get_session(
     device_id: &DeviceId,
     session: &str,
 ) -> DataResult<UiaaInfo> {
+    get_session_at(user_id, device_id, session, now_ms()).await
+}
+
+pub async fn get_session_at(
+    user_id: &UserId,
+    device_id: &DeviceId,
+    session: &str,
+    now: i64,
+) -> DataResult<UiaaInfo> {
+    prune_expired_sessions_at(now).await?;
     let uiaa_info = user_uiaa_datas::table
         .filter(user_uiaa_datas::user_id.eq(user_id))
         .filter(user_uiaa_datas::device_id.eq(device_id))
@@ -69,14 +121,41 @@ pub async fn set_uiaa_request(
     session: &str,
     request: &CanonicalJsonValue,
 ) -> DataResult<()> {
-    let request_body = serde_json::to_value(request)?;
+    let now = now_ms();
+    let payload = serde_json::to_value(request)?;
+    let wrapped = if payload
+        .as_object()
+        .is_some_and(|obj| obj.contains_key(REGISTRATION_META_KEY))
+    {
+        payload
+    } else {
+        let existing_expires_at = user_uiaa_datas::table
+            .filter(user_uiaa_datas::user_id.eq(user_id))
+            .filter(user_uiaa_datas::device_id.eq(device_id))
+            .filter(user_uiaa_datas::session.eq(session))
+            .select(user_uiaa_datas::request_body)
+            .first::<Option<JsonValue>>(&mut crate::db())
+            .await
+            .optional()?
+            .flatten()
+            .and_then(|body| {
+                body.get(UIAA_META_KEY)
+                    .and_then(|meta| meta.get("expires_at"))
+                    .and_then(JsonValue::as_i64)
+            })
+            .unwrap_or_else(|| now.saturating_add(UIAA_SESSION_TTL_MS));
+        serde_json::json!({
+            UIAA_META_KEY: { "expires_at": existing_expires_at },
+            UIAA_PAYLOAD_KEY: payload,
+        })
+    };
     diesel::update(
         user_uiaa_datas::table
             .filter(user_uiaa_datas::user_id.eq(user_id))
             .filter(user_uiaa_datas::device_id.eq(device_id))
             .filter(user_uiaa_datas::session.eq(session)),
     )
-    .set(user_uiaa_datas::request_body.eq(Some(&request_body)))
+    .set(user_uiaa_datas::request_body.eq(Some(&wrapped)))
     .execute(&mut crate::db())
     .await?;
     Ok(())
@@ -88,6 +167,7 @@ pub async fn get_uiaa_request(
     device_id: &DeviceId,
     session: &str,
 ) -> DataResult<Option<CanonicalJsonValue>> {
+    prune_expired_sessions_at(now_ms()).await?;
     let request_body = user_uiaa_datas::table
         .filter(user_uiaa_datas::user_id.eq(user_id))
         .filter(user_uiaa_datas::device_id.eq(device_id))
@@ -99,7 +179,22 @@ pub async fn get_uiaa_request(
         .flatten();
 
     match request_body {
-        Some(body) => Ok(Some(serde_json::from_value(body)?)),
+        Some(mut body) => {
+            if body
+                .as_object()
+                .is_some_and(|obj| obj.contains_key(UIAA_META_KEY))
+            {
+                match body
+                    .as_object_mut()
+                    .and_then(|obj| obj.remove(UIAA_PAYLOAD_KEY))
+                {
+                    Some(payload) => Ok(Some(serde_json::from_value(payload)?)),
+                    None => Ok(None),
+                }
+            } else {
+                Ok(Some(serde_json::from_value(body)?))
+            }
+        }
         None => Ok(None),
     }
 }

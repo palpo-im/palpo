@@ -652,7 +652,9 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(stored.as_token, token);
+        assert_eq!(stored.as_token, crate::utils::hash_secret_token(token));
+        assert_eq!(stored.hs_token, "fixture-homeserver-token");
+        assert_unknown_token(authenticate_fixture(&stored.as_token, None).await);
 
         // Create a virtual user first: a request without user_id must still use
         // sender_localpart, not whichever appservice user the database finds first.

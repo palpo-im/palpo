@@ -564,17 +564,19 @@ pub async fn set_access_token(
     // Evict before token rotation so a cached old token cannot authenticate
     // after the row is replaced but before the post-upsert scan runs.
     super::access_token::invalidate_user(user_id);
+    let new_token = NewDbAccessToken::new(
+        user_id.to_owned(),
+        device_id.to_owned(),
+        token.to_owned(),
+        refresh_token_id,
+    );
+    let hashed_token = new_token.token.clone();
     diesel::insert_into(user_access_tokens::table)
-        .values(NewDbAccessToken::new(
-            user_id.to_owned(),
-            device_id.to_owned(),
-            token.to_owned(),
-            refresh_token_id,
-        ))
+        .values(new_token)
         .on_conflict((user_access_tokens::user_id, user_access_tokens::device_id))
         .do_update()
         .set((
-            user_access_tokens::token.eq(token),
+            user_access_tokens::token.eq(hashed_token),
             user_access_tokens::refresh_token_id.eq(refresh_token_id),
             user_access_tokens::expires_at.eq(None::<UnixMillis>),
         ))

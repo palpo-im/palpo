@@ -1,8 +1,13 @@
 use std::fmt::Write;
 use std::path::Path;
+use std::sync::LazyLock;
 
 use chksum::{SHA2_256, sha2_256};
 use fast32::base32::CROCKFORD;
+
+pub use crate::data::user::{
+    SECRET_TOKEN_HASH_PREFIX, hash_secret_token, secret_token_lookup_candidates,
+};
 
 #[derive(Debug)]
 pub struct Checksum(Vec<u8>);
@@ -43,10 +48,23 @@ pub fn hash_string(bytes: &[u8]) -> String {
     result
 }
 
-/// Calculate a new has h for the given password
+pub const ARGON2_MEM_COST_KIB: u32 = 19_456;
+pub const ARGON2_TIME_COST: u32 = 2;
+pub const ARGON2_LANES: u32 = 1;
+
+static DUMMY_PASSWORD_HASH: LazyLock<String> = LazyLock::new(|| {
+    let secret = super::random_string(32);
+    hash_password(&secret).expect("dummy password hash computation cannot fail")
+});
+
+/// Calculate a new Argon2id hash for the given password using OWASP parameters
+/// (`m=19456,t=2,p=1`).
 pub fn hash_password(password: &str) -> Result<String, argon2::Error> {
     let hashing_conf = argon2::Config {
         variant: argon2::Variant::Argon2id,
+        mem_cost: ARGON2_MEM_COST_KIB,
+        time_cost: ARGON2_TIME_COST,
+        lanes: ARGON2_LANES,
         ..Default::default()
     };
 
@@ -58,6 +76,17 @@ pub fn hash_password(password: &str) -> Result<String, argon2::Error> {
 pub async fn hash_password_async(password: &str) -> crate::AppResult<String> {
     let password = password.to_owned();
     super::cpu::run(move || Ok(hash_password(&password)?)).await
+}
+
+/// Spend a full Argon2id verification on the bounded CPU pool against a precomputed
+/// dummy hash so failed lookups for nonexistent users cannot act as a fast timing oracle.
+pub async fn verify_dummy_password(password: &str) {
+    let dummy_hash = DUMMY_PASSWORD_HASH.clone();
+    let password = password.to_owned();
+    let _ = super::cpu::run(move || {
+        Ok(argon2::verify_encoded(&dummy_hash, password.as_bytes()).unwrap_or(false))
+    })
+    .await;
 }
 
 #[tracing::instrument(skip(keys))]

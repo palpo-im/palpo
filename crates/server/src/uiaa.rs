@@ -51,17 +51,42 @@ pub async fn get_session(
     device_id: &DeviceId,
     session: &str,
 ) -> AppResult<UiaaInfo> {
-    Ok(data::user::uiaa::get_session(user_id, device_id, session).await?)
+    match data::user::uiaa::get_session(user_id, device_id, session).await {
+        Ok(info) => Ok(info),
+        Err(error) if error.is_not_found() => {
+            Err(MatrixError::unauthorized("Unknown or expired UIAA session.").into())
+        }
+        Err(error) => Err(error.into()),
+    }
 }
+
+fn flows_match(stored: &UiaaInfo, expected: &UiaaInfo) -> bool {
+    !expected.flows.is_empty()
+        && stored.flows.len() == expected.flows.len()
+        && stored
+            .flows
+            .iter()
+            .zip(expected.flows.iter())
+            .all(|(a, b)| a.stages == b.stages)
+}
+
 pub async fn try_auth(
     user_id: &UserId,
     device_id: &DeviceId,
     auth: &AuthData,
-    uiaa_info: &UiaaInfo,
+    expected_uiaa: &UiaaInfo,
 ) -> AppResult<(bool, UiaaInfo)> {
     let mut uiaa_info = match auth.session() {
-        Some(session) => get_session(user_id, device_id, session).await?,
-        None => uiaa_info.clone(),
+        Some(session) => {
+            let stored = get_session(user_id, device_id, session).await?;
+            if !flows_match(&stored, expected_uiaa) {
+                return Err(
+                    MatrixError::unauthorized("Invalid or mismatched UIAA session.").into(),
+                );
+            }
+            stored
+        }
+        None => expected_uiaa.clone(),
     };
 
     if uiaa_info.session.is_none() {
@@ -90,6 +115,7 @@ pub async fn try_auth(
             }
 
             let Ok(user) = data::user::get_user(&auth_user_id).await else {
+                utils::hash::verify_dummy_password(password).await;
                 return Err(MatrixError::unauthorized("user not found.").into());
             };
             verify_uiaa_password(&user, password).await?;
@@ -145,17 +171,14 @@ pub async fn try_auth(
         _ => return Err(MatrixError::invalid_param("Unsupported authentication stage.").into()),
     }
 
-    // Check if a flow now succeeds
-    let mut completed = false;
-    'flows: for flow in &mut uiaa_info.flows {
-        for stage in &flow.stages {
-            if !uiaa_info.completed.contains(stage) {
-                continue 'flows;
-            }
-        }
-        // We didn't break, so this flow succeeded!
-        completed = true;
-    }
+    // Check if a flow required by the current endpoint now succeeds
+    let completed = expected_uiaa.flows.iter().any(|flow| {
+        !flow.stages.is_empty()
+            && flow
+                .stages
+                .iter()
+                .all(|stage| uiaa_info.completed.contains(stage))
+    });
 
     if !completed {
         crate::uiaa::update_session(
