@@ -14,6 +14,14 @@ const SYNC_WAKEUP_CHANNEL: &str = "palpo_sync_wakeup";
 const HEALTHY_FALLBACK_INTERVAL: Duration = Duration::from_secs(20);
 const UNHEALTHY_FALLBACK_INTERVAL: Duration = Duration::from_secs(3);
 const DEFAULT_MAX_WATCH_DURATION: Duration = Duration::from_secs(30);
+/// Coalesce bursts of PostgreSQL `NOTIFY` events into a single local wakeup so
+/// concurrent writes across active rooms do not trigger a per-write thundering
+/// herd of `load_watch_snapshot` queries.
+const WAKEUP_COALESCE_WINDOW: Duration = Duration::from_millis(50);
+/// Brief cooldown applied after a spurious wakeup (a `NOTIFY` from an unrelated
+/// room or user) so idle `/sync` long-pollers do not hammer the query pool on
+/// every unrelated server-wide write.
+const SPURIOUS_WAKEUP_COOLDOWN: Duration = Duration::from_millis(200);
 
 static LISTENER_STARTED: AtomicBool = AtomicBool::new(false);
 static LISTENER_HEALTHY: AtomicBool = AtomicBool::new(false);
@@ -85,6 +93,101 @@ pub(crate) fn ensure_listener_started() {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ListenerExit {
+    Shutdown,
+    Reconnect,
+}
+
+async fn drive_wakeup_stream<S, T, E, F>(
+    mut stream: S,
+    coalesce_window: Duration,
+    mut on_wakeup: F,
+) -> ListenerExit
+where
+    S: futures_util::Stream<Item = Result<T, E>> + Unpin,
+    E: std::fmt::Display,
+    F: FnMut(),
+{
+    let mut pending_deadline: Option<tokio::time::Instant> = None;
+
+    loop {
+        if crate::SHUTDOWN.load(Ordering::Acquire) {
+            return ListenerExit::Shutdown;
+        }
+
+        if let Some(deadline) = pending_deadline {
+            tokio::select! {
+                _ = crate::ROTATE.watch() => {
+                    if crate::SHUTDOWN.load(Ordering::Acquire) {
+                        return ListenerExit::Shutdown;
+                    }
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    pending_deadline = None;
+                    on_wakeup();
+                }
+                item = stream.next() => {
+                    match item {
+                        Some(Ok(_notification)) => {
+                            // Additional notifications within the bounded coalesce window are
+                            // absorbed into the pending wakeup so latency stays <= coalesce_window.
+                        }
+                        Some(Err(error)) => {
+                            on_wakeup();
+                            tracing::warn!(
+                                %error,
+                                "PostgreSQL sync wakeup listener stream error; reconnecting"
+                            );
+                            return ListenerExit::Reconnect;
+                        }
+                        None => {
+                            on_wakeup();
+                            tracing::warn!(
+                                "PostgreSQL sync wakeup listener connection closed; reconnecting"
+                            );
+                            return ListenerExit::Reconnect;
+                        }
+                    }
+                }
+            }
+        } else {
+            tokio::select! {
+                _ = crate::ROTATE.watch() => {
+                    if crate::SHUTDOWN.load(Ordering::Acquire) {
+                        return ListenerExit::Shutdown;
+                    }
+                }
+                item = stream.next() => {
+                    match item {
+                        Some(Ok(_notification)) => {
+                            if coalesce_window.is_zero() {
+                                on_wakeup();
+                            } else {
+                                pending_deadline =
+                                    Some(tokio::time::Instant::now() + coalesce_window);
+                            }
+                        }
+                        Some(Err(error)) => {
+                            tracing::warn!(
+                                %error,
+                                "PostgreSQL sync wakeup listener stream error; reconnecting"
+                            );
+                            return ListenerExit::Reconnect;
+                        }
+                        None => {
+                            tracing::warn!(
+                                "PostgreSQL sync wakeup listener connection closed; reconnecting"
+                            );
+                            return ListenerExit::Reconnect;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 async fn run_wakeup_listener(db_url: String) {
     let listen_sql = format!("LISTEN {SYNC_WAKEUP_CHANNEL}");
     let mut backoff = Duration::from_millis(200);
@@ -101,42 +204,14 @@ async fn run_wakeup_listener(db_url: String) {
                     // Catch up any commits that landed before LISTEN became active.
                     notify_local_wakeup();
 
-                    let mut stream = std::pin::pin!(conn.notifications_stream());
-                    loop {
-                        if crate::SHUTDOWN.load(Ordering::Acquire) {
-                            LISTENER_HEALTHY.store(false, Ordering::Release);
-                            return;
-                        }
-                        tokio::select! {
-                            _ = crate::ROTATE.watch() => {
-                                if crate::SHUTDOWN.load(Ordering::Acquire) {
-                                    LISTENER_HEALTHY.store(false, Ordering::Release);
-                                    return;
-                                }
-                            }
-                            item = stream.next() => {
-                                match item {
-                                    Some(Ok(_notification)) => {
-                                        notify_local_wakeup();
-                                    }
-                                    Some(Err(error)) => {
-                                        tracing::warn!(
-                                            %error,
-                                            "PostgreSQL sync wakeup listener stream error; reconnecting"
-                                        );
-                                        break;
-                                    }
-                                    None => {
-                                        tracing::warn!(
-                                            "PostgreSQL sync wakeup listener connection closed; reconnecting"
-                                        );
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    let stream = std::pin::pin!(conn.notifications_stream());
+                    let exit =
+                        drive_wakeup_stream(stream, WAKEUP_COALESCE_WINDOW, notify_local_wakeup)
+                            .await;
                     LISTENER_HEALTHY.store(false, Ordering::Release);
+                    if exit == ListenerExit::Shutdown {
+                        return;
+                    }
                 }
             }
             Err(error) => {
@@ -333,6 +408,7 @@ async fn watch_from_ref(
     ensure_listener_started();
     let mut wakeup_rx = subscribe_wakeup();
     let deadline = tokio::time::Instant::now() + DEFAULT_MAX_WATCH_DURATION;
+    let mut woken_by_notify = false;
 
     loop {
         if crate::SHUTDOWN.load(Ordering::Acquire) {
@@ -350,9 +426,26 @@ async fn watch_from_ref(
             return Ok(true);
         }
 
-        let now = tokio::time::Instant::now();
+        let mut now = tokio::time::Instant::now();
         if now >= deadline {
             return Ok(false);
+        }
+
+        if woken_by_notify {
+            woken_by_notify = false;
+            let cooldown = SPURIOUS_WAKEUP_COOLDOWN.min(deadline - now);
+            tokio::select! {
+                _ = crate::ROTATE.watch() => return Ok(false),
+                _ = tokio::time::sleep(cooldown) => {
+                    if crate::SHUTDOWN.load(Ordering::Acquire) {
+                        return Ok(false);
+                    }
+                }
+            }
+            now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Ok(false);
+            }
         }
 
         let fallback_interval = if is_listener_healthy() {
@@ -368,6 +461,7 @@ async fn watch_from_ref(
                 if crate::SHUTDOWN.load(Ordering::Acquire) || changed.is_err() {
                     return Ok(false);
                 }
+                woken_by_notify = true;
             }
             _ = tokio::time::sleep(sleep_for) => {
                 if crate::SHUTDOWN.load(Ordering::Acquire) {
@@ -415,7 +509,11 @@ pub(crate) async fn wait_for_updates(
 
 #[cfg(test)]
 mod tests {
-    use super::profile_change_is_ready;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use super::{ListenerExit, drive_wakeup_stream, profile_change_is_ready};
 
     #[test]
     fn profile_changes_at_or_after_the_response_token_are_already_ready() {
@@ -424,6 +522,68 @@ mod tests {
         assert!(!profile_change_is_ready(true, Some(10), 9));
         assert!(!profile_change_is_ready(false, Some(10), 11));
         assert!(!profile_change_is_ready(true, None, 11));
+    }
+
+    #[tokio::test]
+    async fn wakeup_stream_coalesces_burst_into_single_notification() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Result<&'static str, &str>>();
+        let stream = futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx));
+        let wakeups = Arc::new(AtomicUsize::new(0));
+        let wakeups_for_task = Arc::clone(&wakeups);
+
+        let handle = tokio::spawn(async move {
+            drive_wakeup_stream(stream, Duration::from_millis(40), move || {
+                wakeups_for_task.fetch_add(1, Ordering::AcqRel);
+            })
+            .await
+        });
+
+        // Send a burst of 20 notifications well inside the 40ms coalesce window.
+        for _ in 0..20 {
+            tx.send(Ok("room_typings")).unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        assert_eq!(
+            wakeups.load(Ordering::Acquire),
+            1,
+            "burst within one coalesce window must emit a single wakeup"
+        );
+
+        // A second burst after the first window completes emits a second wakeup.
+        for _ in 0..5 {
+            tx.send(Ok("event_points")).unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        assert_eq!(wakeups.load(Ordering::Acquire), 2);
+
+        // Closing the stream while idle exits cleanly for reconnect without extra wakeup.
+        drop(tx);
+        assert_eq!(handle.await.unwrap(), ListenerExit::Reconnect);
+        assert_eq!(wakeups.load(Ordering::Acquire), 2);
+    }
+
+    #[tokio::test]
+    async fn wakeup_stream_flushes_pending_notification_on_disconnect() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Result<&'static str, &str>>();
+        let stream = futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx));
+        let wakeups = Arc::new(AtomicUsize::new(0));
+        let wakeups_for_task = Arc::clone(&wakeups);
+
+        let handle = tokio::spawn(async move {
+            drive_wakeup_stream(stream, Duration::from_secs(5), move || {
+                wakeups_for_task.fetch_add(1, Ordering::AcqRel);
+            })
+            .await
+        });
+
+        tx.send(Ok("event_points")).unwrap();
+        drop(tx);
+        assert_eq!(handle.await.unwrap(), ListenerExit::Reconnect);
+        assert_eq!(
+            wakeups.load(Ordering::Acquire),
+            1,
+            "pending coalesced notification must flush before reconnect"
+        );
     }
 }
 
