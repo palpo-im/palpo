@@ -416,7 +416,7 @@ async fn get_publication_relations(
     let child_ty = child_ty.map(ToString::to_string);
     let rel_type = rel_type.map(ToString::to_string);
     let forward = matches!(dir, Direction::Forward);
-    let pub_window = data::room::RelationPublicationWindow {
+    let mut pub_window = data::room::RelationPublicationWindow {
         lower: window.lower,
         upper: window.upper,
         identity_lower: window.identity_lower,
@@ -428,51 +428,77 @@ async fn get_publication_relations(
     };
     let target_visible = limit.saturating_add(1);
 
-    let relations = if depth <= 1 {
-        data::room::get_event_relations_publication(
-            room_id,
-            target,
-            child_ty.as_deref(),
-            rel_type.as_deref(),
-            pub_window,
-            forward,
-            target_visible.saturating_add(16),
-        )
-        .await?
-    } else {
-        filter_transitive_publication_relations(
-            room_id,
-            target,
-            depth,
-            child_ty.as_deref(),
-            rel_type.as_deref(),
-            pub_window,
-            forward,
-        )
-        .await?
-    };
-
-    let mut events = Vec::with_capacity(target_visible.min(relations.len()));
+    let mut events = Vec::with_capacity(target_visible);
     let mut seen_children = HashSet::new();
-    for relation in relations {
-        if !seen_children.insert(relation.child_id.clone()) {
-            continue;
-        }
-        let mut pdu = match timeline::get_pdu(&relation.child_id).await {
-            Ok(pdu) => pdu,
-            Err(error) if error.is_not_found() => continue,
-            Err(error) => return Err(error),
+    let batch_size = target_visible.max(32);
+    loop {
+        let (relations, next_from) = if depth <= 1 {
+            let rows = data::room::get_event_relations_publication(
+                room_id,
+                target,
+                child_ty.as_deref(),
+                rel_type.as_deref(),
+                pub_window,
+                forward,
+                batch_size,
+            )
+            .await?;
+            let next = if rows.len() == batch_size {
+                rows.last().and_then(|(_, depth, sn)| {
+                    if forward {
+                        Some((*depth, *sn))
+                    } else if let Some(previous) = sn.checked_sub(1) {
+                        Some((*depth, previous))
+                    } else {
+                        depth.checked_sub(1).map(|d| (d, i64::MAX))
+                    }
+                })
+            } else {
+                None
+            };
+            (rows.into_iter().map(|(rel, ..)| rel).collect(), next)
+        } else {
+            (
+                filter_transitive_publication_relations(
+                    room_id,
+                    target,
+                    depth,
+                    child_ty.as_deref(),
+                    rel_type.as_deref(),
+                    pub_window,
+                    forward,
+                )
+                .await?,
+                None,
+            )
         };
-        if !pdu.user_can_see(user_id).await? {
-            continue;
+
+        for relation in relations {
+            if !seen_children.insert(relation.child_id.clone()) {
+                continue;
+            }
+            let mut pdu = match timeline::get_pdu(&relation.child_id).await {
+                Ok(pdu) => pdu,
+                Err(error) if error.is_not_found() => continue,
+                Err(error) => return Err(error),
+            };
+            if !pdu.user_can_see(user_id).await? {
+                continue;
+            }
+            if pdu.sender != user_id {
+                pdu.remove_sender_only_unsigned()?;
+            }
+            events.push((relation.child_sn, pdu));
+            if events.len() >= target_visible {
+                break;
+            }
         }
-        if pdu.sender != user_id {
-            pdu.remove_sender_only_unsigned()?;
-        }
-        events.push((relation.child_sn, pdu));
-        if events.len() >= target_visible {
+
+        if events.len() == target_visible {
             break;
         }
+        let Some(next) = next_from else { break };
+        pub_window.from = Some(next);
     }
 
     let has_more = events.len() > limit;

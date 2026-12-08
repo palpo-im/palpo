@@ -495,8 +495,10 @@ async fn find_visible_local_event_for_timestamp(
         offset = offset.saturating_add(candidates.len() as i64);
 
         for (event_id, origin_server_ts) in candidates {
-            let Ok(pdu) = timeline::get_pdu(&event_id).await else {
-                continue;
+            let pdu = match timeline::get_pdu(&event_id).await {
+                Ok(pdu) => pdu,
+                Err(error) if error.is_not_found() => continue,
+                Err(error) => return Err(error),
             };
             if pdu.room_id != room_id {
                 continue;
