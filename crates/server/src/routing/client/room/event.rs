@@ -20,7 +20,6 @@ use crate::core::events::room::redaction::RoomRedactionEventContent;
 use crate::core::events::{StateEventType, TimelineEventType};
 use crate::core::identifiers::{OwnedEventId, RoomId, UserId};
 use crate::core::room::{RoomEventReqArgs, TimestampToEventReqArgs, TimestampToEventResBody};
-use crate::data::room::DbEvent;
 use crate::data::schema::{events, room_users};
 use crate::event::fetching::fetch_event;
 use crate::event::handler::{process_pulled_pdu, remote_timestamp_to_event};
@@ -44,7 +43,13 @@ pub(super) async fn get_room_event(
 ) -> JsonResult<RoomEventResBody> {
     let authed = depot.authed_info()?;
 
-    let event = DbEvent::get_by_id(&args.event_id).await?;
+    let mut event = match timeline::get_pdu(&args.event_id).await {
+        Ok(event) => event,
+        Err(e) if e.is_not_found() => {
+            return Err(MatrixError::not_found("Event not found.").into());
+        }
+        Err(e) => return Err(e),
+    };
     if event.room_id != args.room_id {
         return Err(MatrixError::not_found("Event not found.").into());
     }
@@ -55,11 +60,6 @@ pub(super) async fn get_room_event(
     if event.is_outlier {
         warn!("event {} is outlier", &args.event_id);
         return Err(MatrixError::not_found("event not found").into());
-    }
-
-    let mut event = timeline::get_pdu(&args.event_id).await?;
-    if event.room_id != args.room_id {
-        return Err(MatrixError::not_found("Event not found.").into());
     }
 
     if !state::user_can_see_event(authed.user_id(), &args.event_id).await? {
