@@ -666,7 +666,7 @@ mod redaction_review_tests;
 mod transaction_tests {
     use diesel::prelude::*;
     use diesel_async::SimpleAsyncConnection;
-    use horme::{OptionalExtension, RunQueryDsl};
+    use horme::RunQueryDsl;
     use salvo::test::{RequestBuilder, ResponseExt, TestClient};
     use serde_json::Value;
 
