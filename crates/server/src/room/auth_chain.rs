@@ -53,6 +53,13 @@ impl ShardedAuthChainCache {
             .unwrap_or_else(|e| e.into_inner())
             .insert(cache_key, chain_sns);
     }
+
+    #[cfg(test)]
+    pub(crate) fn clear(&self) {
+        for shard in &self.shards {
+            shard.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+    }
 }
 
 // Mutex is used per shard instead of RwLock because LruCache mutates internal state on reads
