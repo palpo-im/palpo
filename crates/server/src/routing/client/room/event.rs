@@ -634,10 +634,21 @@ pub(super) async fn timestamp_to_event(
             .await?;
         }
 
-        if state::user_can_see_event(authed.user_id(), &event_id)
-            .await
-            .unwrap_or(false)
-        {
+        let has_event_frame = state::get_pdu_before_frame_id(&event_id).await.is_ok()
+            || state::get_pdu_frame_id(&event_id).await.is_ok();
+        let remote_visible = if has_event_frame {
+            state::user_can_see_event(authed.user_id(), &event_id)
+                .await
+                .unwrap_or(false)
+        } else {
+            matches!(
+                room::get_history_visibility(&args.room_id).await,
+                Ok(crate::core::events::room::history_visibility::HistoryVisibility::Shared
+                    | crate::core::events::room::history_visibility::HistoryVisibility::WorldReadable)
+            )
+        };
+
+        if remote_visible {
             return json_ok(TimestampToEventResBody {
                 event_id,
                 origin_server_ts,

@@ -633,7 +633,7 @@ async fn run_review() {
         }),
     )
     .await;
-    let rel_d3 = ok_req(
+    let rel_d3: OwnedEventId = ok_req(
         &service,
         "tok-alice",
         TestClient::put(room_v3(&main_room, "send/m.reaction/rel-d3")).json(&json!({
