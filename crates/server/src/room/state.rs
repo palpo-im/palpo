@@ -727,11 +727,8 @@ pub async fn get_auth_events(
         return Ok(HashMap::new());
     }
 
-    let full_state = load_frame_info(frame_id)
-        .await?
-        .pop()
-        .expect("there is always one layer")
-        .full_state;
+    let layers = load_frame_info_arc(frame_id).await?;
+    let full_state = Arc::clone(&layers.last().expect("there is always one layer").full_state);
 
     let mut matched = Vec::with_capacity(sauth_events.len());
     for (field_id, key) in sauth_events {
@@ -782,11 +779,8 @@ pub async fn get_auth_events(
 /// Builds a StateMap by iterating over all keys that start
 /// with state_hash, this gives the full state for the given state_hash.
 pub async fn get_full_state_ids(frame_id: i64) -> AppResult<IndexMap<i64, OwnedEventId>> {
-    let full_state = load_frame_info(frame_id)
-        .await?
-        .pop()
-        .expect("there is always one layer")
-        .full_state;
+    let layers = load_frame_info_arc(frame_id).await?;
+    let full_state = Arc::clone(&layers.last().expect("there is always one layer").full_state);
     let mut map = IndexMap::with_capacity(full_state.len());
     let mut events = full_state.iter();
     loop {
@@ -823,10 +817,8 @@ pub(crate) async fn get_state_for_types(
     if types.is_empty() {
         return Ok(Vec::new());
     }
-    let frame = load_frame_info(frame_id)
-        .await?
-        .pop()
-        .expect("one state layer");
+    let layers = load_frame_info_arc(frame_id).await?;
+    let frame = layers.last().expect("one state layer");
     let fields = room_state_fields::table
         .filter(
             room_state_fields::id.eq_any(
@@ -865,11 +857,8 @@ pub(crate) async fn get_state_for_types(
 pub async fn get_full_state(
     frame_id: i64,
 ) -> AppResult<IndexMap<(StateEventType, String), SnPduEvent>> {
-    let full_state = load_frame_info(frame_id)
-        .await?
-        .pop()
-        .expect("there is always one layer")
-        .full_state;
+    let layers = load_frame_info_arc(frame_id).await?;
+    let full_state = Arc::clone(&layers.last().expect("there is always one layer").full_state);
 
     let mut result = IndexMap::new();
     for compressed in full_state.iter() {
@@ -901,11 +890,8 @@ pub async fn get_state_event_id(
     state_key: &str,
 ) -> AppResult<OwnedEventId> {
     let state_key_id = get_field_id(event_type, state_key).await?;
-    let full_state = load_frame_info(frame_id)
-        .await?
-        .pop()
-        .expect("there is always one layer")
-        .full_state;
+    let layers = load_frame_info_arc(frame_id).await?;
+    let full_state = Arc::clone(&layers.last().expect("there is always one layer").full_state);
     let compressed = find_compressed_event(&full_state, state_key_id);
     let event_id = if let Some(compressed) = compressed {
         compressed.split().await.ok().map(|(_, id)| id)

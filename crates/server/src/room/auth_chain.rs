@@ -14,10 +14,58 @@ use crate::room::timeline;
 use crate::{AppResult, MatrixError};
 
 type Bucket<'a> = BTreeSet<(Seqnum, &'a EventId)>;
-// Mutex is used instead of RwLock because LruCache mutates internal state on reads (access
-// ordering). Poisoning is handled via unwrap_or_else to avoid cascading panics.
-static AUTH_CHAIN_CACHE: LazyLock<Mutex<LruCache<Vec<i64>, Arc<Vec<Seqnum>>>>> =
-    LazyLock::new(|| Mutex::new(LruCache::new(100_000)));
+const AUTH_CHAIN_CACHE_SHARDS: usize = 16;
+
+#[inline]
+fn auth_chain_shard_index(cache_key: &[Seqnum]) -> usize {
+    let mut h: u64 = 0x9e37_79b9_7f4a_7c15;
+    for &sn in cache_key {
+        let mut z = (sn as u64) ^ h;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h = z ^ (z >> 27);
+    }
+    (h as usize) & (AUTH_CHAIN_CACHE_SHARDS - 1)
+}
+
+pub(crate) struct ShardedAuthChainCache {
+    shards: [Mutex<LruCache<Vec<Seqnum>, Arc<[Seqnum]>>>; AUTH_CHAIN_CACHE_SHARDS],
+}
+
+impl ShardedAuthChainCache {
+    fn new(total_capacity: usize) -> Self {
+        let per_shard = total_capacity.div_ceil(AUTH_CHAIN_CACHE_SHARDS).max(1);
+        Self {
+            shards: std::array::from_fn(|_| Mutex::new(LruCache::new(per_shard))),
+        }
+    }
+
+    pub(crate) fn get(&self, cache_key: &[Seqnum]) -> Option<Arc<[Seqnum]>> {
+        self.shards[auth_chain_shard_index(cache_key)]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(cache_key)
+            .cloned()
+    }
+
+    pub(crate) fn insert(&self, cache_key: Vec<Seqnum>, chain_sns: Arc<[Seqnum]>) {
+        self.shards[auth_chain_shard_index(&cache_key)]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(cache_key, chain_sns);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear(&self) {
+        for shard in &self.shards {
+            shard.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+    }
+}
+
+// Mutex is used per shard instead of RwLock because LruCache mutates internal state on reads
+// (access ordering). 16 shards + Arc<[Seqnum]> eliminate global lock contention and Vec cloning.
+pub(crate) static AUTH_CHAIN_CACHE: LazyLock<ShardedAuthChainCache> =
+    LazyLock::new(|| ShardedAuthChainCache::new(100_000));
 
 pub async fn get_auth_chain_ids<'a, I>(
     room_id: &'a RoomId,
@@ -83,14 +131,14 @@ where
         }
 
         if let Ok(Some(cached)) = get_cached_auth_chain(&bucket_key).await {
-            full_auth_chain.extend(cached.to_vec());
+            full_auth_chain.extend_from_slice(&cached);
             continue;
         }
 
         let mut bucket_cache: Vec<_> = vec![];
         for (event_sn, event_id) in bucket {
             if let Ok(Some(cached)) = get_cached_auth_chain(&[event_sn]).await {
-                bucket_cache.extend(cached.to_vec());
+                bucket_cache.extend_from_slice(&cached);
                 continue;
             }
 
@@ -165,14 +213,10 @@ async fn get_event_auth_chain(room_id: &RoomId, event_id: &EventId) -> AppResult
     Ok(found.into_iter().collect())
 }
 
-async fn get_cached_auth_chain(cache_key: &[Seqnum]) -> AppResult<Option<Arc<Vec<Seqnum>>>> {
-    // Check RAM cache
-    if let Some(result) = AUTH_CHAIN_CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_mut(cache_key)
-    {
-        return Ok(Some(Arc::clone(result)));
+async fn get_cached_auth_chain(cache_key: &[Seqnum]) -> AppResult<Option<Arc<[Seqnum]>>> {
+    // Check sharded RAM cache
+    if let Some(result) = AUTH_CHAIN_CACHE.get(cache_key) {
+        return Ok(Some(result));
     }
 
     let chain_sns = event_auth_chains::table
@@ -183,12 +227,9 @@ async fn get_cached_auth_chain(cache_key: &[Seqnum]) -> AppResult<Option<Arc<Vec
         .optional()?;
 
     if let Some(chain_sns) = chain_sns {
-        let chain_sns: Arc<Vec<Seqnum>> = Arc::new(chain_sns.into_iter().flatten().collect());
+        let chain_sns: Arc<[Seqnum]> = chain_sns.into_iter().flatten().collect::<Vec<_>>().into();
         // Cache in RAM
-        AUTH_CHAIN_CACHE
-            .lock()
-            .unwrap()
-            .insert(cache_key.to_owned(), chain_sns.clone());
+        AUTH_CHAIN_CACHE.insert(cache_key.to_owned(), Arc::clone(&chain_sns));
 
         return Ok(Some(chain_sns));
     }
@@ -209,12 +250,9 @@ pub async fn cache_auth_chain(cache_key: Vec<Seqnum>, chain_sns: &[Seqnum]) -> A
         .await
         .ok();
 
-    let chain_sns = chain_sns.to_vec();
+    let chain_sns: Arc<[Seqnum]> = Arc::from(chain_sns);
     // Cache in RAM
-    AUTH_CHAIN_CACHE
-        .lock()
-        .unwrap()
-        .insert(cache_key, Arc::new(chain_sns));
+    AUTH_CHAIN_CACHE.insert(cache_key, chain_sns);
 
     Ok(())
 }

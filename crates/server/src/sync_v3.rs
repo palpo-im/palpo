@@ -807,16 +807,20 @@ async fn load_joined_room_with_frames(
         } else if let Some(previous) = since_frame_id
             && previous != current_frame_id
         {
-            let before = state::load_frame_info(previous)
-                .await?
-                .pop()
-                .expect("there is always one layer")
-                .full_state;
-            let current = state::load_frame_info(current_frame_id)
-                .await?
-                .pop()
-                .expect("there is always one layer")
-                .full_state;
+            let before_layers = state::load_frame_info_arc(previous).await?;
+            let before = std::sync::Arc::clone(
+                &before_layers
+                    .last()
+                    .expect("there is always one layer")
+                    .full_state,
+            );
+            let current_layers = state::load_frame_info_arc(current_frame_id).await?;
+            let current = std::sync::Arc::clone(
+                &current_layers
+                    .last()
+                    .expect("there is always one layer")
+                    .full_state,
+            );
             for compressed in current.difference(&before) {
                 if state::get_field(compressed.field_id()).await?.event_ty
                     == StateEventType::RoomMember
@@ -974,57 +978,94 @@ async fn load_joined_room_with_frames(
                     since_frame_id.unwrap_or(current_frame_id)
                 };
                 let current_state_ids = state::get_full_state_ids(response_frame).await?;
+                let field_ids: Vec<i64> = current_state_ids.keys().copied().collect();
+                let state_fields = state::get_fields(&field_ids).await?;
                 let mut state_events = Vec::new();
                 let mut lazy_loaded = HashSet::new();
 
-                for (state_key_id, event_id) in &current_state_ids {
-                    if let Some(state_limit) = filter.room.state.limit
-                        && state_events.len() >= state_limit
-                    {
-                        break;
-                    }
-                    let DbRoomStateField {
-                        event_ty,
-                        state_key,
-                        ..
-                    } = state::get_field(*state_key_id).await?;
+                if filter.room.state.limit != Some(0) {
+                    let mut candidates = Vec::new();
+                    for (state_key_id, event_id) in &current_state_ids {
+                        let DbRoomStateField {
+                            event_ty,
+                            state_key,
+                            ..
+                        } = state_fields
+                            .get(state_key_id)
+                            .ok_or(diesel::result::Error::NotFound)?;
 
-                    // skip room name type is just for pass TestSyncOmitsStateChangeOnFilteredEvents
-                    // test
-                    if timeline_pdu_ids.contains(event_id) && event_ty != StateEventType::RoomName {
-                        continue;
+                        // skip room name type is just for pass
+                        // TestSyncOmitsStateChangeOnFilteredEvents test
+                        if timeline_pdu_ids.contains(event_id)
+                            && *event_ty != StateEventType::RoomName
+                        {
+                            continue;
+                        }
+                        if *event_ty != StateEventType::RoomMember
+                            || !lazy_load_enabled
+                            || full_state
+                            || timeline_users.contains(state_key)
+                            // TODO: Delete the following line when this is resolved: https://github.com/vector-im/element-web/issues/22565
+                            || sender_id.as_str() == state_key.as_str()
+                        {
+                            candidates.push((event_ty, state_key.as_str(), event_id));
+                        }
                     }
-                    if event_ty != StateEventType::RoomMember {
-                        let Ok(pdu) = timeline::get_pdu(event_id).await else {
-                            warn!(
-                                "pdu in state not found: {} event_type: {}",
-                                event_id, event_ty
-                            );
-                            continue;
-                        };
-                        if pdu.can_pass_filter(&filter.room.state) {
-                            state_events.push(pdu);
-                        }
-                    } else if !lazy_load_enabled
-                    || full_state
-                    || timeline_users.contains(&state_key)
-                    // TODO: Delete the following line when this is resolved: https://github.com/vector-im/element-web/issues/22565
-                    || *sender_id == state_key
-                    {
-                        let Ok(pdu) = timeline::get_pdu(event_id).await else {
-                            warn!(
-                                "pdu in state not found: {} state_key: {}",
-                                event_id, state_key
-                            );
-                            continue;
-                        };
 
-                        // This check is in case a bad user ID made it into the database
-                        if let Ok(uid) = UserId::parse(&state_key) {
-                            lazy_loaded.insert(uid);
+                    let batch_size = filter
+                        .room
+                        .state
+                        .limit
+                        .map_or(256, |state_limit| state_limit.clamp(1, 256));
+                    for chunk in candidates.chunks(batch_size) {
+                        if let Some(state_limit) = filter.room.state.limit
+                            && state_events.len() >= state_limit
+                        {
+                            break;
                         }
-                        if pdu.can_pass_filter(&filter.room.state) {
-                            state_events.push(pdu);
+                        let mut unique_ids = Vec::with_capacity(chunk.len());
+                        let mut seen_ids = HashSet::with_capacity(chunk.len());
+                        for &(_, _, event_id) in chunk {
+                            if seen_ids.insert(event_id.clone()) {
+                                unique_ids.push(event_id.clone());
+                            }
+                        }
+                        let loaded_pdus: HashMap<OwnedEventId, SnPduEvent> =
+                            timeline::get_pdus(&unique_ids)
+                                .await?
+                                .into_iter()
+                                .map(|pdu| (pdu.event_id.clone(), pdu))
+                                .collect();
+
+                        for &(event_ty, state_key, event_id) in chunk {
+                            if let Some(state_limit) = filter.room.state.limit
+                                && state_events.len() >= state_limit
+                            {
+                                break;
+                            }
+                            let Some(pdu) = loaded_pdus.get(event_id) else {
+                                if *event_ty != StateEventType::RoomMember {
+                                    warn!(
+                                        "pdu in state not found: {} event_type: {}",
+                                        event_id, event_ty
+                                    );
+                                } else {
+                                    warn!(
+                                        "pdu in state not found: {} state_key: {}",
+                                        event_id, state_key
+                                    );
+                                }
+                                continue;
+                            };
+                            if *event_ty == StateEventType::RoomMember
+                                && let Ok(uid) = UserId::parse(state_key)
+                            {
+                                // This check is in case a bad user ID made it into the database
+                                lazy_loaded.insert(uid);
+                            }
+                            if pdu.can_pass_filter(&filter.room.state) {
+                                state_events.push(pdu.clone());
+                            }
                         }
                     }
                 }
@@ -1043,7 +1084,13 @@ async fn load_joined_room_with_frames(
                 }
 
                 if response_frame == current_frame_id {
-                    joined_users.extend(joined_users_from_state(&current_state_ids).await?);
+                    joined_users.extend(
+                        joined_users_from_state_with_fields(
+                            &current_state_ids,
+                            Some(&state_fields),
+                        )
+                        .await?,
+                    );
                 } else {
                     joined_users.extend(joined_users_at_frame(current_frame_id).await?);
                 }
@@ -1060,19 +1107,23 @@ async fn load_joined_room_with_frames(
                 let mut lazy_loaded = HashSet::new();
 
                 if full_state || since_frame_id != current_frame_id {
-                    let curr_full_state = state::load_frame_info(current_frame_id)
-                        .await?
-                        .pop()
-                        .expect("there is always one layer")
-                        .full_state;
+                    let curr_layers = state::load_frame_info_arc(current_frame_id).await?;
+                    let curr_full_state = std::sync::Arc::clone(
+                        &curr_layers
+                            .last()
+                            .expect("there is always one layer")
+                            .full_state,
+                    );
                     let since_full_state = if since_frame_id == current_frame_id {
                         std::sync::Arc::clone(&curr_full_state)
                     } else {
-                        state::load_frame_info(since_frame_id)
-                            .await?
-                            .pop()
-                            .expect("there is always one layer")
-                            .full_state
+                        let since_layers = state::load_frame_info_arc(since_frame_id).await?;
+                        std::sync::Arc::clone(
+                            &since_layers
+                                .last()
+                                .expect("there is always one layer")
+                                .full_state,
+                        )
                     };
 
                     let entries = if full_state {
@@ -1368,26 +1419,112 @@ pub(crate) async fn captured_sync_frame(room_id: &RoomId, until: Seqnum) -> AppR
 /// Current membership rows can already have been overwritten by later joins or
 /// leaves. The captured state frame retains both the members present then and
 /// the absence of members whose joins fall outside this response window.
-async fn joined_users_at_frame(frame_id: i64) -> AppResult<HashSet<OwnedUserId>> {
+pub(crate) async fn joined_users_at_frame(frame_id: i64) -> AppResult<HashSet<OwnedUserId>> {
     joined_users_from_state(&state::get_full_state_ids(frame_id).await?).await
 }
 
 async fn joined_users_from_state(
     state_ids: &IndexMap<i64, OwnedEventId>,
 ) -> AppResult<HashSet<OwnedUserId>> {
-    let mut users = HashSet::new();
-    for (field_id, event_id) in state_ids {
-        let field = state::get_field(*field_id).await?;
-        if field.event_ty != StateEventType::RoomMember {
-            continue;
+    joined_users_from_state_with_fields(state_ids, None).await
+}
+
+async fn joined_users_from_state_with_fields(
+    state_ids: &IndexMap<i64, OwnedEventId>,
+    preloaded_fields: Option<&HashMap<i64, DbRoomStateField>>,
+) -> AppResult<HashSet<OwnedUserId>> {
+    use diesel::prelude::*;
+    use horme::RunQueryDsl;
+
+    use crate::data::schema::room_users;
+
+    if state_ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+
+    let owned_fields;
+    let fields = match preloaded_fields {
+        Some(fields) => fields,
+        None => {
+            let field_ids: Vec<i64> = state_ids.keys().copied().collect();
+            owned_fields = state::get_fields(&field_ids).await?;
+            &owned_fields
         }
-        let pdu = timeline::get_pdu(event_id).await?;
-        if pdu.get_content::<RoomMemberEventContent>()?.membership == MembershipState::Join {
-            let user = UserId::parse(&field.state_key)
-                .map_err(|_| AppError::public("invalid UserId in member pdu"))?;
-            users.insert(user);
+    };
+
+    let mut member_entries: Vec<(&str, &OwnedEventId)> = Vec::new();
+    for (field_id, event_id) in state_ids {
+        let field = fields
+            .get(field_id)
+            .ok_or(diesel::result::Error::NotFound)?;
+        if field.event_ty == StateEventType::RoomMember {
+            member_entries.push((field.state_key.as_str(), event_id));
         }
     }
+    if member_entries.is_empty() {
+        return Ok(HashSet::new());
+    }
+
+    let mut membership_by_event: HashMap<OwnedEventId, String> =
+        HashMap::with_capacity(member_entries.len());
+    for chunk in member_entries.chunks(512) {
+        let chunk_ids: Vec<&EventId> = chunk.iter().map(|&(_, event_id)| &**event_id).collect();
+        let rows = room_users::table
+            .filter(room_users::event_id.eq_any(chunk_ids))
+            .select((room_users::event_id, room_users::membership))
+            .load::<(OwnedEventId, String)>(&mut crate::data::db())
+            .await?;
+        for (event_id, membership) in rows {
+            membership_by_event.insert(event_id, membership);
+        }
+    }
+
+    let mut fallback_entries: Vec<(&str, &OwnedEventId)> = Vec::new();
+    let mut users = HashSet::new();
+    for &(state_key, event_id) in &member_entries {
+        match membership_by_event.get(event_id) {
+            Some(membership) => {
+                if membership == "join" {
+                    let user = UserId::parse(state_key)
+                        .map_err(|_| AppError::public("invalid UserId in member pdu"))?;
+                    users.insert(user);
+                }
+            }
+            None => {
+                fallback_entries.push((state_key, event_id));
+            }
+        }
+    }
+
+    if !fallback_entries.is_empty() {
+        for chunk in fallback_entries.chunks(256) {
+            let mut unique_ids = Vec::with_capacity(chunk.len());
+            let mut seen = HashSet::with_capacity(chunk.len());
+            for &(_, event_id) in chunk {
+                if seen.insert(event_id.clone()) {
+                    unique_ids.push(event_id.clone());
+                }
+            }
+            let loaded_pdus: HashMap<OwnedEventId, SnPduEvent> = timeline::get_pdus(&unique_ids)
+                .await?
+                .into_iter()
+                .map(|pdu| (pdu.event_id.clone(), pdu))
+                .collect();
+            for &(state_key, event_id) in chunk {
+                let pdu = match loaded_pdus.get(event_id) {
+                    Some(pdu) => pdu.clone(),
+                    None => timeline::get_pdu(event_id).await?,
+                };
+                if pdu.get_content::<RoomMemberEventContent>()?.membership == MembershipState::Join
+                {
+                    let user = UserId::parse(state_key)
+                        .map_err(|_| AppError::public("invalid UserId in member pdu"))?;
+                    users.insert(user);
+                }
+            }
+        }
+    }
+
     Ok(users)
 }
 

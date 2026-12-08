@@ -1,10 +1,170 @@
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
+use diesel_async::{AsyncConnection, SimpleAsyncConnection};
+use futures_util::StreamExt;
 use horme::RunQueryDsl;
 
 use crate::AppResult;
 use crate::core::Seqnum;
 use crate::core::identifiers::*;
+
+const SYNC_WAKEUP_CHANNEL: &str = "palpo_sync_wakeup";
+const HEALTHY_FALLBACK_INTERVAL: Duration = Duration::from_secs(20);
+const UNHEALTHY_FALLBACK_INTERVAL: Duration = Duration::from_secs(3);
+const DEFAULT_MAX_WATCH_DURATION: Duration = Duration::from_secs(30);
+
+static LISTENER_STARTED: AtomicBool = AtomicBool::new(false);
+static LISTENER_HEALTHY: AtomicBool = AtomicBool::new(false);
+static WAKEUP_GENERATION: AtomicU64 = AtomicU64::new(0);
+static WAKEUP_TX: LazyLock<tokio::sync::watch::Sender<u64>> = LazyLock::new(|| {
+    let (tx, _rx) = tokio::sync::watch::channel(0);
+    tx
+});
+
+/// Trigger an immediate local wakeup for all active `/sync` long-poll waiters.
+pub(crate) fn notify_local_wakeup() {
+    let next = WAKEUP_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+    WAKEUP_TX.send_replace(next);
+}
+
+pub(crate) fn is_listener_healthy() -> bool {
+    LISTENER_HEALTHY.load(Ordering::Acquire)
+}
+
+fn subscribe_wakeup() -> tokio::sync::watch::Receiver<u64> {
+    let mut rx = WAKEUP_TX.subscribe();
+    rx.borrow_and_update();
+    rx
+}
+
+fn listener_database_url() -> Option<String> {
+    if let Some(conf) = crate::config::CONFIG.get() {
+        let db_conf = conf.db.clone().into_data_db_config();
+        if !db_conf.url.is_empty()
+            && let Ok(url) = crate::data::connection_url(&db_conf, &db_conf.url)
+        {
+            return Some(url);
+        }
+    }
+    if let Ok(url) = std::env::var("PALPO_TEST_DATABASE_URL")
+        && !url.is_empty()
+    {
+        let db_conf = crate::data::DbConfig {
+            url: url.clone(),
+            pool_size: 2,
+            coordination_pool_size: None,
+            tcp_timeout: 10_000,
+            connection_timeout: 5_000,
+            statement_timeout: 5_000,
+            enforce_tls: false,
+        };
+        if let Ok(parsed) = crate::data::connection_url(&db_conf, &url) {
+            return Some(parsed);
+        }
+    }
+    None
+}
+
+pub(crate) fn ensure_listener_started() {
+    if crate::SHUTDOWN.load(Ordering::Acquire) || crate::data::DIESEL_POOL.get().is_none() {
+        return;
+    }
+    if LISTENER_STARTED.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(db_url) = listener_database_url() else {
+        return;
+    };
+    if LISTENER_STARTED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        tokio::spawn(run_wakeup_listener(db_url));
+    }
+}
+
+async fn run_wakeup_listener(db_url: String) {
+    let listen_sql = format!("LISTEN {SYNC_WAKEUP_CHANNEL}");
+    let mut backoff = Duration::from_millis(200);
+
+    while !crate::SHUTDOWN.load(Ordering::Acquire) {
+        match diesel_async::AsyncPgConnection::establish(&db_url).await {
+            Ok(mut conn) => {
+                if let Err(error) = conn.batch_execute(&listen_sql).await {
+                    LISTENER_HEALTHY.store(false, Ordering::Release);
+                    tracing::warn!(%error, "failed to LISTEN on PostgreSQL sync wakeup channel");
+                } else {
+                    backoff = Duration::from_millis(200);
+                    LISTENER_HEALTHY.store(true, Ordering::Release);
+                    // Catch up any commits that landed before LISTEN became active.
+                    notify_local_wakeup();
+
+                    let mut stream = std::pin::pin!(conn.notifications_stream());
+                    loop {
+                        if crate::SHUTDOWN.load(Ordering::Acquire) {
+                            LISTENER_HEALTHY.store(false, Ordering::Release);
+                            return;
+                        }
+                        tokio::select! {
+                            _ = crate::ROTATE.watch() => {
+                                if crate::SHUTDOWN.load(Ordering::Acquire) {
+                                    LISTENER_HEALTHY.store(false, Ordering::Release);
+                                    return;
+                                }
+                            }
+                            item = stream.next() => {
+                                match item {
+                                    Some(Ok(_notification)) => {
+                                        notify_local_wakeup();
+                                    }
+                                    Some(Err(error)) => {
+                                        tracing::warn!(
+                                            %error,
+                                            "PostgreSQL sync wakeup listener stream error; reconnecting"
+                                        );
+                                        break;
+                                    }
+                                    None => {
+                                        tracing::warn!(
+                                            "PostgreSQL sync wakeup listener connection closed; reconnecting"
+                                        );
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    LISTENER_HEALTHY.store(false, Ordering::Release);
+                }
+            }
+            Err(error) => {
+                LISTENER_HEALTHY.store(false, Ordering::Release);
+                tracing::warn!(
+                    %error,
+                    "failed to connect PostgreSQL sync wakeup listener; retrying"
+                );
+            }
+        }
+
+        if crate::SHUTDOWN.load(Ordering::Acquire) {
+            LISTENER_HEALTHY.store(false, Ordering::Release);
+            return;
+        }
+        tokio::select! {
+            _ = crate::ROTATE.watch() => {
+                if crate::SHUTDOWN.load(Ordering::Acquire) {
+                    LISTENER_HEALTHY.store(false, Ordering::Release);
+                    return;
+                }
+            }
+            _ = tokio::time::sleep(backoff) => {}
+        }
+        backoff = (backoff * 2).min(Duration::from_secs(5));
+    }
+    LISTENER_HEALTHY.store(false, Ordering::Release);
+}
 
 #[derive(Debug, diesel::QueryableByName)]
 pub(crate) struct WatchSnapshot {
@@ -166,19 +326,55 @@ async fn watch_from_ref(
     if profile_change_is_ready(profile_updates, profile_after_sn, baseline.profile_sn) {
         return Ok(true);
     }
-    tokio::select! {
-        _ = crate::ROTATE.watch() => Ok(false),
-        result = async {
-            for _ in 0..10 {
-                if load_watch_snapshot(user_id, device_id, profile_updates).await?.has_updates_since(baseline) {
-                    return Ok(true);
+    if crate::SHUTDOWN.load(Ordering::Acquire) {
+        return Ok(false);
+    }
+
+    ensure_listener_started();
+    let mut wakeup_rx = subscribe_wakeup();
+    let deadline = tokio::time::Instant::now() + DEFAULT_MAX_WATCH_DURATION;
+
+    loop {
+        if crate::SHUTDOWN.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        // Mark the current wakeup generation as seen BEFORE querying the snapshot so a
+        // NOTIFY arriving concurrently with load_watch_snapshot resolves wakeup_rx.changed()
+        // immediately instead of waiting for the fallback sleep.
+        wakeup_rx.borrow_and_update();
+
+        if load_watch_snapshot(user_id, device_id, profile_updates)
+            .await?
+            .has_updates_since(baseline)
+        {
+            return Ok(true);
+        }
+
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Ok(false);
+        }
+
+        let fallback_interval = if is_listener_healthy() {
+            HEALTHY_FALLBACK_INTERVAL
+        } else {
+            UNHEALTHY_FALLBACK_INTERVAL
+        };
+        let sleep_for = fallback_interval.min(deadline - now);
+
+        tokio::select! {
+            _ = crate::ROTATE.watch() => return Ok(false),
+            changed = wakeup_rx.changed() => {
+                if crate::SHUTDOWN.load(Ordering::Acquire) || changed.is_err() {
+                    return Ok(false);
                 }
-                tokio::time::sleep(Duration::from_secs(3)).await;
             }
-            load_watch_snapshot(user_id, device_id, profile_updates)
-                .await
-                .map(|snap| snap.has_updates_since(baseline))
-        } => result,
+            _ = tokio::time::sleep(sleep_for) => {
+                if crate::SHUTDOWN.load(Ordering::Acquire) {
+                    return Ok(false);
+                }
+            }
+        }
     }
 }
 
@@ -917,3 +1113,6 @@ mod shutdown_and_index_review_tests {
             .unwrap();
     }
 }
+
+#[cfg(test)]
+mod listen_notify_review_tests;

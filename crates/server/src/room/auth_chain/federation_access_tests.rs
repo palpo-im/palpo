@@ -137,7 +137,7 @@ async fn allow_reads(
 }
 
 async fn clear_auth_caches() {
-    super::AUTH_CHAIN_CACHE.lock().unwrap().clear();
+    super::AUTH_CHAIN_CACHE.clear();
     diesel::delete(data::schema::event_auth_chains::table)
         .execute(&mut data::db())
         .await
@@ -247,7 +247,7 @@ async fn federation_event_reads() {
         .await;
         for persistent_only in [false, true] {
             if persistent_only {
-                super::AUTH_CHAIN_CACHE.lock().unwrap().clear();
+                super::AUTH_CHAIN_CACHE.clear();
             }
             assert!(
                 super::get_auth_chain_ids(&allowed_room, [&*private_event].into_iter())
