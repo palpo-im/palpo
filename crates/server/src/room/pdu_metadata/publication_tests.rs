@@ -1,4 +1,3 @@
-use diesel::prelude::*;
 use horme::RunQueryDsl;
 use salvo::prelude::*;
 use salvo::test::{RequestBuilder, ResponseExt, TestClient};

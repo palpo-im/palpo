@@ -194,7 +194,7 @@ async fn run_review() {
     let bob = provision_user("bob", "tok-bob", false, "Bobby").await;
     let carol = provision_user("carol", "tok-carol", false, "Carol").await;
     let dave = provision_user("dave", "tok-dave", false, "Dave").await;
-    let outsider = provision_user("outsider", "tok-outsider", false, "Outsider").await;
+    let _outsider = provision_user("outsider", "tok-outsider", false, "Outsider").await;
     let invitee = provision_user("invitee", "tok-invitee", false, "Invitee").await;
     let leaver = provision_user("leaver", "tok-leaver", false, "Leaver").await;
 

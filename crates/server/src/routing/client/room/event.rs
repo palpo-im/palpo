@@ -675,7 +675,6 @@ mod redaction_review_tests;
 
 #[cfg(test)]
 mod transaction_tests {
-    use diesel::prelude::*;
     use diesel_async::SimpleAsyncConnection;
     use horme::RunQueryDsl;
     use salvo::test::{RequestBuilder, ResponseExt, TestClient};
