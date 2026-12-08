@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use diesel::prelude::*;
-use horme::{OptionalExtension, RunQueryDsl};
+use horme::{OptionalExtension as _, RunQueryDsl};
 use palpo_core::Direction;
 use salvo::oapi::extract::*;
 use salvo::prelude::*;
@@ -28,8 +28,8 @@ use crate::event::parse_fetched_pdu;
 use crate::room::{state, timeline};
 use crate::utils::HtmlEscape;
 use crate::{
-    AppResult, AuthArgs, DepotExt, EmptyResult, JsonResult, MatrixError, OptionalExtension,
-    PduBuilder, empty_ok, json_ok, room,
+    AppResult, AuthArgs, DepotExt, EmptyResult, JsonResult, MatrixError, PduBuilder, empty_ok,
+    json_ok, room,
 };
 
 /// #GET /_matrix/client/r0/rooms/{room_id}/event/{event_id}
