@@ -802,7 +802,7 @@ pub async fn get_event_relations_publication(
     window: RelationPublicationWindow,
     forward: bool,
     limit: usize,
-) -> DataResult<Vec<DbEventRelation>> {
+) -> DataResult<Vec<(DbEventRelation, i64, Seqnum)>> {
     if window
         .lower
         .zip(window.upper)
@@ -829,7 +829,11 @@ pub async fn get_event_relations_publication(
         .filter(events::is_outlier.eq(false))
         .filter(events::is_rejected.eq(false))
         .filter(events::soft_failed.eq(false))
-        .select(event_relations::all_columns)
+        .select((
+            event_relations::all_columns,
+            events::topological_ordering,
+            events::stream_ordering,
+        ))
         .into_boxed();
     if let Some(child_ty) = child_ty {
         query = query.filter(event_relations::child_ty.eq(child_ty));
@@ -920,7 +924,7 @@ pub async fn get_event_relations_publication(
     }
     query
         .limit(limit as i64)
-        .load::<DbEventRelation>(&mut crate::db())
+        .load::<(DbEventRelation, i64, Seqnum)>(&mut crate::db())
         .await
         .map_err(Into::into)
 }

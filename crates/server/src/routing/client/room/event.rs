@@ -1,5 +1,7 @@
 use std::collections::HashSet;
 
+use diesel::prelude::*;
+use horme::{OptionalExtension as _, RunQueryDsl};
 use palpo_core::Direction;
 use salvo::oapi::extract::*;
 use salvo::prelude::*;
@@ -7,6 +9,7 @@ use serde_json::json;
 use serde_json::value::to_raw_value;
 use state::DbRoomStateField;
 
+use crate::core::UnixMillis;
 use crate::core::client::filter::LazyLoadOptions;
 use crate::core::client::redact::{RedactEventReqArgs, RedactEventReqBody, RedactEventResBody};
 use crate::core::client::room::{
@@ -15,16 +18,18 @@ use crate::core::client::room::{
 use crate::core::events::room::message::RoomMessageEventContent;
 use crate::core::events::room::redaction::RoomRedactionEventContent;
 use crate::core::events::{StateEventType, TimelineEventType};
+use crate::core::identifiers::{OwnedEventId, RoomId, UserId};
 use crate::core::room::{RoomEventReqArgs, TimestampToEventReqArgs, TimestampToEventResBody};
 use crate::data::room::DbEvent;
+use crate::data::schema::{events, room_users};
 use crate::event::fetching::fetch_event;
 use crate::event::handler::{process_pulled_pdu, remote_timestamp_to_event};
 use crate::event::parse_fetched_pdu;
 use crate::room::{state, timeline};
 use crate::utils::HtmlEscape;
 use crate::{
-    AuthArgs, DepotExt, EmptyResult, JsonResult, MatrixError, OptionalExtension, PduBuilder,
-    empty_ok, json_ok, room,
+    AppResult, AuthArgs, DepotExt, EmptyResult, JsonResult, MatrixError, PduBuilder, empty_ok,
+    json_ok, room,
 };
 
 /// #GET /_matrix/client/r0/rooms/{room_id}/event/{event_id}
@@ -411,6 +416,106 @@ pub(super) async fn send_redact(
     json_ok(RedactEventResBody { event_id })
 }
 
+async fn can_query_timestamp_to_event(user_id: &UserId, room_id: &RoomId) -> AppResult<bool> {
+    if !room::room_exists(room_id).await? {
+        return Ok(false);
+    }
+    if state::user_can_see_events(user_id, room_id).await? {
+        return Ok(true);
+    }
+    let latest_membership = room_users::table
+        .filter(room_users::room_id.eq(room_id))
+        .filter(room_users::user_id.eq(user_id))
+        .order_by(room_users::id.desc())
+        .select((room_users::membership, room_users::forgotten))
+        .first::<(String, bool)>(&mut crate::data::db())
+        .await
+        .optional()?;
+    Ok(matches!(
+        latest_membership.as_ref().map(|(m, f)| (m.as_str(), *f)),
+        Some(("leave" | "ban", false))
+    ))
+}
+
+async fn find_visible_local_event_for_timestamp(
+    user_id: &UserId,
+    room_id: &RoomId,
+    timestamp: UnixMillis,
+    dir: Direction,
+) -> AppResult<Option<(OwnedEventId, UnixMillis)>> {
+    const BATCH_SIZE: i64 = 64;
+    let mut offset: i64 = 0;
+
+    loop {
+        let candidates: Vec<(OwnedEventId, UnixMillis)> = match dir {
+            Direction::Forward => {
+                events::table
+                    .filter(events::room_id.eq(room_id))
+                    .filter(events::origin_server_ts.ge(timestamp))
+                    .filter(events::is_outlier.eq(false))
+                    .filter(events::soft_failed.eq(false))
+                    .filter(events::is_rejected.eq(false))
+                    .filter(events::is_redacted.eq(false))
+                    .order_by((
+                        events::origin_server_ts.asc(),
+                        events::depth.asc(),
+                        events::stream_ordering.asc(),
+                    ))
+                    .offset(offset)
+                    .limit(BATCH_SIZE)
+                    .select((events::id, events::origin_server_ts))
+                    .load::<(OwnedEventId, UnixMillis)>(&mut crate::data::db())
+                    .await?
+            }
+            Direction::Backward => {
+                events::table
+                    .filter(events::room_id.eq(room_id))
+                    .filter(events::origin_server_ts.le(timestamp))
+                    .filter(events::is_outlier.eq(false))
+                    .filter(events::soft_failed.eq(false))
+                    .filter(events::is_rejected.eq(false))
+                    .filter(events::is_redacted.eq(false))
+                    .order_by((
+                        events::origin_server_ts.desc(),
+                        events::depth.desc(),
+                        events::stream_ordering.desc(),
+                    ))
+                    .offset(offset)
+                    .limit(BATCH_SIZE)
+                    .select((events::id, events::origin_server_ts))
+                    .load::<(OwnedEventId, UnixMillis)>(&mut crate::data::db())
+                    .await?
+            }
+        };
+
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        let exhausted = (candidates.len() as i64) < BATCH_SIZE;
+        offset = offset.saturating_add(candidates.len() as i64);
+
+        for (event_id, origin_server_ts) in candidates {
+            let pdu = match timeline::get_pdu(&event_id).await {
+                Ok(pdu) => pdu,
+                Err(error) if error.is_not_found() => continue,
+                Err(error) => return Err(error),
+            };
+            if pdu.room_id != room_id {
+                continue;
+            }
+            if pdu.user_can_see(user_id).await?
+                && !crate::event::is_ignored_pdu(&pdu, user_id).await
+            {
+                return Ok(Some((event_id, origin_server_ts)));
+            }
+        }
+
+        if exhausted {
+            return Ok(None);
+        }
+    }
+}
+
 /// #GET /_matrix/client/r0/rooms/{room_id}/timestamp_to_event
 #[endpoint]
 pub(super) async fn timestamp_to_event(
@@ -419,12 +524,17 @@ pub(super) async fn timestamp_to_event(
     depot: &mut Depot,
 ) -> JsonResult<TimestampToEventResBody> {
     let authed = depot.authed_info()?;
-    if !room::user::is_joined(authed.user_id(), &args.room_id).await? {
-        return Err(MatrixError::forbidden("You are not joined to this room.", None).into());
+    if !can_query_timestamp_to_event(authed.user_id(), &args.room_id).await? {
+        return Err(MatrixError::forbidden(
+            "You don't have permission to view events in this room.",
+            None,
+        )
+        .into());
     }
-    let local_event = crate::event::get_event_for_timestamp(&args.room_id, args.ts, args.dir)
-        .await
-        .optional()?;
+    let is_joined = room::user::is_joined(authed.user_id(), &args.room_id).await?;
+    let local_event =
+        find_visible_local_event_for_timestamp(authed.user_id(), &args.room_id, args.ts, args.dir)
+            .await?;
 
     let mut is_event_next_to_backward_gap = false;
     let mut is_event_next_to_forward_gap = false;
@@ -441,7 +551,9 @@ pub(super) async fn timestamp_to_event(
             }
         }
     }
-    if local_event.is_none() || is_event_next_to_backward_gap || is_event_next_to_forward_gap {
+    if is_joined
+        && (local_event.is_none() || is_event_next_to_backward_gap || is_event_next_to_forward_gap)
+    {
         let remote_servers = room::admin_servers(&args.room_id, false).await?;
         let Ok((
             remote_server,
@@ -464,7 +576,7 @@ pub(super) async fn timestamp_to_event(
                     origin_server_ts,
                 })
             } else {
-                Err(StatusError::not_found().brief("no event found").into())
+                Err(MatrixError::not_found("No event found.").into())
             };
         };
         let room_version = crate::room::get_version(&args.room_id).await?;
@@ -473,11 +585,15 @@ pub(super) async fn timestamp_to_event(
             &room_version,
             &fetch_event(&remote_server, &event_id).await?.pdu,
         ) else {
-            error!("failed parse featch pdu for timestamp to event");
-            return json_ok(TimestampToEventResBody {
-                event_id,
-                origin_server_ts,
-            });
+            error!("failed parse fetched pdu for timestamp to event");
+            return if let Some((event_id, origin_server_ts)) = local_event {
+                json_ok(TimestampToEventResBody {
+                    event_id,
+                    origin_server_ts,
+                })
+            } else {
+                Err(MatrixError::not_found("No event found.").into())
+            };
         };
         let event_value_for_promotion = event_value.clone();
         process_pulled_pdu(
@@ -520,10 +636,26 @@ pub(super) async fn timestamp_to_event(
             .await?;
         }
 
-        return json_ok(TimestampToEventResBody {
-            event_id,
-            origin_server_ts,
-        });
+        let has_event_frame = state::get_pdu_before_frame_id(&event_id).await.is_ok()
+            || state::get_pdu_frame_id(&event_id).await.is_ok();
+        let remote_visible = if has_event_frame {
+            state::user_can_see_event(authed.user_id(), &event_id)
+                .await
+                .unwrap_or(false)
+        } else {
+            matches!(
+                room::get_history_visibility(&args.room_id).await,
+                Ok(crate::core::events::room::history_visibility::HistoryVisibility::Shared
+                    | crate::core::events::room::history_visibility::HistoryVisibility::WorldReadable)
+            )
+        };
+
+        if remote_visible {
+            return json_ok(TimestampToEventResBody {
+                event_id,
+                origin_server_ts,
+            });
+        }
     }
     if let Some((event_id, origin_server_ts)) = local_event {
         json_ok(TimestampToEventResBody {
@@ -531,7 +663,7 @@ pub(super) async fn timestamp_to_event(
             origin_server_ts,
         })
     } else {
-        Err(StatusError::not_found().brief("no event found").into())
+        Err(MatrixError::not_found("No event found.").into())
     }
 }
 
@@ -545,7 +677,6 @@ mod redaction_review_tests;
 
 #[cfg(test)]
 mod transaction_tests {
-    use diesel::prelude::*;
     use diesel_async::SimpleAsyncConnection;
     use horme::RunQueryDsl;
     use salvo::test::{RequestBuilder, ResponseExt, TestClient};

@@ -162,12 +162,23 @@ async fn sanitize_json_inner(
             .value;
         return Ok(());
     }
+    let cutoff_ts = if enabled() {
+        effective_policy(room_id)
+            .await?
+            .max_lifetime
+            .and_then(|lifetime| UnixMillis::now().get().checked_sub(lifetime))
+    } else {
+        None
+    };
     let mut conn = crate::data::db();
     *json = conn.transaction::<_, AppError, _>(async |conn| {
         // Writers and the content guard lock the same event row. A re-fetched
         // federation event cannot overwrite a committed expiry marker.
         diesel::sql_query("SELECT id FROM events WHERE id = $1 FOR UPDATE")
             .bind::<diesel::sql_types::Text,_>(event_id.as_str()).execute(conn).await?;
+        let affected_thread_roots =
+            crate::room::thread::collect_affected_thread_roots_with_conn(conn, room_id, event_id)
+                .await?;
         diesel::sql_query("INSERT INTO event_retention_expired(event_id, expired_at) VALUES ($1,$2) ON CONFLICT DO NOTHING")
             .bind::<diesel::sql_types::Text,_>(event_id.as_str()).bind::<diesel::sql_types::BigInt,_>(UnixMillis::now().get() as i64).execute(conn).await?;
         // The BEFORE trigger removes payload and unsigned bundles while preserving
@@ -176,8 +187,27 @@ async fn sanitize_json_inner(
             .bind::<diesel::sql_types::Text,_>(event_id.as_str()).execute(conn).await?;
         diesel::delete(event_searches::table.filter(event_searches::event_id.eq(event_id))).execute(conn).await?;
         diesel::delete(event_relations::table.filter(event_relations::event_id.eq(event_id).or(event_relations::child_id.eq(event_id)))).execute(conn).await?;
+        // If `event_id` itself was a thread root whose replies were just detached,
+        // drop its `threads` entry as well; if it was a reply, roll back or delete
+        // its thread root's `threads` row and `unsigned.m.relations.m.thread` summary.
+        diesel::delete(
+            threads::table
+                .filter(threads::room_id.eq(room_id))
+                .filter(threads::event_id.eq(event_id)),
+        )
+        .execute(conn)
+        .await?;
+        crate::room::thread::refresh_thread_roots_after_expiry_with_conn(
+            conn,
+            room_id,
+            event_id,
+            affected_thread_roots,
+            cutoff_ts,
+        )
+        .await?;
         diesel::delete(event_stickies::table.filter(event_stickies::event_id.eq(event_id))).execute(conn).await?;
-        diesel::delete(event_push_actions::table.filter(event_push_actions::event_id.eq(event_id))).execute(conn).await?;
+        crate::room::push_action::remove_actions_for_event_with_conn(conn, room_id, event_id)
+            .await?;
         diesel::update(delayed_events::table.filter(delayed_events::event_id.eq(event_id)))
             .set(delayed_events::content.eq(serde_json::json!({}))).execute(conn).await?;
         event_datas::table.find(event_id).select(event_datas::json_data).first::<Value>(conn).await.map_err(Into::into)

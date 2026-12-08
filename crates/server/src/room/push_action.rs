@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use diesel::prelude::*;
 use diesel::sql_types::{BigInt, Bool, Nullable, Text};
 use diesel_async::AsyncPgConnection;
@@ -31,6 +33,125 @@ struct AlreadyRead {
     seen: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn upsert_push_action_locked(
+    conn: &mut AsyncPgConnection,
+    room_id: &RoomId,
+    event_id: &EventId,
+    event_sn: Seqnum,
+    thread_id: Option<&EventId>,
+    topological_ordering: i64,
+    stream_ordering: i64,
+    user_id: &UserId,
+    notify: bool,
+    highlight: bool,
+) -> AppResult<()> {
+    lock_summary(conn, user_id, room_id).await?;
+    let action = NewDbEventPushAction {
+        room_id: room_id.to_owned(),
+        event_id: event_id.to_owned(),
+        event_sn,
+        user_id: user_id.to_owned(),
+        profile_tag: String::new(),
+        actions: serde_json::json!([]),
+        topological_ordering,
+        stream_ordering,
+        notify,
+        highlight,
+        unread: false,
+        thread_id: thread_id.map(ToOwned::to_owned),
+    };
+    if notify || highlight {
+        let session_id = format!("notify:{event_id}");
+        let session_type = if highlight {
+            "notification_highlight"
+        } else {
+            "notification"
+        };
+        let history_value = serde_json::json!({
+            "room_id": room_id,
+            "event_id": event_id,
+            "event_sn": event_sn,
+            "profile_tag": action.profile_tag,
+            "actions": action.actions,
+            "notify": notify,
+            "highlight": highlight,
+            "thread_id": action.thread_id,
+        });
+        diesel::sql_query(
+            "INSERT INTO user_sessions \
+             (user_id, session_id, session_type, value, expires_at, created_at) \
+             VALUES ($1, $2, $3, $4::jsonb::json, $5, $6) \
+             ON CONFLICT (user_id, session_id) DO UPDATE SET \
+             session_type = CASE WHEN user_sessions.session_type = 'notification_highlight' \
+                                 OR EXCLUDED.session_type = 'notification_highlight' \
+                                 THEN 'notification_highlight' ELSE 'notification' END, \
+             value = EXCLUDED.value, \
+             created_at = EXCLUDED.created_at",
+        )
+        .bind::<Text, _>(user_id.as_str())
+        .bind::<Text, _>(&session_id)
+        .bind::<Text, _>(session_type)
+        .bind::<Text, _>(history_value.to_string())
+        .bind::<BigInt, _>(i64::MAX)
+        .bind::<BigInt, _>(event_sn)
+        .execute(conn)
+        .await?;
+    }
+    // A retried append must not resurrect an action already removed by
+    // a receipt. Unthreaded covers all scopes; main and each thread
+    // cover only their own timeline.
+    let scope = action.thread_id.as_deref().map_or("main", EventId::as_str);
+    let read = diesel::sql_query(
+        "SELECT EXISTS (SELECT 1 FROM event_receipts \
+         WHERE user_id = $1 AND room_id = $2 AND event_sn >= $3 \
+         AND ty IN ('m.read', 'm.read.private') \
+         AND COALESCE(json_data->>'thread_id', '') IN ('', $4)) AS seen",
+    )
+    .bind::<Text, _>(user_id.as_str())
+    .bind::<Text, _>(room_id.as_str())
+    .bind::<BigInt, _>(event_sn)
+    .bind::<Text, _>(scope)
+    .get_result::<AlreadyRead>(conn)
+    .await?;
+    if read.seen {
+        return Ok(());
+    }
+    let inserted = diesel::insert_into(event_push_actions::table)
+        .values(&action)
+        .on_conflict_do_nothing()
+        .returning(event_push_actions::id)
+        .get_result::<i64>(conn)
+        .await
+        .optional()?;
+    if inserted.is_none() || (!notify && !highlight) {
+        return Ok(());
+    }
+    let conflict = if action.thread_id.is_some() {
+        "(user_id, room_id, thread_id) WHERE thread_id IS NOT NULL"
+    } else {
+        "(user_id, room_id) WHERE thread_id IS NULL"
+    };
+    diesel::sql_query(format!(
+        "INSERT INTO event_push_summaries \
+         (user_id, room_id, thread_id, notification_count, highlight_count, unread_count, stream_ordering) \
+         VALUES ($1, $2, $3, $4, $5, 0, $6) \
+         ON CONFLICT {conflict} DO UPDATE SET \
+         notification_count = event_push_summaries.notification_count + EXCLUDED.notification_count, \
+         highlight_count = event_push_summaries.highlight_count + EXCLUDED.highlight_count, \
+         stream_ordering = GREATEST(event_push_summaries.stream_ordering, EXCLUDED.stream_ordering)"
+    ))
+    .bind::<Text, _>(user_id.as_str())
+    .bind::<Text, _>(room_id.as_str())
+    .bind::<Nullable<Text>, _>(action.thread_id.as_deref().map(EventId::as_str))
+    .bind::<BigInt, _>(i64::from(notify))
+    .bind::<BigInt, _>(i64::from(highlight))
+    .bind::<BigInt, _>(stream_ordering)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 #[tracing::instrument]
 pub async fn upsert_push_action(
     room_id: &RoomId,
@@ -49,112 +170,159 @@ pub async fn upsert_push_action(
         .select((events::topological_ordering, events::stream_ordering))
         .first::<(i64, i64)>(&mut crate::data::db())
         .await?;
-    let action = NewDbEventPushAction {
-        room_id: room_id.to_owned(),
-        event_id: event_id.to_owned(),
-        event_sn,
-        user_id: user_id.to_owned(),
-        profile_tag: String::new(),
-        actions: serde_json::json!([]),
-        topological_ordering,
-        stream_ordering,
-        notify,
-        highlight,
-        unread: false,
-        thread_id,
-    };
     crate::data::db()
         .transaction::<_, AppError, _>(async |conn| {
-            lock_summary(conn, user_id, room_id).await?;
-            if notify || highlight {
-                let session_id = format!("notify:{event_id}");
-                let session_type = if highlight {
-                    "notification_highlight"
-                } else {
-                    "notification"
-                };
-                let history_value = serde_json::json!({
-                    "room_id": room_id,
-                    "event_id": event_id,
-                    "event_sn": event_sn,
-                    "profile_tag": action.profile_tag,
-                    "actions": action.actions,
-                    "notify": notify,
-                    "highlight": highlight,
-                    "thread_id": action.thread_id,
-                });
-                diesel::sql_query(
-                    "INSERT INTO user_sessions \
-                     (user_id, session_id, session_type, value, expires_at, created_at) \
-                     VALUES ($1, $2, $3, $4::jsonb::json, $5, $6) \
-                     ON CONFLICT (user_id, session_id) DO UPDATE SET \
-                     session_type = CASE WHEN user_sessions.session_type = 'notification_highlight' \
-                                         OR EXCLUDED.session_type = 'notification_highlight' \
-                                         THEN 'notification_highlight' ELSE 'notification' END, \
-                     value = EXCLUDED.value, \
-                     created_at = EXCLUDED.created_at",
-                )
-                .bind::<Text, _>(user_id.as_str())
-                .bind::<Text, _>(&session_id)
-                .bind::<Text, _>(session_type)
-                .bind::<Text, _>(history_value.to_string())
-                .bind::<BigInt, _>(i64::MAX)
-                .bind::<BigInt, _>(event_sn)
-                .execute(conn)
-                .await?;
-            }
-            // A retried append must not resurrect an action already removed by
-            // a receipt. Unthreaded covers all scopes; main and each thread
-            // cover only their own timeline.
-            let scope = action.thread_id.as_deref().map_or("main", EventId::as_str);
-            let read = diesel::sql_query(
-                "SELECT EXISTS (SELECT 1 FROM event_receipts \
-                 WHERE user_id = $1 AND room_id = $2 AND event_sn >= $3 \
-                 AND ty IN ('m.read', 'm.read.private') \
-                 AND COALESCE(json_data->>'thread_id', '') IN ('', $4)) AS seen",
+            upsert_push_action_locked(
+                conn,
+                room_id,
+                event_id,
+                event_sn,
+                thread_id.as_deref(),
+                topological_ordering,
+                stream_ordering,
+                user_id,
+                notify,
+                highlight,
             )
-            .bind::<Text, _>(user_id.as_str())
-            .bind::<Text, _>(room_id.as_str())
-            .bind::<BigInt, _>(event_sn)
-            .bind::<Text, _>(scope)
-            .get_result::<AlreadyRead>(conn)
+            .await
+        })
+        .await
+}
+
+/// Batch-persist push actions and summary increments for all eligible room recipients
+/// while preserving per-(user, room) receipt serialization and idempotency.
+pub async fn upsert_push_actions_batch(
+    room_id: &RoomId,
+    event_id: &EventId,
+    entries: &[(OwnedUserId, bool, bool)],
+) -> AppResult<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let (event_sn, thread_id) = event_points::table
+        .find(event_id)
+        .select((event_points::event_sn, event_points::thread_id))
+        .first::<(Seqnum, Option<OwnedEventId>)>(&mut crate::data::db())
+        .await?;
+    let (topological_ordering, stream_ordering) = events::table
+        .find(event_id)
+        .select((events::topological_ordering, events::stream_ordering))
+        .first::<(i64, i64)>(&mut crate::data::db())
+        .await?;
+
+    let mut ordered = entries.to_vec();
+    ordered.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for chunk in ordered.chunks(128) {
+        crate::data::db()
+            .transaction::<_, AppError, _>(async |conn| {
+                for (user_id, notify, highlight) in chunk {
+                    upsert_push_action_locked(
+                        conn,
+                        room_id,
+                        event_id,
+                        event_sn,
+                        thread_id.as_deref(),
+                        topological_ordering,
+                        stream_ordering,
+                        user_id,
+                        *notify,
+                        *highlight,
+                    )
+                    .await?;
+                }
+                Ok(())
+            })
             .await?;
-            if read.seen {
-                return Ok(());
-            }
-            let inserted = diesel::insert_into(event_push_actions::table)
-                .values(&action)
-                .on_conflict_do_nothing()
-                .returning(event_push_actions::id)
-                .get_result::<i64>(conn)
-                .await
-                .optional()?;
-            if inserted.is_none() || (!notify && !highlight) {
-                return Ok(());
-            }
-            let conflict = if action.thread_id.is_some() {
-                "(user_id, room_id, thread_id) WHERE thread_id IS NOT NULL"
-            } else {
-                "(user_id, room_id) WHERE thread_id IS NULL"
-            };
-            diesel::sql_query(format!(
-                "INSERT INTO event_push_summaries \
-                 (user_id, room_id, thread_id, notification_count, highlight_count, unread_count, stream_ordering) \
-                 VALUES ($1, $2, $3, $4, $5, 0, $6) \
-                 ON CONFLICT {conflict} DO UPDATE SET \
-                 notification_count = event_push_summaries.notification_count + EXCLUDED.notification_count, \
-                 highlight_count = event_push_summaries.highlight_count + EXCLUDED.highlight_count, \
-                 stream_ordering = GREATEST(event_push_summaries.stream_ordering, EXCLUDED.stream_ordering)"
-            ))
-            .bind::<Text, _>(user_id.as_str())
-            .bind::<Text, _>(room_id.as_str())
-            .bind::<Nullable<Text>, _>(action.thread_id.as_deref().map(EventId::as_str))
-            .bind::<BigInt, _>(i64::from(notify))
-            .bind::<BigInt, _>(i64::from(highlight))
-            .bind::<BigInt, _>(stream_ordering)
-            .execute(conn)
-            .await?;
-            Ok(())
+    }
+    Ok(())
+}
+
+/// Remove push actions and notification history for a redacted or retention-expired
+/// event and recompute affected users' room and thread `event_push_summaries`
+/// respecting their read-receipt cursors.
+pub async fn remove_actions_for_event_with_conn(
+    conn: &mut AsyncPgConnection,
+    room_id: &RoomId,
+    event_id: &EventId,
+) -> AppResult<()> {
+    let session_id = format!("notify:{event_id}");
+    let action_users = event_push_actions::table
+        .filter(event_push_actions::room_id.eq(room_id))
+        .filter(event_push_actions::event_id.eq(event_id))
+        .select(event_push_actions::user_id)
+        .load::<OwnedUserId>(conn)
+        .await?;
+    let session_users = user_sessions::table
+        .filter(user_sessions::session_id.eq(&session_id))
+        .select(user_sessions::user_id)
+        .load::<OwnedUserId>(conn)
+        .await?;
+
+    let mut affected: BTreeSet<OwnedUserId> = BTreeSet::new();
+    affected.extend(action_users);
+    affected.extend(session_users);
+    if affected.is_empty() {
+        return Ok(());
+    }
+
+    for user_id in affected {
+        lock_summary(conn, &user_id, room_id).await?;
+        diesel::delete(
+            event_push_actions::table
+                .filter(event_push_actions::user_id.eq(&user_id))
+                .filter(event_push_actions::room_id.eq(room_id))
+                .filter(event_push_actions::event_id.eq(event_id)),
+        )
+        .execute(conn)
+        .await?;
+        // Ensure no lingering actions at or behind the user's read receipts remain counted.
+        diesel::sql_query(
+            "DELETE FROM event_push_actions AS a \
+             WHERE a.user_id = $1 AND a.room_id = $2 \
+               AND EXISTS ( \
+                   SELECT 1 FROM event_receipts AS r \
+                   WHERE r.user_id = $1 AND r.room_id = $2 \
+                     AND r.ty IN ('m.read', 'm.read.private') \
+                     AND r.event_sn >= a.event_sn \
+                     AND ( \
+                         COALESCE(r.json_data->>'thread_id', '') = '' \
+                         OR (r.json_data->>'thread_id' = 'main' AND a.thread_id IS NULL) \
+                         OR r.json_data->>'thread_id' = a.thread_id \
+                     ) \
+               )",
+        )
+        .bind::<Text, _>(user_id.as_str())
+        .bind::<Text, _>(room_id.as_str())
+        .execute(conn)
+        .await?;
+        diesel::delete(
+            user_sessions::table
+                .filter(user_sessions::user_id.eq(&user_id))
+                .filter(user_sessions::session_id.eq(&session_id)),
+        )
+        .execute(conn)
+        .await?;
+        refresh_locked(conn, &user_id, room_id).await?;
+        diesel::sql_query(
+            "INSERT INTO event_receipts_notification_cursors (user_id, room_id, sn) \
+             VALUES ($1, $2, nextval('occur_sn_seq')) \
+             ON CONFLICT (user_id, room_id) DO UPDATE \
+             SET sn = GREATEST(event_receipts_notification_cursors.sn, EXCLUDED.sn)",
+        )
+        .bind::<Text, _>(user_id.as_str())
+        .bind::<Text, _>(room_id.as_str())
+        .execute(conn)
+        .await?;
+    }
+
+    Ok(())
+}
+
+pub async fn remove_actions_for_event(room_id: &RoomId, event_id: &EventId) -> AppResult<()> {
+    crate::data::db()
+        .transaction::<_, AppError, _>(async |conn| {
+            remove_actions_for_event_with_conn(conn, room_id, event_id).await
         })
         .await
 }
@@ -293,5 +461,8 @@ async fn refresh_locked(
     Ok(())
 }
 
+#[cfg(test)]
+#[path = "push_relations_visibility_review_tests.rs"]
+mod review_tests;
 #[cfg(test)]
 mod tests;

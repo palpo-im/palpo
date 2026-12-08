@@ -1,3 +1,7 @@
+use std::collections::HashSet;
+
+use diesel::prelude::*;
+use horme::RunQueryDsl;
 use palpo_core::Seqnum;
 use serde::Deserialize;
 
@@ -6,7 +10,8 @@ use crate::core::client::relation::RelationEventsResBody;
 use crate::core::events::TimelineEventType;
 use crate::core::events::relation::RelationType;
 use crate::core::identifiers::*;
-use crate::data::room::NewDbEventRelation;
+use crate::data::room::{DbEventRelation, NewDbEventRelation};
+use crate::data::schema::{event_points, event_relations, events};
 use crate::event::{BatchToken, SnPduEvent};
 use crate::room::timeline;
 use crate::{AppResult, data};
@@ -58,13 +63,11 @@ pub async fn paginate_relations_with_filter(
     dir: Direction,
 ) -> AppResult<RelationEventsResBody> {
     let prev_batch = from.map(|from| from.to_string());
-    let from = from
-        .map(|from| from.parse())
-        .transpose()?
-        .unwrap_or(match dir {
-            Direction::Forward => BatchToken::LIVE_MIN,
-            Direction::Backward => BatchToken::LIVE_MAX,
-        });
+    let raw_from_token: Option<BatchToken> = from.map(|from| from.parse()).transpose()?;
+    let from = raw_from_token.unwrap_or(match dir {
+        Direction::Forward => BatchToken::LIVE_MIN,
+        Direction::Backward => BatchToken::LIVE_MAX,
+    });
     let to: Option<BatchToken> = to.map(|to| to.parse()).transpose()?;
 
     // Use limit or else 10, with maximum 100
@@ -85,14 +88,17 @@ pub async fn paginate_relations_with_filter(
             target,
             filter_event_type.as_ref(),
             filter_rel_type.as_ref(),
+            raw_from_token,
             from,
             to,
             dir,
             limit,
+            depth,
+            recurse,
         )
         .await?
     } else {
-        let events: Vec<_> = crate::room::pdu_metadata::get_relations(
+        let (events, has_more) = get_relations_paged(
             user_id,
             room_id,
             target,
@@ -102,16 +108,26 @@ pub async fn paginate_relations_with_filter(
             to.map(|t| t.event_sn()),
             dir,
             limit,
+            depth,
         )
         .await?;
 
-        let next_token = match dir {
-            Direction::Forward => events
-                .last()
-                .map(|(_, pdu)| BatchToken::new_live(pdu.event_sn + 1)),
-            Direction::Backward => events
-                .last()
-                .map(|(_, pdu)| BatchToken::new_live(pdu.event_sn - 1)),
+        let legacy_max_probe = !recurse
+            && (raw_from_token.is_some_and(|t| t.event_sn() == Seqnum::MAX)
+                || to.is_some_and(|t| t.event_sn() == Seqnum::MAX));
+        let next_token = if has_more || legacy_max_probe {
+            match dir {
+                Direction::Forward => events
+                    .last()
+                    .and_then(|(_, pdu)| pdu.event_sn.checked_add(1))
+                    .map(BatchToken::new_live),
+                Direction::Backward => events
+                    .last()
+                    .and_then(|(_, pdu)| pdu.event_sn.checked_sub(1))
+                    .map(BatchToken::new_live),
+            }
+        } else {
+            None
         };
         (events, next_token)
     };
@@ -130,6 +146,7 @@ pub async fn paginate_relations_with_filter(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn get_relations(
     user_id: &UserId,
     room_id: &RoomId,
@@ -141,31 +158,199 @@ pub async fn get_relations(
     dir: Direction,
     limit: usize,
 ) -> AppResult<Vec<(Seqnum, SnPduEvent)>> {
-    let child_ty = child_ty.map(|t| t.to_string());
-    let rel_type = rel_type.map(|t| t.to_string());
-    let relations = data::room::get_event_relations(
-        room_id,
-        event_id,
-        child_ty.as_deref(),
-        rel_type.as_deref(),
-        from,
-        to,
-        matches!(dir, Direction::Forward),
-        limit,
+    let (events, _) = get_relations_paged(
+        user_id, room_id, event_id, child_ty, rel_type, from, to, dir, limit, 1,
     )
     .await?;
-    let mut pdus = Vec::with_capacity(relations.len());
+    Ok(events)
+}
+
+/// Collect transitive child relations up to `depth` within `room_id`, preventing cycles.
+/// Per Matrix v1.10 spec, traversal expands all relation types up to `depth`; callers
+/// then filter the returned events by `rel_type`, `child_ty`, pagination bounds, and visibility.
+async fn collect_transitive_relations(
+    room_id: &RoomId,
+    target: &EventId,
+    depth: u8,
+) -> AppResult<Vec<DbEventRelation>> {
+    let mut visited: HashSet<OwnedEventId> = HashSet::from([target.to_owned()]);
+    let mut frontier: Vec<OwnedEventId> = vec![target.to_owned()];
+    let mut collected: Vec<DbEventRelation> = Vec::new();
+
+    for _ in 0..depth {
+        if frontier.is_empty() {
+            break;
+        }
+        let mut level_rows: Vec<DbEventRelation> = Vec::new();
+        for chunk in frontier.chunks(512) {
+            let rows = event_relations::table
+                .filter(event_relations::room_id.eq(room_id))
+                .filter(event_relations::event_id.eq_any(chunk))
+                .order_by((
+                    event_relations::child_sn.asc(),
+                    event_relations::child_id.asc(),
+                ))
+                .load::<DbEventRelation>(&mut data::db())
+                .await?;
+            level_rows.extend(rows);
+        }
+        level_rows.sort_by(|a, b| {
+            a.child_sn
+                .cmp(&b.child_sn)
+                .then_with(|| a.child_id.cmp(&b.child_id))
+        });
+
+        let mut next_frontier = Vec::new();
+        for row in level_rows {
+            if visited.insert(row.child_id.clone()) {
+                next_frontier.push(row.child_id.clone());
+                collected.push(row);
+            }
+        }
+        frontier = next_frontier;
+    }
+
+    Ok(collected)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn get_relations_paged(
+    user_id: &UserId,
+    room_id: &RoomId,
+    event_id: &EventId,
+    child_ty: Option<&TimelineEventType>,
+    rel_type: Option<&RelationType>,
+    from: Seqnum,
+    to: Option<Seqnum>,
+    dir: Direction,
+    limit: usize,
+    depth: u8,
+) -> AppResult<(Vec<(Seqnum, SnPduEvent)>, bool)> {
+    if limit == 0 {
+        return Ok((Vec::new(), false));
+    }
+    let child_ty_str = child_ty.map(|t| t.to_string());
+    let rel_type_str = rel_type.map(|t| t.to_string());
+    let forward = matches!(dir, Direction::Forward);
+    let target_visible = limit.saturating_add(1);
+
+    if depth <= 1 {
+        let mut pdus = Vec::with_capacity(target_visible);
+        let batch_limit = target_visible.max(32);
+        let mut cursor_from = Some(from);
+        let mut seen_children = HashSet::new();
+
+        while let Some(current_from) = cursor_from {
+            if (forward && to.is_some_and(|t| current_from > t))
+                || (!forward && to.is_some_and(|t| current_from < t))
+            {
+                break;
+            }
+            let relations = data::room::get_event_relations(
+                room_id,
+                event_id,
+                child_ty_str.as_deref(),
+                rel_type_str.as_deref(),
+                current_from,
+                to,
+                forward,
+                batch_limit,
+            )
+            .await?;
+            let exhausted_db = relations.len() < batch_limit;
+            let last_sn = relations.last().map(|r| r.child_sn);
+
+            for relation in relations {
+                if !seen_children.insert(relation.child_id.clone()) {
+                    continue;
+                }
+                if let Ok(mut pdu) = timeline::get_pdu(&relation.child_id).await {
+                    if pdu.room_id != room_id || pdu.is_outlier || pdu.soft_failed {
+                        continue;
+                    }
+                    if pdu.sender != user_id {
+                        pdu.remove_sender_only_unsigned()?;
+                    }
+                    if pdu.user_can_see(user_id).await.unwrap_or(false) {
+                        pdus.push((relation.child_sn, pdu));
+                        if pdus.len() >= target_visible {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if pdus.len() >= target_visible || exhausted_db {
+                break;
+            }
+            cursor_from = last_sn.and_then(|sn| {
+                if forward {
+                    sn.checked_add(1)
+                } else {
+                    sn.checked_sub(1)
+                }
+            });
+        }
+
+        let has_more = pdus.len() > limit;
+        pdus.truncate(limit);
+        return Ok((pdus, has_more));
+    }
+
+    let mut relations = collect_transitive_relations(room_id, event_id, depth).await?;
+    relations.retain(|rel| {
+        if let Some(expected_ty) = child_ty_str.as_deref()
+            && rel.child_ty != expected_ty
+        {
+            return false;
+        }
+        if let Some(expected_rel) = rel_type_str.as_deref()
+            && rel.rel_type.as_deref() != Some(expected_rel)
+        {
+            return false;
+        }
+        if forward {
+            rel.child_sn >= from && to.is_none_or(|t| rel.child_sn <= t)
+        } else {
+            rel.child_sn <= from && to.is_none_or(|t| rel.child_sn >= t)
+        }
+    });
+
+    if forward {
+        relations.sort_by(|a, b| {
+            a.child_sn
+                .cmp(&b.child_sn)
+                .then_with(|| a.child_id.cmp(&b.child_id))
+        });
+    } else {
+        relations.sort_by(|a, b| {
+            b.child_sn
+                .cmp(&a.child_sn)
+                .then_with(|| b.child_id.cmp(&a.child_id))
+        });
+    }
+
+    let mut pdus = Vec::with_capacity(target_visible.min(relations.len()));
     for relation in relations {
         if let Ok(mut pdu) = timeline::get_pdu(&relation.child_id).await {
+            if pdu.room_id != room_id || pdu.is_outlier || pdu.soft_failed {
+                continue;
+            }
             if pdu.sender != user_id {
                 pdu.remove_sender_only_unsigned()?;
             }
             if pdu.user_can_see(user_id).await.unwrap_or(false) {
                 pdus.push((relation.child_sn, pdu));
+                if pdus.len() >= target_visible {
+                    break;
+                }
             }
         }
     }
-    Ok(pdus)
+
+    let has_more = pdus.len() > limit;
+    pdus.truncate(limit);
+    Ok((pdus, has_more))
 }
 
 /// Legacy relation tokens name absolute child identities with inclusive
@@ -196,17 +381,24 @@ fn relation_bound(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn get_publication_relations(
     user_id: &UserId,
     room_id: &RoomId,
     target: &EventId,
     child_ty: Option<&TimelineEventType>,
     rel_type: Option<&RelationType>,
+    raw_from_token: Option<BatchToken>,
     from: BatchToken,
     to: Option<BatchToken>,
     dir: Direction,
     limit: usize,
+    depth: u8,
+    recurse: bool,
 ) -> AppResult<(Vec<(Seqnum, SnPduEvent)>, Option<BatchToken>)> {
+    if limit == 0 {
+        return Ok((Vec::new(), None));
+    }
     let mut window = timeline::publication::Window::default();
     let from = relation_bound(from, true, dir, &mut window)?;
     let to = to
@@ -223,60 +415,279 @@ async fn get_publication_relations(
     };
     let child_ty = child_ty.map(ToString::to_string);
     let rel_type = rel_type.map(ToString::to_string);
-    let relations = data::room::get_event_relations_publication(
-        room_id,
-        target,
-        child_ty.as_deref(),
-        rel_type.as_deref(),
-        data::room::RelationPublicationWindow {
-            lower: window.lower,
-            upper: window.upper,
-            identity_lower: window.identity_lower,
-            identity_upper: window.identity_upper,
-            child_lower: window.child_lower,
-            child_upper: window.child_upper,
-            from: from.map(seek),
-            to: to.map(seek),
-        },
-        matches!(dir, Direction::Forward),
-        limit,
-    )
-    .await?;
-    let mut events = Vec::with_capacity(relations.len());
-    for relation in relations {
-        let mut pdu = match timeline::get_pdu(&relation.child_id).await {
-            Ok(pdu) => pdu,
-            Err(error) if error.is_not_found() => continue,
-            Err(error) => return Err(error),
-        };
-        if !pdu.user_can_see(user_id).await? {
-            continue;
-        }
-        if pdu.sender != user_id {
-            pdu.remove_sender_only_unsigned()?;
-        }
-        events.push((relation.child_sn, pdu));
-    }
-    let next = events.last().map(|(_, pdu)| {
-        let historic = if dir == Direction::Forward {
-            pdu.historic_token()
+    let forward = matches!(dir, Direction::Forward);
+    let mut pub_window = data::room::RelationPublicationWindow {
+        lower: window.lower,
+        upper: window.upper,
+        identity_lower: window.identity_lower,
+        identity_upper: window.identity_upper,
+        child_lower: window.child_lower,
+        child_upper: window.child_upper,
+        from: from.map(seek),
+        to: to.map(seek),
+    };
+    let target_visible = limit.saturating_add(1);
+
+    let mut events = Vec::with_capacity(target_visible);
+    let mut seen_children = HashSet::new();
+    let batch_size = target_visible.max(32);
+    loop {
+        let (relations, next_from) = if depth <= 1 {
+            let rows = data::room::get_event_relations_publication(
+                room_id,
+                target,
+                child_ty.as_deref(),
+                rel_type.as_deref(),
+                pub_window,
+                forward,
+                batch_size,
+            )
+            .await?;
+            let next = if rows.len() == batch_size {
+                rows.last().and_then(|(_, depth, sn)| {
+                    if forward {
+                        Some((*depth, *sn))
+                    } else if let Some(previous) = sn.checked_sub(1) {
+                        Some((*depth, previous))
+                    } else {
+                        depth.checked_sub(1).map(|d| (d, i64::MAX))
+                    }
+                })
+            } else {
+                None
+            };
+            (rows.into_iter().map(|(rel, ..)| rel).collect(), next)
         } else {
-            pdu.prev_historic_token()
+            (
+                filter_transitive_publication_relations(
+                    room_id,
+                    target,
+                    depth,
+                    child_ty.as_deref(),
+                    rel_type.as_deref(),
+                    pub_window,
+                    forward,
+                )
+                .await?,
+                None,
+            )
         };
-        BatchToken::new_publication_page_with_bounds(
-            window.lower,
-            window.upper,
-            historic
-                .topological_ordering()
-                .expect("historic relation cursor"),
-            historic.stream_ordering(),
-            window.identity_lower,
-            window.identity_upper,
-            window.child_lower,
-            window.child_upper,
-        )
-    });
+
+        for relation in relations {
+            if !seen_children.insert(relation.child_id.clone()) {
+                continue;
+            }
+            let mut pdu = match timeline::get_pdu(&relation.child_id).await {
+                Ok(pdu) => pdu,
+                Err(error) if error.is_not_found() => continue,
+                Err(error) => return Err(error),
+            };
+            if !pdu.user_can_see(user_id).await? {
+                continue;
+            }
+            if pdu.sender != user_id {
+                pdu.remove_sender_only_unsigned()?;
+            }
+            events.push((relation.child_sn, pdu));
+            if events.len() >= target_visible {
+                break;
+            }
+        }
+
+        if events.len() == target_visible {
+            break;
+        }
+        let Some(next) = next_from else { break };
+        pub_window.from = Some(next);
+    }
+
+    let has_more = events.len() > limit;
+    events.truncate(limit);
+
+    let preserve_page_cursor = !recurse
+        && matches!(raw_from_token, Some(BatchToken::PublicationPage { .. }))
+        && events.len() == limit;
+    let next = if has_more || preserve_page_cursor {
+        events.last().map(|(_, pdu)| {
+            let historic = if dir == Direction::Forward {
+                pdu.historic_token()
+            } else {
+                pdu.prev_historic_token()
+            };
+            BatchToken::new_publication_page_with_bounds(
+                window.lower,
+                window.upper,
+                historic
+                    .topological_ordering()
+                    .expect("historic relation cursor"),
+                historic.stream_ordering(),
+                window.identity_lower,
+                window.identity_upper,
+                window.child_lower,
+                window.child_upper,
+            )
+        })
+    } else {
+        None
+    };
     Ok((events, next))
+}
+
+async fn filter_transitive_publication_relations(
+    room_id: &RoomId,
+    target: &EventId,
+    depth: u8,
+    child_ty: Option<&str>,
+    rel_type: Option<&str>,
+    window: data::room::RelationPublicationWindow,
+    forward: bool,
+) -> AppResult<Vec<DbEventRelation>> {
+    if window
+        .lower
+        .zip(window.upper)
+        .is_some_and(|(lower, upper)| lower >= upper)
+        || window
+            .identity_lower
+            .zip(window.identity_upper)
+            .is_some_and(|(lower, upper)| lower >= upper)
+        || window
+            .child_lower
+            .zip(window.child_upper)
+            .is_some_and(|(lower, upper)| lower >= upper)
+    {
+        return Ok(Vec::new());
+    }
+
+    let mut candidates = collect_transitive_relations(room_id, target, depth).await?;
+    candidates.retain(|rel| {
+        if let Some(expected_ty) = child_ty
+            && rel.child_ty != expected_ty
+        {
+            return false;
+        }
+        if let Some(expected_rel) = rel_type
+            && rel.rel_type.as_deref() != Some(expected_rel)
+        {
+            return false;
+        }
+        if let Some(lower) = window.child_lower
+            && rel.child_sn < lower
+        {
+            return false;
+        }
+        if let Some(upper) = window.child_upper
+            && rel.child_sn >= upper
+        {
+            return false;
+        }
+        true
+    });
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let candidate_ids: Vec<OwnedEventId> = candidates.iter().map(|r| r.child_id.clone()).collect();
+    let by_child_id: std::collections::HashMap<OwnedEventId, DbEventRelation> = candidates
+        .into_iter()
+        .map(|r| (r.child_id.clone(), r))
+        .collect();
+
+    let mut ordered_ids: Vec<(OwnedEventId, i64, Seqnum)> = Vec::new();
+    for chunk in candidate_ids.chunks(512) {
+        let mut query = events::table
+            .filter(events::room_id.eq(room_id))
+            .filter(events::id.eq_any(chunk))
+            .filter(events::is_outlier.eq(false))
+            .filter(events::is_rejected.eq(false))
+            .filter(events::soft_failed.eq(false))
+            .into_boxed();
+
+        let mut published = event_points::table
+            .filter(event_points::room_id.eq(room_id))
+            .filter(event_points::live_published_sn.is_not_null())
+            .select(event_points::event_id)
+            .into_boxed();
+        if let Some(lower) = window.lower {
+            published = published.filter(event_points::live_published_sn.ge(lower));
+        }
+        if let Some(upper) = window.upper {
+            published = published.filter(event_points::live_published_sn.lt(upper));
+        }
+        let live = events::stream_ordering
+            .ge(0)
+            .and(events::id.eq_any(published));
+        if window.lower.is_none() {
+            query = query.filter(live.or(events::stream_ordering.lt(0)));
+        } else {
+            query = query.filter(live);
+        }
+        if let Some(lower) = window.identity_lower {
+            query = query.filter(events::stream_ordering.ge(lower));
+        }
+        if let Some(upper) = window.identity_upper {
+            query = query.filter(events::stream_ordering.lt(upper));
+        }
+        if forward {
+            if let Some((topo, stream)) = window.from {
+                query = query.filter(
+                    events::topological_ordering
+                        .gt(topo)
+                        .or(events::topological_ordering
+                            .eq(topo)
+                            .and(events::stream_ordering.gt(stream))),
+                );
+            }
+            if let Some((topo, stream)) = window.to {
+                query = query.filter(
+                    events::topological_ordering
+                        .lt(topo)
+                        .or(events::topological_ordering
+                            .eq(topo)
+                            .and(events::stream_ordering.le(stream))),
+                );
+            }
+        } else {
+            if let Some((topo, stream)) = window.from {
+                query = query.filter(
+                    events::topological_ordering
+                        .lt(topo)
+                        .or(events::topological_ordering
+                            .eq(topo)
+                            .and(events::stream_ordering.le(stream))),
+                );
+            }
+            if let Some((topo, stream)) = window.to {
+                query = query.filter(
+                    events::topological_ordering
+                        .gt(topo)
+                        .or(events::topological_ordering
+                            .eq(topo)
+                            .and(events::stream_ordering.gt(stream))),
+                );
+            }
+        }
+
+        let rows = query
+            .select((
+                events::id,
+                events::topological_ordering,
+                events::stream_ordering,
+            ))
+            .load::<(OwnedEventId, i64, Seqnum)>(&mut data::db())
+            .await?;
+        ordered_ids.extend(rows);
+    }
+
+    if forward {
+        ordered_ids.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
+    } else {
+        ordered_ids.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+    }
+
+    Ok(ordered_ids
+        .into_iter()
+        .filter_map(|(id, ..)| by_child_id.get(&id).cloned())
+        .collect())
 }
 
 #[cfg(test)]

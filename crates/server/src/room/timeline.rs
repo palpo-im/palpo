@@ -6,18 +6,23 @@ use horme::{OptionalExtension as _, RunQueryDsl};
 use serde::Deserialize;
 
 use crate::core::Seqnum;
+use crate::core::events::push_rules::{PushRulesEvent, PushRulesEventContent};
+use crate::core::events::relation::RelationType;
 use crate::core::events::room::canonical_alias::RoomCanonicalAliasEventContent;
 use crate::core::events::room::encrypted::Relation;
 use crate::core::events::room::member::MembershipState;
 use crate::core::events::{StateEventType, TimelineEventType};
 use crate::core::identifiers::*;
 use crate::core::presence::PresenceState;
-use crate::core::push::{Action, HighlightTweakValue, Tweak};
+use crate::core::push::{
+    Action, FlattenedJson, HighlightTweakValue, PushConditionPowerLevelsCtx, Ruleset, Tweak,
+};
 use crate::core::room_version_rules::RoomVersionRules;
 use crate::core::serde::{CanonicalJsonObject, CanonicalJsonValue, JsonValue, to_canonical_object};
 use crate::core::state::Event;
 use crate::data::room::{DbEvent, DbEventData, NewDbEventEdge};
 use crate::data::schema::*;
+use crate::data::sending::NewDbOutgoingRequest;
 use crate::data::{connect, coordination_connect, diesel_exists};
 use crate::event::{PduBuilder, PduEvent};
 use crate::room::{push_action, state, timeline};
@@ -421,6 +426,8 @@ async fn append_pdu_fenced(
     #[derive(Deserialize, Clone, Debug)]
     struct ExtractEventId {
         event_id: OwnedEventId,
+        #[serde(default)]
+        rel_type: Option<RelationType>,
     }
     #[derive(Deserialize, Clone, Debug)]
     struct ExtractRelatesToEventId {
@@ -455,7 +462,7 @@ async fn append_pdu_fenced(
                 // thread_id = Some(thread.event_id.clone());
                 super::thread::add_to_thread(&thread.event_id, pdu).await?;
             }
-            _ => {} // TODO: Aggregate other types
+            _ => {} // Handled below with extracted event_id and rel_type
         }
     }
     if !relates_added && let Ok(content) = pdu.get_content::<ExtractRelatesToEventId>() {
@@ -463,7 +470,7 @@ async fn append_pdu_fenced(
             &pdu.room_id,
             &content.relates_to.event_id,
             &pdu.event_id,
-            None,
+            content.relates_to.rel_type,
         )
         .await?;
     }
@@ -709,56 +716,102 @@ async fn append_pdu_fenced(
     let member_count = crate::room::joined_member_count(pdu.room_id()).await?;
 
     let mut recipients = super::get_our_real_users(&pdu.room_id).await?;
+    let invite_target = crate::user::pusher::local_invite_target(pdu);
     // Invited users do not receive ordinary room events. Only the exact local
     // target of this newly published invitation is an additional candidate.
-    if let Some(target) = crate::user::pusher::local_invite_target(pdu)
-        && !recipients.contains(&target)
+    if let Some(target) = &invite_target
+        && !recipients.contains(target)
     {
-        recipients.push(target);
+        recipients.push(target.clone());
     }
-    for user_id in &recipients {
-        if !crate::user::pusher::may_receive_push(user_id, pdu).await? {
-            continue;
-        }
+    let local_server = crate::config::server_name();
+    let candidate_recipients: Vec<OwnedUserId> = recipients
+        .into_iter()
+        .filter(|uid| uid.server_name() == local_server && uid != &pdu.sender)
+        .collect();
 
-        let rules_for_user = crate::user::get_push_rules(user_id).await?.global;
+    if !candidate_recipients.is_empty() {
+        let mut push_inputs = data::user::pusher::load_recipient_push_inputs(
+            &pdu.room_id,
+            &candidate_recipients,
+            &pdu.sender,
+        )
+        .await?;
+        let flattened_pdu = FlattenedJson::from_raw(&sync_pdu);
+        let power_levels_ctx = power_levels.as_ref().map(|pl| PushConditionPowerLevelsCtx {
+            users: pl.users.clone(),
+            users_default: pl.users_default,
+            notifications: pl.notifications.clone(),
+            rules: pl.rules.clone(),
+        });
 
-        let mut highlight = false;
-        let mut notify = false;
+        let mut push_action_entries: Vec<(OwnedUserId, bool, bool)> =
+            Vec::with_capacity(candidate_recipients.len());
+        let mut outbound_pushes: Vec<(OwnedUserId, String)> = Vec::new();
 
-        if let Some(power_levels) = &power_levels {
-            for action in data::user::pusher::get_actions(
-                user_id,
-                &rules_for_user,
-                power_levels,
-                &sync_pdu,
-                &pdu.room_id,
-                member_count,
-            )
-            .await?
+        for user_id in &candidate_recipients {
+            let Some(input) = push_inputs.remove(user_id) else {
+                continue;
+            };
+            let allowed = if input.membership == "join" {
+                pdu.user_can_see(user_id).await?
+            } else {
+                input.membership == "invite"
+                    && input.membership_event_id == pdu.event_id
+                    && invite_target.as_ref() == Some(user_id)
+            };
+            if !allowed {
+                continue;
+            }
+
+            let mut highlight = false;
+            let mut notify = false;
+
+            if !input.sender_ignored
+                && let Some(pl_ctx) = &power_levels_ctx
             {
-                match action {
-                    Action::Notify => notify = true,
-                    Action::SetTweak(Tweak::Highlight(HighlightTweakValue::Yes)) => {
-                        highlight = true;
-                    }
-                    _ => {}
-                };
-            }
-        }
-
-        if let Err(e) =
-            push_action::upsert_push_action(&pdu.room_id, &pdu.event_id, user_id, notify, highlight)
+                let rules_for_user = resolve_recipient_push_ruleset(user_id, input.raw_push_rules);
+                for action in data::user::pusher::evaluate_actions_with_ctx(
+                    user_id,
+                    input.display_name,
+                    input.is_direct,
+                    &rules_for_user,
+                    pl_ctx,
+                    &flattened_pdu,
+                    &pdu.room_id,
+                    member_count,
+                )
                 .await
-        {
-            error!("failed to upsert event push action: {}", e);
-        }
+                {
+                    match action {
+                        Action::Notify => notify = true,
+                        Action::SetTweak(Tweak::Highlight(HighlightTweakValue::Yes)) => {
+                            highlight = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
 
-        if notify {
-            for push_key in data::user::pusher::get_push_keys(user_id).await? {
-                crate::sending::send_push_pdu(&pdu.event_id, user_id, push_key).await?;
+            push_action_entries.push((user_id.clone(), notify, highlight));
+            if notify {
+                for push_key in input.push_keys {
+                    outbound_pushes.push((user_id.clone(), push_key));
+                }
             }
         }
+
+        if let Err(e) = push_action::upsert_push_actions_batch(
+            &pdu.room_id,
+            &pdu.event_id,
+            &push_action_entries,
+        )
+        .await
+        {
+            error!("failed to upsert batched event push actions: {}", e);
+        }
+
+        enqueue_outbound_pushes_batch(&pdu.event_id, outbound_pushes).await?;
     }
 
     let all_appservices = crate::appservice::all().await?;
@@ -854,6 +907,67 @@ async fn append_pdu_fenced(
         }
     }
 
+    Ok(())
+}
+
+fn resolve_recipient_push_ruleset(user_id: &UserId, raw: Option<JsonValue>) -> Ruleset {
+    let parsed = raw.and_then(|stored| {
+        serde_json::from_value::<PushRulesEventContent>(stored.clone())
+            .ok()
+            .or_else(|| {
+                serde_json::from_value::<PushRulesEvent>(stored)
+                    .ok()
+                    .map(|ev| ev.content)
+            })
+    });
+    let mut content =
+        parsed.unwrap_or_else(|| PushRulesEventContent::new(Ruleset::server_default(user_id)));
+    content
+        .global
+        .update_with_server_default(Ruleset::server_default(user_id));
+    content.global
+}
+
+async fn enqueue_outbound_pushes_batch(
+    pdu_id: &EventId,
+    targets: Vec<(OwnedUserId, String)>,
+) -> AppResult<()> {
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let kinds: Vec<crate::sending::OutgoingKind> = targets
+        .into_iter()
+        .map(|(uid, pushkey)| crate::sending::OutgoingKind::Push(uid, pushkey))
+        .collect();
+    connect()
+        .transaction::<_, AppError, _>(async |conn| {
+            for chunk in kinds.chunks(512) {
+                let rows: Vec<NewDbOutgoingRequest> = chunk
+                    .iter()
+                    .map(|kind| match kind {
+                        crate::sending::OutgoingKind::Push(uid, pushkey) => NewDbOutgoingRequest {
+                            kind: kind.name().to_owned(),
+                            appservice_id: None,
+                            user_id: Some(uid.clone()),
+                            pushkey: Some(pushkey.clone()),
+                            server_id: None,
+                            pdu_id: Some(pdu_id.to_owned()),
+                            edu_json: None,
+                        },
+                        _ => unreachable!(),
+                    })
+                    .collect();
+                diesel::insert_into(outgoing_requests::table)
+                    .values(&rows)
+                    .execute(conn)
+                    .await?;
+            }
+            Ok(())
+        })
+        .await?;
+    for kind in kinds {
+        crate::sending::notify(kind)?;
+    }
     Ok(())
 }
 
@@ -1504,6 +1618,7 @@ pub async fn redact_pdu(
                     .execute(conn)
                     .await?;
             }
+            push_action::remove_actions_for_event_with_conn(conn, &pdu.room_id, event_id).await?;
 
             Ok(())
         })

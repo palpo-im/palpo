@@ -1,4 +1,3 @@
-use diesel::prelude::*;
 use horme::RunQueryDsl;
 use salvo::prelude::*;
 use salvo::test::{RequestBuilder, ResponseExt, TestClient};
@@ -364,6 +363,47 @@ async fn run() {
         ));
     }
     mixed_identity_windows(&service, &user).await;
+    // Retained relation indices may refer to children whose PDU is gone.
+    // Scan past a full batch of missing children to find the visible tail.
+    let lower = sync(&service).await;
+    let mut missing = Vec::new();
+    for i in 0..33 {
+        let name = format!("missing-child-{i}");
+        missing.push(send(&service, &room, &name, relation(&root, &name)).await);
+    }
+    let tail = send(&service, &room, "visible-tail", relation(&root, "tail")).await;
+    for id in missing {
+        diesel::sql_query("DELETE FROM event_datas WHERE event_id = $1")
+            .bind::<diesel::sql_types::Text, _>(id.as_str())
+            .execute(&mut data::db())
+            .await
+            .unwrap();
+    }
+    let body = page(&service, &room, &root, "", &lower, None, "f", 2).await;
+    assert_eq!(ids(&body), vec![tail.to_string()]);
+
+    // A stored, malformed PDU is an internal error even when it is the only
+    // timestamp candidate. Pin its timestamp above all the other events.
+    diesel::sql_query("UPDATE events SET origin_server_ts = 4102444800000 WHERE id = $1")
+        .bind::<diesel::sql_types::Text, _>(tail.as_str())
+        .execute(&mut data::db())
+        .await
+        .unwrap();
+    diesel::sql_query("UPDATE event_datas SET json_data = '{}' WHERE event_id = $1")
+        .bind::<diesel::sql_types::Text, _>(tail.as_str())
+        .execute(&mut data::db())
+        .await
+        .unwrap();
+    let response = TestClient::get(format!(
+        "http://localhost/_matrix/client/v1/rooms/{room}/timestamp_to_event?ts=4102444800000&dir=f"
+    ))
+    .add_header("Authorization", authorization(), true)
+    .send(service.router())
+    .await;
+    assert_eq!(
+        response.status_code,
+        Some(StatusCode::INTERNAL_SERVER_ERROR)
+    );
 }
 
 #[test]

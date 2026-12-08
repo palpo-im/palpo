@@ -38,7 +38,7 @@ async fn get_status(
 
     if !presence_visible_to(&user_id, sender_id).await? {
         return Err(
-            MatrixError::unauthorized("you cannot get the presence state of this user").into(),
+            MatrixError::forbidden("you cannot get the presence state of this user", None).into(),
         );
     }
 
@@ -102,6 +102,9 @@ async fn set_status(
             .into());
         }
     }
+    if authed.appservice().is_some() && !crate::data::user::user_exists(&user_id).await? {
+        crate::user::create_user(user_id.clone(), None).await?;
+    }
     let SetPresenceReqBody {
         presence,
         status_msg,
@@ -125,7 +128,7 @@ async fn set_status(
         crate::user::presence::revised::touch(&user_id, client, presence.as_str()).await?;
     }
     #[cfg(not(feature = "unstable-msc4532"))]
-    crate::user::set_presence(authed.user_id(), Some(presence), status_msg.clone(), true).await?;
+    crate::user::set_presence(&user_id, Some(presence), status_msg.clone(), true).await?;
 
     empty_ok()
 }
@@ -135,6 +138,9 @@ async fn set_status(
 /// The same rule `/sync` applies. Authorizing a direct read on shared rooms alone would let
 /// any of them poll for presence the sender never agreed to share (MSC4495).
 async fn presence_visible_to(sender_id: &UserId, viewer_id: &UserId) -> AppResult<bool> {
+    if sender_id == viewer_id {
+        return Ok(true);
+    }
     #[cfg(feature = "unstable-msc4495")]
     {
         return crate::user::presence::sharing::may_see(sender_id, viewer_id).await;

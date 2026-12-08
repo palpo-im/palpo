@@ -111,6 +111,8 @@ pub async fn create_device(
 
     data::user::device::create_device(&user_id, &device_id, &token, body.display_name, None)
         .await?;
+    crate::user::mark_device_key_update(&user_id, &device_id).await?;
+    let _ = crate::user::send_device_key_update(&user_id, &device_id).await;
 
     empty_ok()
 }
@@ -142,6 +144,8 @@ pub async fn put_device(
     let Ok(device) = data::user::device::update_device(&user_id, &device_id, update).await else {
         return Err(MatrixError::not_found("device is not found.").into());
     };
+    crate::user::mark_device_key_update(&user_id, &device_id).await?;
+    let _ = crate::user::send_device_key_update(&user_id, &device_id).await;
     json_ok(to_admin_device_response(device))
 }
 

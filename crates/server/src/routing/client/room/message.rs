@@ -8,10 +8,11 @@ use crate::core::client::message::{
     CreateMessageReqArgs, CreateMessageWithTxnReqArgs, MessagesReqArgs, MessagesResBody,
     SendMessageResBody,
 };
+use crate::core::events::room::history_visibility::HistoryVisibility;
+use crate::core::events::room::member::{MembershipState, RoomMemberEventContent};
 use crate::core::events::{StateEventType, TimelineEventType};
 use crate::core::serde::to_canonical_value;
-use crate::core::{Direction, UnixMillis};
-use crate::data::diesel_exists;
+use crate::core::{Direction, Seqnum, UnixMillis};
 use crate::data::schema::*;
 use crate::event::BatchToken;
 use crate::room::timeline::{self, topolo};
@@ -41,6 +42,102 @@ fn appservice_timestamp(
     }
 }
 
+async fn joined_departure_snapshot(
+    user_id: &UserId,
+    mut event_id: OwnedEventId,
+    mut departure_sn: Seqnum,
+) -> AppResult<Option<Seqnum>> {
+    let mut visited = HashSet::new();
+    loop {
+        if !visited.insert(event_id.clone()) {
+            return Err(crate::AppError::internal(
+                "cycle in membership before-state",
+            ));
+        }
+        let Some(frame) = crate::data::room::get_pdu_before_frame_id(&event_id).await? else {
+            return Ok(None);
+        };
+        let previous = match room::state::get_state(
+            frame,
+            &StateEventType::RoomMember,
+            user_id.as_str(),
+        )
+        .await
+        {
+            Ok(previous) => previous,
+            Err(error) if error.is_not_found() => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if previous.get_content::<RoomMemberEventContent>()?.membership == MembershipState::Join {
+            return Ok(Some(departure_sn));
+        }
+        departure_sn = previous.event_sn;
+        event_id = previous.event_id.clone();
+    }
+}
+
+/// Verify room-level `/messages` readability and return any former-member departure cap
+/// so lazily-loaded `state` never leaks post-leave profile updates.
+async fn messages_state_until_sn(user_id: &UserId, room_id: &RoomId) -> AppResult<Option<Seqnum>> {
+    if !room::room_exists(room_id).await? {
+        return Err(MatrixError::forbidden("you aren't a member of the room", None).into());
+    }
+    let membership_row = room_users::table
+        .filter(room_users::room_id.eq(room_id))
+        .filter(room_users::user_id.eq(user_id))
+        .order_by(room_users::id.desc())
+        .select((
+            room_users::membership,
+            room_users::event_id,
+            room_users::event_sn,
+            room_users::forgotten,
+        ))
+        .first::<(String, OwnedEventId, Seqnum, bool)>(&mut crate::data::db())
+        .await;
+    let membership = horme::OptionalExtension::optional(membership_row)?;
+    match membership
+        .as_ref()
+        .map(|(m, eid, sn, forgotten)| (m.as_str(), eid, *sn, *forgotten))
+    {
+        Some(("join", ..)) => Ok(None),
+        Some(("invite", ..)) => {
+            let visibility = room::get_history_visibility(room_id).await?;
+            if matches!(
+                visibility,
+                HistoryVisibility::WorldReadable | HistoryVisibility::Invited
+            ) {
+                Ok(None)
+            } else {
+                Err(MatrixError::forbidden("you aren't a member of the room", None).into())
+            }
+        }
+        Some(("leave" | "ban", event_id, sn, forgotten)) => {
+            let visibility = room::get_history_visibility(room_id).await?;
+            if !forgotten
+                && let Some(departure) =
+                    joined_departure_snapshot(user_id, event_id.clone(), sn).await?
+            {
+                if visibility == HistoryVisibility::WorldReadable {
+                    return Ok(None);
+                }
+                return Ok(Some(departure));
+            }
+            if visibility == HistoryVisibility::WorldReadable {
+                Ok(None)
+            } else {
+                Err(MatrixError::forbidden("you aren't a member of the room", None).into())
+            }
+        }
+        _ => {
+            if room::get_history_visibility(room_id).await? == HistoryVisibility::WorldReadable {
+                Ok(None)
+            } else {
+                Err(MatrixError::forbidden("you aren't a member of the room", None).into())
+            }
+        }
+    }
+}
+
 /// #GET /_matrix/client/r0/rooms/{room_id}/messages
 /// Allows paginating through room history.
 #[endpoint]
@@ -52,47 +149,7 @@ pub(super) async fn get_messages(
     let authed = depot.authed_info()?;
     let sender_id = authed.user_id();
 
-    let is_joined = diesel_exists!(
-        room_users::table
-            .filter(room_users::room_id.eq(&args.room_id))
-            .filter(room_users::user_id.eq(sender_id))
-            .filter(room_users::membership.eq("join")),
-        &mut crate::data::db()
-    )?;
-    if !is_joined {
-        let forgotten_row = room_users::table
-            .filter(room_users::room_id.eq(&args.room_id))
-            .filter(room_users::user_id.eq(sender_id))
-            .filter(room_users::membership.eq("leave"))
-            .select((room_users::event_sn, room_users::forgotten))
-            .first::<(i64, bool)>(&mut crate::data::db())
-            .await;
-        let Some((_event_sn, forgotten)) = horme::OptionalExtension::optional(forgotten_row)?
-        else {
-            return Err(MatrixError::forbidden("you aren't a member of the room", None).into());
-        };
-        if forgotten {
-            return Err(MatrixError::forbidden("you aren't a member of the room", None).into());
-        }
-    }
-    // let until_tk = if !is_joined {
-    //     let Some((event_sn, forgotten)) = room_users::table
-    //         .filter(room_users::room_id.eq(&args.room_id))
-    //         .filter(room_users::user_id.eq(sender_id))
-    //         .filter(room_users::membership.eq("leave"))
-    //         .select((room_users::event_sn, room_users::forgotten))
-    //         .first::<(i64, bool)>(&mut connect()?)
-    //         .optional()?
-    //     else {
-    //         return Err(MatrixError::forbidden("you aren't a member of the room", None).into());
-    //     };
-    //     if forgotten {
-    //         return Err(MatrixError::forbidden("you aren't a member of the room", None).into());
-    //     }
-    //     get_batch_token_by_sn(event_sn).ok()
-    // } else {
-    //     args.to.as_ref().map(|to| to.parse()).transpose()?
-    // };
+    let departure_cap_sn = messages_state_until_sn(sender_id, &args.room_id).await?;
     let until_tk = args.to.as_ref().map(|to| to.parse()).transpose()?;
 
     let from_tk: BatchToken = args
@@ -127,6 +184,15 @@ pub(super) async fn get_messages(
     let next_token;
     let mut resp = MessagesResBody::default();
     let mut lazy_loaded = HashSet::new();
+    let mut page_anchor: Option<(OwnedEventId, Seqnum)> = None;
+    let mut observe_anchor = |pdu: &crate::SnPduEvent| {
+        if page_anchor
+            .as_ref()
+            .is_none_or(|(_, best_sn)| pdu.event_sn > *best_sn)
+        {
+            page_anchor = Some((pdu.event_id.clone(), pdu.event_sn));
+        }
+    };
     if timeline::publication::uses_publication(from_tk)
         || until_tk.is_some_and(timeline::publication::uses_publication)
     {
@@ -160,6 +226,7 @@ pub(super) async fn get_messages(
             }
         }
         for event in page.events.values() {
+            observe_anchor(event);
             lazy_loaded.insert(event.sender.clone());
         }
         next_token = page.end;
@@ -184,17 +251,7 @@ pub(super) async fn get_messages(
                 .await?;
 
                 for (_, event) in &events {
-                    // TODO: Remove this when these are resolved:
-                    // https://github.com/vector-im/element-android/issues/3417
-                    // https://github.com/vector-im/element-web/issues/21034
-                    // if !crate::room::lazy_loading.lazy_load_was_sent_before(
-                    // sender_id,
-                    // sender_id,
-                    // &body.room_id,
-                    // &event.sender,
-                    // )? {
-                    // lazy_loaded.insert(event.sender.clone());
-                    // }
+                    observe_anchor(event);
                     lazy_loaded.insert(event.sender.clone());
                 }
 
@@ -241,17 +298,7 @@ pub(super) async fn get_messages(
                 }
 
                 for (_, event) in &events {
-                    // TODO: Remove this when these are resolved:
-                    // https://github.com/vector-im/element-android/issues/3417
-                    // https://github.com/vector-im/element-web/issues/21034
-                    // if !crate::room::lazy_loading.lazy_load_was_sent_before(
-                    // sender_id,
-                    // authed.require_device_id()?,
-                    // &args.room_id,
-                    // &event.sender,
-                    // )? {
-                    // lazy_loaded.insert(event.sender.clone());
-                    // }
+                    observe_anchor(event);
                     lazy_loaded.insert(event.sender.clone());
                 }
                 next_token = events.last().map(|(_, pdu)| pdu.prev_historic_token());
@@ -265,17 +312,46 @@ pub(super) async fn get_messages(
         }
     }
     resp.state = Vec::new();
-    for ll_id in &lazy_loaded {
-        if let Ok(member_event) = room::get_state(
-            &args.room_id,
-            &StateEventType::RoomMember,
-            ll_id.as_str(),
-            None,
-        )
-        .await
+    if !lazy_loaded.is_empty() {
+        let token_cap_sn = if args.dir == Direction::Backward
+            && matches!(
+                from_tk,
+                BatchToken::Live { .. } | BatchToken::Historic { .. }
+            )
+            && from_tk.event_sn() < Seqnum::MAX
         {
-            resp.state
-                .push(member_event.to_state_event_for(sender_id, authed.device_id()));
+            Some(from_tk.event_sn())
+        } else {
+            None
+        };
+        let effective_cap_sn = match (departure_cap_sn, token_cap_sn) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let historical_frame_id = if let Some((anchor_id, anchor_sn)) = &page_anchor
+            && effective_cap_sn.is_none_or(|cap| *anchor_sn <= cap)
+            && let Ok(frame_id) = room::state::get_pdu_frame_id(anchor_id).await
+        {
+            Some(frame_id)
+        } else {
+            room::get_frame_id(&args.room_id, effective_cap_sn)
+                .await
+                .ok()
+        };
+
+        if let Some(frame_id) = historical_frame_id {
+            for ll_id in &lazy_loaded {
+                if let Ok(member_event) =
+                    room::state::get_state(frame_id, &StateEventType::RoomMember, ll_id.as_str())
+                        .await
+                    && departure_cap_sn.is_none_or(|cap| member_event.event_sn <= cap)
+                {
+                    resp.state
+                        .push(member_event.to_state_event_for(sender_id, authed.device_id()));
+                }
+            }
         }
     }
 

@@ -202,6 +202,7 @@ pub async fn upsert_device(body: JsonBody<UpsertDeviceReqBody>) -> EmptyResult {
     let body = body.into_inner();
     let user_id = localpart_to_user_id(&body.localpart)?;
     let device_id: OwnedDeviceId = body.device_id.into();
+    let mut changed = false;
     if data::user::device::is_device_exists(&user_id, &device_id).await? {
         if let Some(display_name) = body.display_name {
             data::user::device::update_device(
@@ -215,11 +216,17 @@ pub async fn upsert_device(body: JsonBody<UpsertDeviceReqBody>) -> EmptyResult {
                 },
             )
             .await?;
+            changed = true;
         }
     } else {
         let token = utils::random_string(64);
         data::user::device::create_device(&user_id, &device_id, &token, body.display_name, None)
             .await?;
+        changed = true;
+    }
+    if changed {
+        user::mark_device_key_update(&user_id, &device_id).await?;
+        let _ = user::send_device_key_update(&user_id, &device_id).await;
     }
     empty_ok()
 }
@@ -243,6 +250,8 @@ pub async fn update_device_display_name(
         },
     )
     .await?;
+    user::mark_device_key_update(&user_id, &device_id).await?;
+    let _ = user::send_device_key_update(&user_id, &device_id).await;
     empty_ok()
 }
 
@@ -272,11 +281,19 @@ pub async fn sync_devices(body: JsonBody<SyncDevicesReqBody>) -> EmptyResult {
         .map(|device| device.device_id.clone())
         .collect();
     user::remove_devices(&user_id, &removed).await?;
+    let mut added = Vec::new();
     for device_id_str in &body.devices {
         if !current_ids.contains(device_id_str) {
             let device_id: OwnedDeviceId = device_id_str.as_str().into();
             let token = utils::random_string(64);
             data::user::device::create_device(&user_id, &device_id, &token, None, None).await?;
+            added.push(device_id);
+        }
+    }
+    if let Some(first_added) = added.first() {
+        user::mark_device_key_update(&user_id, first_added).await?;
+        for device_id in &added {
+            let _ = user::send_device_key_update(&user_id, device_id).await;
         }
     }
     empty_ok()
