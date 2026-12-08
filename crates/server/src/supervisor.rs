@@ -262,7 +262,7 @@ impl Supervisor {
                 record: Arc::clone(&record),
                 clean_shutdown: false,
             };
-            let mut first_tick = true;
+            let mut delay_before_step = !run_immediately;
 
             loop {
                 if supervisor.is_shutting_down() {
@@ -270,12 +270,11 @@ impl Supervisor {
                     break;
                 }
 
-                if !(first_tick && run_immediately) && supervisor.sleep_or_shutdown(interval).await
-                {
+                if delay_before_step && supervisor.sleep_or_shutdown(interval).await {
                     guard.clean_shutdown = true;
                     break;
                 }
-                first_tick = false;
+                delay_before_step = true;
 
                 if supervisor.is_shutting_down() {
                     guard.clean_shutdown = true;
@@ -313,7 +312,7 @@ impl Supervisor {
                         }
                         // Retry immediately after the backoff delay rather than waiting an
                         // additional full interval before attempting recovery.
-                        first_tick = true;
+                        delay_before_step = false;
                     }
                 }
             }

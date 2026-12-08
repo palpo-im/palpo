@@ -97,7 +97,7 @@ async fn unit_isolated_supervisor_recovers_panics_and_drains_on_shutdown() {
         initial_backoff: Duration::from_millis(10),
         max_backoff: Duration::from_millis(40),
         crash_loop_threshold: 2,
-        crash_loop_window: Duration::from_secs(10),
+        crash_loop_window: Duration::from_millis(350),
     };
 
     {
@@ -105,8 +105,8 @@ async fn unit_isolated_supervisor_recovers_panics_and_drains_on_shutdown() {
         let should_panic = Arc::clone(&should_panic);
         sup.spawn_periodic(
             "unit_flaky_worker",
-            Duration::from_millis(15),
-            true,
+            Duration::from_millis(500),
+            false,
             policy,
             move || {
                 let attempts = Arc::clone(&attempts);
@@ -228,7 +228,7 @@ fn review_multi_instance_keypair_coherent_caches_supervision_and_ops_security() 
                 "allow_outgoing": false,
                 "idle_timeout": 5000,
                 "offline_timeout": 20000,
-                "timeout_remote_users": true
+                "timeout_remote_users": false
             }
         }))
         .unwrap();
@@ -618,11 +618,32 @@ fn review_multi_instance_keypair_coherent_caches_supervision_and_ops_security() 
         assert_eq!(active_row.currently_active, Some(true));
         let base_ms = active_row.last_active_at.unwrap().0;
 
+        // Neither old remote users nor local rows with recent activity may
+        // consume the entire batch before the eligible local user.
+        diesel::sql_query(
+            "INSERT INTO user_presences (user_id, state, updated_at, last_active_at)
+             SELECT '@remote' || n || ':elsewhere.test', 'online', 0, 0
+             FROM generate_series(1, 500) n
+             UNION ALL
+             SELECT '@recent' || n || ':' || $1, 'online', 0, $2
+             FROM generate_series(1, 500) n",
+        )
+        .bind::<diesel::sql_types::Text, _>(alice.server_name().as_str())
+        .bind::<diesel::sql_types::BigInt, _>(base_ms as i64 + 6000)
+        .execute(&mut data::db())
+        .await
+        .unwrap();
         // Sweep after 6s (>= idle_timeout 5s, < offline_timeout 20s) -> `unavailable`.
         let idled = crate::user::presence::sweep_presence_timeouts(UnixMillis(base_ms + 6_000))
             .await
             .unwrap();
         assert_eq!(idled, 1);
+        diesel::sql_query(
+            "DELETE FROM user_presences WHERE user_id LIKE '@recent%' OR user_id LIKE '@remote%'",
+        )
+        .execute(&mut data::db())
+        .await
+        .unwrap();
         let idle_event = data::user::last_presence(&alice).await.unwrap();
         assert_eq!(idle_event.content.presence, PresenceState::Unavailable);
         assert_eq!(idle_event.content.status_msg.as_deref(), Some("Focusing"));

@@ -386,18 +386,43 @@ pub async fn expire_stale_presences(
     connect()
         .transaction::<_, crate::DataError, _>(async |conn| {
             lock_presence_stream(conn).await?;
-            let candidates = user_presences::table
+            let cutoff = |timeout| {
+                now.0
+                    .checked_sub(timeout)
+                    .filter(|_| timeout > 0)
+                    .map(|value| i64::try_from(value).unwrap_or(i64::MAX))
+            };
+            let due = diesel::dsl::sql::<diesel::sql_types::Bool>(
+                "(COALESCE(last_active_at, updated_at) <= ",
+            )
+            .bind::<diesel::sql_types::Nullable<diesel::sql_types::BigInt>, _>(cutoff(
+                offline_timeout_ms,
+            ))
+            .sql(" OR (state = 'online' AND COALESCE(last_active_at, updated_at) <= ")
+            .bind::<diesel::sql_types::Nullable<diesel::sql_types::BigInt>, _>(cutoff(
+                idle_timeout_ms,
+            ))
+            .sql("))");
+            let mut query = user_presences::table
                 .filter(user_presences::state.eq_any(["online", "unavailable"]))
-                .order(user_presences::updated_at.asc())
+                .filter(due)
+                .into_boxed();
+            if !timeout_remote_users {
+                query = query.filter(
+                    diesel::dsl::sql::<diesel::sql_types::Bool>(
+                        "substr(user_id, strpos(user_id, ':') + 1) = ",
+                    )
+                    .bind::<diesel::sql_types::Text, _>(local_server.as_str()),
+                );
+            }
+            let candidates = query
+                .order((user_presences::updated_at.asc(), user_presences::id.asc()))
                 .limit(500)
                 .load::<DbPresence>(conn)
                 .await?;
 
             let mut changed = Vec::new();
             for row in candidates {
-                if !timeout_remote_users && row.user_id.server_name() != local_server {
-                    continue;
-                }
                 let activity_at = row.last_active_at.unwrap_or(row.updated_at);
                 let elapsed_ms = now.0.saturating_sub(activity_at.0);
                 let current_state = row.state.as_deref().unwrap_or_default();
