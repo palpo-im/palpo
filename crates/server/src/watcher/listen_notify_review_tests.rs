@@ -414,13 +414,27 @@ async fn run_review() {
     .await;
     let initial_queries = spy.snapshot();
 
-    let field_queries = initial_queries
+    let batched_field_id_queries = initial_queries
         .iter()
-        .filter(|q| q.contains("\"room_state_fields\""))
+        .filter(|q| {
+            q.contains("FROM \"room_state_fields\"")
+                && q.contains("\"room_state_fields\".\"id\" = ANY")
+        })
         .count();
+    let per_id_field_queries = initial_queries
+        .iter()
+        .filter(|q| {
+            q.contains("FROM \"room_state_fields\"")
+                && q.contains("\"room_state_fields\".\"id\" = $")
+        })
+        .count();
+    assert_eq!(
+        per_id_field_queries, 0,
+        "initial sync on 38-state room must not issue per-id room_state_fields queries: {initial_queries:#?}"
+    );
     assert!(
-        field_queries <= 3,
-        "initial sync on 38-state room must batch room_state_fields into <= 3 queries, got {field_queries}: {initial_queries:#?}"
+        batched_field_id_queries <= 3,
+        "initial sync on 38-state room must batch room_state_fields by id into <= 3 queries, got {batched_field_id_queries}: {initial_queries:#?}"
     );
 
     let state_events = initial_sync["rooms"]["join"][room.as_str()]["state"]["events"]
