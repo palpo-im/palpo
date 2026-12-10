@@ -6,8 +6,6 @@
 //! - `/typing` cross-user `403` + overflow-safe timeout and `/presence` `403` vs `401` + AS
 //!   puppeting
 //! - Admin & MAS device modification `e2e_key_changes` emission
-use std::time::Duration;
-
 use diesel::prelude::*;
 use horme::RunQueryDsl;
 use salvo::prelude::*;
@@ -892,14 +890,15 @@ async fn run_review() {
         json!({ "msgtype": "m.text", "body": "secret before leaver joined" }),
     )
     .await;
-    let pre_join_ts: UnixMillis = events::table
-        .find(&pre_join_msg)
-        .select(events::origin_server_ts)
-        .first(&mut data::db())
+    // Make the hidden message the only backward candidate. Room setup events
+    // can remain visible under the earlier shared history visibility.
+    let pre_join_ts = UnixMillis(1);
+    diesel::update(events::table.find(&pre_join_msg))
+        .set(events::origin_server_ts.eq(pre_join_ts))
+        .execute(&mut data::db())
         .await
         .unwrap();
 
-    tokio::time::sleep(Duration::from_millis(20)).await;
     ok_req(
         &service,
         "tok-alice",
@@ -912,7 +911,6 @@ async fn run_review() {
         TestClient::post(room_v3(&joined_room, "join")).json(&json!({})),
     )
     .await;
-    tokio::time::sleep(Duration::from_millis(10)).await;
     let during_join_msg = send_message(
         &service,
         "tok-alice",

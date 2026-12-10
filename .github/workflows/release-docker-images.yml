@@ -9,31 +9,30 @@ on:
 
 permissions:
   contents: read
-  packages: write
-  id-token: write # needed for signing the images with GitHub OIDC Token
 
 env:
   REGISTRY: ghcr.io
 
 jobs:
-  quality:
+  validate:
     name: Validate the exact release commit
-    if: github.repository_owner == 'palpo-im'
-    permissions:
-      contents: read
-    uses: ./.github/workflows/quality-control.yml
+    if: github.repository_owner == 'palpo-im' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    uses: ./.github/workflows/release-checks.yml
 
-  federation:
-    name: Validate release interoperability
-    if: github.repository_owner == 'palpo-im'
+  binaries:
+    name: Release binary artifacts
+    needs: validate
+    if: github.repository_owner == 'palpo-im' && github.event_name == 'push' && github.ref_type == 'tag'
     permissions:
-      contents: read
-    uses: ./.github/workflows/complement.yml
-    with:
-      require_clean_suite: true
+      contents: write
+    uses: ./.github/workflows/publish-binaries.yml
 
   build:
-    needs: [quality, federation]
+    needs: validate
+    if: github.repository_owner == 'palpo-im'
+    permissions:
+      contents: read
+      packages: write
     name: Build image for ${{ matrix.platform }}
     runs-on: ${{ matrix.runs_on }}
     strategy:
@@ -150,6 +149,10 @@ jobs:
   merge:
     name: Push merged images to ${{ matrix.repository }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write # needed for signing the images with GitHub OIDC Token
     # FIFO follows queue arrival, not commit order. Keep the lock through signing
     # and also reject a stale branch revision after acquiring it.
     concurrency:

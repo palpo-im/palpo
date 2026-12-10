@@ -27,26 +27,16 @@ on:
       - 'crates/data/migrations/**'
       - 'tests/complement/**'
       - '.github/workflows/complement.yml'
-  push:
-    branches:
-      - main
-    paths:
-      - '**.rs'
-      - '**.sh'
-      - 'tests/mixed_federation*.py'
-      - 'tests/complement_regressions*.py'
-      - 'tests/complement_baseline*.py'
-      - '**/Cargo.toml'
-      - 'Cargo.lock'
-      - 'crates/data/migrations/**'
-      - 'tests/complement/**'
-      - '.github/workflows/complement.yml'
   workflow_dispatch:
     inputs:
       require_clean_suite:
         description: Require zero Complement failures and successful Go exit
         type: boolean
         default: false
+
+concurrency:
+  group: complement-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
   run:

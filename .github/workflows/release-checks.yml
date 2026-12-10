@@ -1,0 +1,18 @@
+name: Release checks
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    name: Validate release quality
+    uses: ./.github/workflows/quality-control.yml
+
+  federation:
+    name: Validate release interoperability
+    uses: ./.github/workflows/complement.yml
+    with:
+      require_clean_suite: true
