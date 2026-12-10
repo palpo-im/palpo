@@ -197,6 +197,7 @@ async fn validate_uploaded_device_keys(
             .map(ToString::to_string)
             .collect();
         let known_signing_pubs = signature::signing_public_keys(user_id, &extra_key_ids).await?;
+        let mut lacks_cross_signing_keys = None;
 
         for sig_key_id in user_sigs.keys() {
             if sig_key_id == &ed25519_key_id {
@@ -213,6 +214,20 @@ async fn validate_uploaded_device_keys(
                     sig_key_id,
                     known_pub.encode().as_str(),
                 )?;
+            } else if sig_key_id.algorithm() == DeviceKeyAlgorithm::Ed25519
+                && is_ed25519_public_key_b64(sig_key_id.key_name().as_str())
+                && user_lacks_cross_signing_keys(user_id, &mut lacks_cross_signing_keys).await?
+            {
+                // During initial cross-signing bootstrap (before any cross-signing keys exist for
+                // the user), `matrix-sdk` signs `device_keys` with its newly generated
+                // `ed25519:<base64_public_key>` self-signing key and sends `/keys/upload` ahead of
+                // `/keys/device_signing/upload`. Verify the signature against that embedded key.
+                verify_single_device_key_signature(
+                    raw_value,
+                    user_id,
+                    sig_key_id,
+                    sig_key_id.key_name().as_str(),
+                )?;
             } else {
                 return Err(crate::MatrixError::invalid_param(
                     "Unknown signing key in uploaded device keys.",
@@ -223,6 +238,24 @@ async fn validate_uploaded_device_keys(
     }
 
     Ok(())
+}
+
+fn is_ed25519_public_key_b64(key_name: &str) -> bool {
+    Base64::parse(key_name).is_ok_and(|decoded: Base64| decoded.as_bytes().len() == 32)
+}
+
+async fn user_lacks_cross_signing_keys(
+    user_id: &UserId,
+    cached: &mut Option<bool>,
+) -> crate::AppResult<bool> {
+    if let Some(allowed) = *cached {
+        return Ok(allowed);
+    }
+    let allowed = crate::user::get_master_key(user_id).await?.is_none()
+        && crate::user::get_self_signing_key(user_id).await?.is_none()
+        && crate::user::get_user_signing_key(user_id).await?.is_none();
+    *cached = Some(allowed);
+    Ok(allowed)
 }
 
 fn verify_single_device_key_signature(
@@ -541,6 +574,80 @@ mod fallback_tests {
             crate::sync_v3::sync_events(&user, &device, &idle_args)
                 .await
                 .is_ok()
+        );
+    }
+}
+
+#[cfg(test)]
+mod pre_bootstrap_sig_unit_tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::core::signatures::{Ed25519KeyPair, sign_json};
+
+    fn self_describing_pair() -> (Ed25519KeyPair, String) {
+        let der = Ed25519KeyPair::generate().unwrap();
+        let probe = Ed25519KeyPair::from_der(&der, "probe".to_owned()).unwrap();
+        let pub_b64 =
+            Base64::<crate::core::serde::base64::Standard, _>::new(probe.public_key()).encode();
+        let pair = Ed25519KeyPair::from_der(&der, pub_b64.clone()).unwrap();
+        (pair, pub_b64)
+    }
+
+    #[test]
+    fn self_describing_ed25519_signature_verifies_and_rejects_forgery() {
+        let user = UserId::parse("@alice:example.org").unwrap();
+        let dev_der = Ed25519KeyPair::generate().unwrap();
+        let dev_pair = Ed25519KeyPair::from_der(&dev_der, "DEV1".to_owned()).unwrap();
+        let dev_pub =
+            Base64::<crate::core::serde::base64::Standard, _>::new(dev_pair.public_key()).encode();
+        let (ssk_pair, ssk_pub) = self_describing_pair();
+        let (other_pair, _) = self_describing_pair();
+
+        assert!(is_ed25519_public_key_b64(&ssk_pub));
+        assert!(!is_ed25519_public_key_b64("DEV1"));
+        assert!(!is_ed25519_public_key_b64("not-valid-base64!!!"));
+
+        let mut canonical: CanonicalJsonObject = serde_json::from_value(json!({
+            "user_id": user,
+            "device_id": "DEV1",
+            "algorithms": ["m.olm.v1.curve25519-aes-sha2", "m.megolm.v1.aes-sha2"],
+            "keys": {
+                "ed25519:DEV1": dev_pub,
+            }
+        }))
+        .unwrap();
+        sign_json(user.as_str(), &dev_pair, &mut canonical).unwrap();
+        sign_json(user.as_str(), &ssk_pair, &mut canonical).unwrap();
+        let raw = serde_json::to_value(&canonical).unwrap();
+
+        let ssk_id_str = format!("ed25519:{ssk_pub}");
+        let ssk_key_id = DeviceKeyId::parse(&ssk_id_str).expect("valid cross-signing key id");
+        verify_single_device_key_signature(
+            &raw,
+            &user,
+            &ssk_key_id,
+            ssk_key_id.key_name().as_str(),
+        )
+        .expect("valid pre-bootstrap self-signing signature should verify");
+
+        // Replace signature bytes with a signature produced by a different key under the claimed
+        // ID.
+        let mut forged_canonical = canonical;
+        sign_json(user.as_str(), &other_pair, &mut forged_canonical).unwrap();
+        let mut forged_raw = serde_json::to_value(&forged_canonical).unwrap();
+        let wrong_sig = forged_raw["signatures"][user.as_str()]
+            [format!("ed25519:{}", other_pair.version())]
+        .clone();
+        forged_raw["signatures"][user.as_str()][ssk_key_id.as_str()] = wrong_sig;
+        assert!(
+            verify_single_device_key_signature(
+                &forged_raw,
+                &user,
+                &ssk_key_id,
+                ssk_key_id.key_name().as_str(),
+            )
+            .is_err()
         );
     }
 }
