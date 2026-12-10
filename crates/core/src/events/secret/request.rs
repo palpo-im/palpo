@@ -127,6 +127,13 @@ pub enum SecretName {
     #[palpo_enum(rename = "m.megolm_backup.v1")]
     RecoveryKey,
 
+    /// Dehydration key, using the unstable name defined in [MSC3814].
+    ///
+    /// [MSC3814]: https://github.com/matrix-org/matrix-spec-proposals/pull/3814
+    #[cfg(feature = "unstable-msc3814")]
+    #[palpo_enum(rename = "org.matrix.msc3814")]
+    DehydrationKey,
+
     #[doc(hidden)]
     #[salvo(schema(skip))]
     _Custom(PrivOwnedStr),
@@ -135,6 +142,30 @@ pub enum SecretName {
 impl From<SecretName> for GlobalAccountDataEventType {
     fn from(value: SecretName) -> Self {
         GlobalAccountDataEventType::from(value.as_str())
+    }
+}
+
+#[cfg(all(test, feature = "unstable-msc3814"))]
+mod dehydration_tests {
+    use serde_json::json;
+    use strass::assert_let;
+
+    use super::{RequestAction, SecretName, ToDeviceSecretRequestEventContent};
+
+    #[test]
+    fn dehydration_key_secret_request_roundtrips() {
+        let json = json!({
+            "name": "org.matrix.msc3814",
+            "action": "request",
+            "requesting_device_id": "XYZxyz",
+            "request_id": "dehydration-key-request",
+        });
+        let content =
+            serde_json::from_value::<ToDeviceSecretRequestEventContent>(json.clone()).unwrap();
+
+        assert_eq!(serde_json::to_value(&content).unwrap(), json);
+        assert_let!(RequestAction::Request(request) = content.action);
+        assert_eq!(request.name, SecretName::DehydrationKey);
     }
 }
 
