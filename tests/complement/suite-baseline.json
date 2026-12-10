@@ -16,7 +16,7 @@
       "count": 1,
       "owner": "@chrislearn",
       "reason": "Synapse-specific shared-secret admin registration endpoint is not implemented or advertised by Palpo.",
-      "expires": "2026-12-10"
+      "expires": "2027-03-10"
     },
     {
       "package": "github.com/matrix-org/complement/tests/csapi",
@@ -25,7 +25,7 @@
       "count": 1,
       "owner": "@chrislearn",
       "reason": "Synapse-specific shared-secret admin registration endpoint is not implemented or advertised by Palpo.",
-      "expires": "2026-12-10"
+      "expires": "2027-03-10"
     },
     {
       "package": "github.com/matrix-org/complement/tests/csapi",
@@ -34,7 +34,7 @@
       "count": 1,
       "owner": "@chrislearn",
       "reason": "Synapse-specific shared-secret admin registration endpoint is not implemented or advertised by Palpo.",
-      "expires": "2026-12-10"
+      "expires": "2027-03-10"
     },
     {
       "package": "github.com/matrix-org/complement/tests/csapi",
@@ -43,7 +43,7 @@
       "count": 1,
       "owner": "@chrislearn",
       "reason": "Synapse-specific shared-secret admin registration endpoint is not implemented or advertised by Palpo.",
-      "expires": "2026-12-10"
+      "expires": "2027-03-10"
     },
     {
       "package": "github.com/matrix-org/complement/tests/csapi",
@@ -52,7 +52,7 @@
       "count": 1,
       "owner": "@chrislearn",
       "reason": "Synapse-specific shared-secret admin registration endpoint is not implemented or advertised by Palpo.",
-      "expires": "2026-12-10"
+      "expires": "2027-03-10"
     },
     {
       "package": "github.com/matrix-org/complement/tests/csapi",
@@ -61,7 +61,7 @@
       "count": 1,
       "owner": "@chrislearn",
       "reason": "Synapse-specific shared-secret admin registration endpoint is not implemented or advertised by Palpo.",
-      "expires": "2026-12-10"
+      "expires": "2027-03-10"
     },
     {
       "package": "github.com/matrix-org/complement/tests/csapi",
@@ -70,7 +70,7 @@
       "count": 1,
       "owner": "@chrislearn",
       "reason": "Pinned upstream unconditionally skips this incremental archived-room variant because Synapse omits the room.",
-      "expires": "2026-12-10"
+      "expires": "2027-03-10"
     },
     {
       "package": "github.com/matrix-org/complement/tests",
@@ -79,7 +79,7 @@
       "count": 1,
       "owner": "@chrislearn",
       "reason": "Partial-state send_join is not advertised by Palpo; upstream explicitly detects the unsupported capability.",
-      "expires": "2026-12-10"
+      "expires": "2027-03-10"
     },
     {
       "package": "github.com/matrix-org/complement/tests",
@@ -88,7 +88,7 @@
       "count": 1,
       "owner": "@chrislearn",
       "reason": "Pinned upstream case is restricted to Synapse/conduwuit media behavior; Palpo HTTP header regressions run separately.",
-      "expires": "2026-12-10"
+      "expires": "2027-03-10"
     },
     {
       "package": "github.com/matrix-org/complement/tests",
@@ -97,7 +97,7 @@
       "count": 1,
       "owner": "@chrislearn",
       "reason": "Pinned upstream case is restricted to Synapse/conduwuit media behavior; Palpo HTTP header regressions run separately.",
-      "expires": "2026-12-10"
+      "expires": "2027-03-10"
     },
     {
       "package": "github.com/matrix-org/complement/tests",
@@ -106,7 +106,7 @@
       "count": 1,
       "owner": "@chrislearn",
       "reason": "Pinned upstream case is restricted to Synapse/conduwuit media behavior; Palpo HTTP header regressions run separately.",
-      "expires": "2026-12-10"
+      "expires": "2027-03-10"
     },
     {
       "package": "github.com/matrix-org/complement/tests",
@@ -115,7 +115,7 @@
       "count": 1,
       "owner": "@chrislearn",
       "reason": "Pinned upstream case is restricted to Synapse/conduwuit media behavior; Palpo HTTP header regressions run separately.",
-      "expires": "2026-12-10"
+      "expires": "2027-03-10"
     },
     {
       "package": "github.com/matrix-org/complement/tests",
@@ -124,7 +124,7 @@
       "count": 1,
       "owner": "@chrislearn",
       "reason": "Pinned upstream case is restricted to Synapse/conduwuit media behavior; Palpo HTTP header regressions run separately.",
-      "expires": "2026-12-10"
+      "expires": "2027-03-10"
     },
     {
       "package": "github.com/matrix-org/complement/tests",
@@ -133,7 +133,7 @@
       "count": 1,
       "owner": "@chrislearn",
       "reason": "Pinned upstream case is restricted to Synapse/conduwuit media behavior; Palpo HTTP header regressions run separately.",
-      "expires": "2026-12-10"
+      "expires": "2027-03-10"
     }
   ]
 }
