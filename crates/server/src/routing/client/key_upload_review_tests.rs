@@ -17,6 +17,14 @@ fn keypair(version: &str) -> Ed25519KeyPair {
     Ed25519KeyPair::from_der(&Ed25519KeyPair::generate().unwrap(), version.to_owned()).unwrap()
 }
 
+fn self_describing_keypair() -> (Ed25519KeyPair, String) {
+    let der = Ed25519KeyPair::generate().unwrap();
+    let probe = Ed25519KeyPair::from_der(&der, "probe".to_owned()).unwrap();
+    let pub_b64 = public_key_b64(&probe);
+    let pair = Ed25519KeyPair::from_der(&der, pub_b64.clone()).unwrap();
+    (pair, pub_b64)
+}
+
 fn public_key_b64(pair: &Ed25519KeyPair) -> String {
     Base64::<crate::core::serde::base64::Standard, _>::new(pair.public_key()).encode()
 }
@@ -193,6 +201,8 @@ async fn run() {
     .await;
 
     verify_cross_signing_signature_hygiene(&service, &alice, &alice_dev1, &alice_dev2).await;
+
+    verify_pre_bootstrap_self_signing_device_upload(&service).await;
 
     verify_backup_deletion_and_snapshot_atomicity(&service, &alice).await;
 }
@@ -988,4 +998,161 @@ async fn verify_backup_deletion_and_snapshot_atomicity(service: &Service, alice:
             other => panic!("unexpected status during delete race: {other} {body}"),
         }
     }
+}
+
+async fn verify_pre_bootstrap_self_signing_device_upload(service: &Service) {
+    // 1. Standard `matrix-sdk` pre-bootstrap flow: `POST /keys/upload` carries `device_keys` signed
+    //    by both `ed25519:<device_id>` and `ed25519:<base64_self_signing_pub>` before `POST
+    //    /keys/device_signing/upload` registers cross-signing keys.
+    let carol = provision_user("carol_bootstrap", Some(ALICE_PASSWORD)).await;
+    let carol_dev1: OwnedDeviceId = "CAROL_DEV1".into();
+    data::user::device::create_device(&carol, &carol_dev1, "carol-token-1", None, None)
+        .await
+        .unwrap();
+    let carol_dev_pair = keypair(carol_dev1.as_str());
+    let mut carol_base_keys = make_device_keys(&carol, carol_dev1.as_str(), &carol_dev_pair, None);
+    carol_base_keys["com.example.device_extension"] = json!({"version": 1});
+    let carol_base_keys = sign_object(carol_base_keys, &carol, &carol_dev_pair);
+
+    let (msk_pair, msk_pub) = self_describing_keypair();
+    let msk_json = json!({
+        "user_id": carol,
+        "usage": ["master"],
+        "keys": { format!("ed25519:{msk_pub}"): msk_pub },
+    });
+    let (ssk_pair, ssk_pub) = self_describing_keypair();
+    let ssk_json = sign_object(
+        json!({
+            "user_id": carol,
+            "usage": ["self_signing"],
+            "keys": { format!("ed25519:{ssk_pub}"): ssk_pub },
+        }),
+        &carol,
+        &msk_pair,
+    );
+
+    // Forged pre-bootstrap self-describing signature must still fail atomically before mutating DB.
+    let (forger_pair, _) = self_describing_keypair();
+    let forged_with_other = sign_object(carol_base_keys.clone(), &carol, &forger_pair);
+    let mut forged_carol_keys = carol_base_keys.clone();
+    forged_carol_keys["signatures"][carol.as_str()][format!("ed25519:{ssk_pub}")] =
+        forged_with_other["signatures"][carol.as_str()]
+            [format!("ed25519:{}", forger_pair.version())]
+        .clone();
+    let (forged_status, forged_err) = send(
+        service,
+        "carol-token-1",
+        TestClient::post(format!("{CLIENT_V3}/keys/upload")).json(&json!({
+            "device_keys": forged_carol_keys,
+            "one_time_keys": { "signed_curve25519:forged_otk": "Zm9yZ2Vk" },
+        })),
+    )
+    .await;
+    assert_eq!(forged_status, StatusCode::BAD_REQUEST, "{forged_err}");
+    assert_eq!(forged_err["errcode"], "M_INVALID_PARAM", "{forged_err}");
+    assert!(
+        data::user::get_device_keys(&carol, &carol_dev1)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        data::user::count_one_time_keys(&carol, &carol_dev1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Valid pre-signed `device_keys` + OTK upload before `/keys/device_signing/upload` succeeds.
+    let pre_signed_carol_keys = sign_object(carol_base_keys.clone(), &carol, &ssk_pair);
+    let upload_res = ok(
+        service,
+        "carol-token-1",
+        TestClient::post(format!("{CLIENT_V3}/keys/upload")).json(&json!({
+            "device_keys": pre_signed_carol_keys,
+            "one_time_keys": { "signed_curve25519:bootstrap_otk": "Ym9vdHN0cmFw" },
+        })),
+    )
+    .await;
+    assert_eq!(
+        upload_res["one_time_key_counts"]["signed_curve25519"],
+        json!(1),
+        "{upload_res}"
+    );
+
+    let queried = query_user_keys(service, "carol-token-1", &carol).await;
+    let uploaded = &queried["device_keys"][carol.as_str()][carol_dev1.as_str()];
+    let ssk_id = format!("ed25519:{ssk_pub}");
+    let device_id = format!("ed25519:{carol_dev1}");
+    assert_eq!(
+        uploaded["signatures"][carol.as_str()][&device_id],
+        carol_base_keys["signatures"][carol.as_str()][&device_id],
+        "{queried}"
+    );
+    assert!(
+        uploaded["signatures"][carol.as_str()]
+            .get(&ssk_id)
+            .is_none(),
+        "{queried}"
+    );
+
+    let stored = data::user::get_device_keys(&carol, &carol_dev1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(serde_json::to_value(stored).unwrap(), carol_base_keys);
+
+    // Register the cross-signing keys before publishing the signature separately.
+    ok(
+        service,
+        "carol-token-1",
+        TestClient::post(format!("{CLIENT_V3}/keys/device_signing/upload")).json(&json!({
+            "master_key": msk_json,
+            "self_signing_key": ssk_json,
+        })),
+    )
+    .await;
+    let queried = query_user_keys(service, "carol-token-1", &carol).await;
+    assert!(
+        queried["device_keys"][carol.as_str()][carol_dev1.as_str()]["signatures"][carol.as_str()]
+            .get(&ssk_id)
+            .is_none(),
+        "{queried}"
+    );
+
+    let mut signed_device = pre_signed_carol_keys.clone();
+    signed_device["signatures"][carol.as_str()]
+        .as_object_mut()
+        .unwrap()
+        .remove(&device_id);
+    let signatures = ok(
+        service,
+        "carol-token-1",
+        TestClient::post(format!("{CLIENT_V3}/keys/signatures/upload")).json(&json!({
+            carol.as_str(): { carol_dev1.as_str(): signed_device },
+        })),
+    )
+    .await;
+    assert_eq!(signatures, json!({}));
+    let queried = query_user_keys(service, "carol-token-1", &carol).await;
+    assert_eq!(
+        queried["device_keys"][carol.as_str()][carol_dev1.as_str()]["signatures"][carol.as_str()]
+            [&ssk_id],
+        pre_signed_carol_keys["signatures"][carol.as_str()][&ssk_id],
+        "{queried}"
+    );
+
+    // Once cross-signing keys exist for the user, unknown self-describing Ed25519 signatures on
+    // `/keys/upload` must be rejected so rotated or unapproved keys cannot bypass UIAA.
+    let (rogue_ssk_pair, _) = self_describing_keypair();
+    let rogue_signed = sign_object(carol_base_keys, &carol, &rogue_ssk_pair);
+    let (rogue_status, rogue_err) = send(
+        service,
+        "carol-token-1",
+        TestClient::post(format!("{CLIENT_V3}/keys/upload"))
+            .json(&json!({ "device_keys": rogue_signed })),
+    )
+    .await;
+    assert_eq!(rogue_status, StatusCode::BAD_REQUEST, "{rogue_err}");
+    assert_eq!(rogue_err["errcode"], "M_INVALID_PARAM", "{rogue_err}");
 }
