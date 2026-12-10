@@ -606,15 +606,16 @@ pub(super) async fn timestamp_to_event(
         )
         .await?;
 
-        // Per the spec, after finding the event the server "should try to
-        // backfill this event". Fetching the single event above leaves it as an
-        // outlier whenever its prev_events aren't local yet, which keeps it out
-        // of `/messages` pagination (the timeline page stops at the gap). Pull
-        // the surrounding history so the event becomes a connected, non-outlier
-        // timeline event that subsequent backward pagination can return.
-        if let Err(e) =
-            timeline::backfill_from_extremities(&args.room_id, std::slice::from_ref(&event_id), 100)
-                .await
+        // Backfill from the result to recover its predecessors for pagination.
+        // When looking forward across a backward gap, also start from the local
+        // candidate: its predecessors can connect the remote event to a later
+        // join, which is needed to authorize access under shared history.
+        let mut extremities = Vec::new();
+        if is_event_next_to_backward_gap && let Some((local_event_id, _)) = &local_event {
+            extremities.push(local_event_id.clone());
+        }
+        extremities.push(event_id.clone());
+        if let Err(e) = timeline::backfill_from_extremities(&args.room_id, &extremities, 100).await
         {
             warn!("failed to backfill history around timestamp_to_event result: {e}");
         }

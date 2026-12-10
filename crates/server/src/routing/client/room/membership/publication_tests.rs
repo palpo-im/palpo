@@ -596,7 +596,11 @@ async fn partial_join_period() {
     )
     .await;
     let body: Value = failure.take_json().await.unwrap();
-    assert_eq!(failure.status_code, Some(StatusCode::BAD_REQUEST), "{body}");
+    assert_eq!(
+        failure.status_code,
+        Some(StatusCode::INTERNAL_SERVER_ERROR),
+        "{body}"
+    );
     assert_eq!(body["errcode"], "M_UNKNOWN", "{body}");
     assert!(
         body.get("next_batch").is_none(),

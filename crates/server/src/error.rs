@@ -204,13 +204,15 @@ impl Writer for AppError {
             Self::Public(msg) => MatrixError::unknown(msg),
             Self::Internal(msg) => {
                 error!(error = %msg, "internal error");
-                if cfg!(debug_assertions) {
+                let mut error = if cfg!(debug_assertions) {
                     MatrixError::unknown(format!("internal error: {msg}"))
                 } else {
                     // Internal messages may carry paths, queries or upstream
                     // details; production clients get a stable message.
                     MatrixError::unknown("internal server error")
-                }
+                };
+                error.status_code = Some(StatusCode::INTERNAL_SERVER_ERROR);
+                error
             }
             Self::StickySync(error) => {
                 error!(error = ?error, "failed to load sticky sync data");
