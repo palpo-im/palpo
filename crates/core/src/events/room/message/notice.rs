@@ -2,6 +2,8 @@ use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
 use super::FormattedBody;
+#[cfg(feature = "markdown")]
+use super::bodies_from_markdown;
 
 /// The payload for a notice message.
 #[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
@@ -40,8 +42,11 @@ impl NoticeMessageEventContent {
     /// otherwise returns a plain text notice.
     #[cfg(feature = "markdown")]
     pub fn markdown(body: impl AsRef<str> + Into<String>) -> Self {
-        if let Some(formatted) = FormattedBody::markdown(&body) {
-            Self::html(body, formatted.body)
+        if let Some((body, formatted)) = bodies_from_markdown(&body) {
+            Self {
+                body,
+                formatted: Some(formatted),
+            }
         } else {
             Self::plain(body)
         }

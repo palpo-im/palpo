@@ -12,6 +12,7 @@ rust-version.workspace = true
 all-features = true
 
 [features]
+unstable-msc4143 = []
 # Allow IDs to exceed 255 bytes.
 compat-arbitrary-length-ids = []
 

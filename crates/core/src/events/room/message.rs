@@ -29,6 +29,8 @@ mod gallery;
 mod image;
 mod key_verification_request;
 mod location;
+#[cfg(all(feature = "markdown", feature = "html"))]
+mod markdown_emoticons;
 mod notice;
 mod relation;
 pub(crate) mod relation_serde;
@@ -944,12 +946,31 @@ pub struct CustomEventContent {
 }
 
 #[cfg(feature = "markdown")]
+const MARKDOWN_OPTIONS: pulldown_cmark::Options =
+    pulldown_cmark::Options::ENABLE_TABLES.union(pulldown_cmark::Options::ENABLE_STRIKETHROUGH);
+
+/// Creates the plain and formatted bodies of a Markdown message.
+///
+/// With the `html` feature, custom emoticons in raw HTML are replaced with their shortcodes in
+/// the plain body. Returns `None` if the input contains no Markdown formatting.
+#[cfg(feature = "markdown")]
+pub fn bodies_from_markdown(markdown: impl AsRef<str>) -> Option<(String, FormattedBody)> {
+    let markdown = markdown.as_ref();
+    let formatted = FormattedBody::markdown(markdown)?;
+
+    #[cfg(feature = "html")]
+    if let Some(body) = markdown_emoticons::replace_with_shortcodes(markdown) {
+        return Some((body, formatted));
+    }
+
+    Some((markdown.to_owned(), formatted))
+}
+
+#[cfg(feature = "markdown")]
 pub(crate) fn parse_markdown(text: &str) -> Option<String> {
-    use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
-    const OPTIONS: Options = Options::ENABLE_TABLES.union(Options::ENABLE_STRIKETHROUGH);
-
-    let parser_events: Vec<_> = Parser::new_ext(text, OPTIONS)
+    let parser_events: Vec<_> = Parser::new_ext(text, MARKDOWN_OPTIONS)
         .map(|event| match event {
             Event::SoftBreak => Event::HardBreak,
             _ => event,
