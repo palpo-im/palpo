@@ -18,20 +18,10 @@ on:
       - 'tests/complement/**'   # keep all gates current on federation-test fixes
       - '.github/workflows/**'  # or workflow changes
       - '.github/scripts/**'    # or publication guard changes
-  push:
-    branches:
-      - main
-    paths:
-      - '**.rs'                 # only execute on changes to go files
-      - '**/Cargo.toml'         # or dependency updates
-      - 'Cargo.lock'            # or lockfile updates
-      - 'crates/data/migrations/**'
-      - 'deny.toml'             # or supply-chain policy changes
-      - 'tests/security/**'
-      - 'tests/dependency_policy*.py'
-      - 'tests/complement/**'   # keep all gates current on federation-test fixes
-      - '.github/workflows/**'  # or workflow changes
-      - '.github/scripts/**'    # or publication guard changes
+
+concurrency:
+  group: quality-control-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   typos:
