@@ -503,62 +503,6 @@ async fn scrub_superseded_inline_device_signatures<
     Ok(())
 }
 
-async fn scrub_unregistered_inline_device_signatures<
-    P: horme::GetConnection<Connection = diesel_async::AsyncPgConnection>,
->(
-    conn: &mut P,
-    user_id: &UserId,
-) -> DataResult<()> {
-    let devices = e2e_device_keys::table
-        .filter(e2e_device_keys::user_id.eq(user_id))
-        .select((e2e_device_keys::id, e2e_device_keys::key_data))
-        .load::<(i64, JsonValue)>(conn)
-        .await?;
-    if devices.is_empty() {
-        return Ok(());
-    }
-
-    let mut allowed_origins = BTreeSet::<OwnedDeviceKeyId>::new();
-    for (_, raw) in &devices {
-        if let Ok(device_keys) = serde_json::from_value::<DeviceKeys>(raw.clone()) {
-            allowed_origins.extend(device_keys.keys.into_keys());
-        }
-    }
-    let cross_signing_rows = e2e_cross_signing_keys::table
-        .filter(e2e_cross_signing_keys::user_id.eq(user_id))
-        .select(e2e_cross_signing_keys::key_data)
-        .load::<JsonValue>(conn)
-        .await?;
-    for key_data in cross_signing_rows {
-        if let Ok(cross_key) = serde_json::from_value::<CrossSigningKey>(key_data) {
-            allowed_origins.extend(cross_key.keys.into_keys());
-        }
-    }
-
-    for (row_id, mut raw) in devices {
-        let mut scrubbed = false;
-        if let Some(user_sigs) = raw
-            .get_mut("signatures")
-            .and_then(JsonValue::as_object_mut)
-            .and_then(|sigs| sigs.get_mut(user_id.as_str()))
-            .and_then(JsonValue::as_object_mut)
-        {
-            let before = user_sigs.len();
-            user_sigs.retain(|k, _| {
-                DeviceKeyId::parse(k).is_ok_and(|parsed| allowed_origins.contains(&parsed))
-            });
-            scrubbed = user_sigs.len() != before;
-        }
-        if scrubbed {
-            diesel::update(e2e_device_keys::table.find(row_id))
-                .set(e2e_device_keys::key_data.eq(raw))
-                .execute(conn)
-                .await?;
-        }
-    }
-    Ok(())
-}
-
 pub async fn delete_all_device_keys(user_id: &UserId) -> DataResult<()> {
     connect()
         .transaction::<_, crate::DataError, _>(async |conn| {
@@ -910,11 +854,6 @@ pub async fn add_cross_signing_key(
                     })
                     .execute(conn)
                     .await?;
-                if existing_rows.is_empty() && key_type == "self_signing" {
-                    // Prune any pre-bootstrap inline signature from an aborted initial setup
-                    // attempt that does not belong to the registered cross-signing or device keys.
-                    scrub_unregistered_inline_device_signatures(conn, user_id).await?;
-                }
             }
             Ok(())
         })

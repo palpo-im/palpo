@@ -84,7 +84,6 @@ async fn upload_keys(
         .await
         .ok()
         .and_then(|bytes| serde_json::from_slice(bytes).ok());
-    let raw_device_keys = raw_body.as_ref().and_then(|v| v.get("device_keys"));
 
     let mut fallback_algorithms = HashSet::new();
     for key_id in body.fallback_keys.keys() {
@@ -96,17 +95,30 @@ async fn upload_keys(
         }
     }
 
-    if let Some(device_keys) = &body.device_keys {
-        validate_uploaded_device_keys(user_id, device_id, device_keys, raw_device_keys).await?;
-    }
+    let raw_device_keys = if let Some(device_keys) = &body.device_keys {
+        let mut raw =
+            match raw_body.and_then(|mut body| body.as_object_mut()?.remove("device_keys")) {
+                Some(raw) => raw,
+                None => serde_json::to_value(device_keys)?,
+            };
+        validate_uploaded_device_keys(user_id, device_id, device_keys, &mut raw).await?;
+        Some(raw)
+    } else {
+        None
+    };
 
     for (key_id, one_time_key) in &body.one_time_keys {
         crate::user::add_one_time_key(user_id, device_id, key_id, one_time_key).await?;
     }
 
     if let Some(device_keys) = &body.device_keys {
-        data::user::key::add_device_keys_with_raw(user_id, device_id, device_keys, raw_device_keys)
-            .await?;
+        data::user::key::add_device_keys_with_raw(
+            user_id,
+            device_id,
+            device_keys,
+            raw_device_keys.as_ref(),
+        )
+        .await?;
         key::mark_device_key_update(user_id, device_id).await?;
         key::send_device_key_update(user_id, device_id).await?;
     }
@@ -124,7 +136,7 @@ async fn validate_uploaded_device_keys(
     user_id: &UserId,
     device_id: &DeviceId,
     device_keys: &DeviceKeys,
-    raw_device_keys: Option<&JsonValue>,
+    raw_value: &mut JsonValue,
 ) -> crate::AppResult<()> {
     if device_keys.user_id != user_id {
         return Err(crate::MatrixError::invalid_param(
@@ -180,14 +192,6 @@ async fn validate_uploaded_device_keys(
         .into());
     }
 
-    let owned_raw_fallback;
-    let raw_value = match raw_device_keys {
-        Some(raw) => raw,
-        None => {
-            owned_raw_fallback = serde_json::to_value(device_keys)?;
-            &owned_raw_fallback
-        }
-    };
     verify_single_device_key_signature(raw_value, user_id, &ed25519_key_id, ed25519_pub_key)?;
 
     if user_sigs.len() > 1 {
@@ -221,13 +225,23 @@ async fn validate_uploaded_device_keys(
                 // During initial cross-signing bootstrap (before any cross-signing keys exist for
                 // the user), `matrix-sdk` signs `device_keys` with its newly generated
                 // `ed25519:<base64_public_key>` self-signing key and sends `/keys/upload` ahead of
-                // `/keys/device_signing/upload`. Verify the signature against that embedded key.
+                // `/keys/device_signing/upload`. Check the signature for compatibility, then
+                // discard it. The client publishes it via /keys/signatures/upload after
+                // the self-signing key is registered.
                 verify_single_device_key_signature(
                     raw_value,
                     user_id,
                     sig_key_id,
                     sig_key_id.key_name().as_str(),
                 )?;
+                raw_value
+                    .get_mut("signatures")
+                    .and_then(|sigs| sigs.get_mut(user_id.as_str()))
+                    .and_then(JsonValue::as_object_mut)
+                    .ok_or_else(|| {
+                        crate::MatrixError::invalid_param("Missing device key signatures.")
+                    })?
+                    .remove(sig_key_id.as_str());
             } else {
                 return Err(crate::MatrixError::invalid_param(
                     "Unknown signing key in uploaded device keys.",

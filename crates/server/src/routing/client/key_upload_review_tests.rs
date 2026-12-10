@@ -1010,7 +1010,9 @@ async fn verify_pre_bootstrap_self_signing_device_upload(service: &Service) {
         .await
         .unwrap();
     let carol_dev_pair = keypair(carol_dev1.as_str());
-    let carol_base_keys = make_device_keys(&carol, carol_dev1.as_str(), &carol_dev_pair, None);
+    let mut carol_base_keys = make_device_keys(&carol, carol_dev1.as_str(), &carol_dev_pair, None);
+    carol_base_keys["com.example.device_extension"] = json!({"version": 1});
+    let carol_base_keys = sign_object(carol_base_keys, &carol, &carol_dev_pair);
 
     let (msk_pair, msk_pub) = self_describing_keypair();
     let msk_json = json!({
@@ -1078,7 +1080,29 @@ async fn verify_pre_bootstrap_self_signing_device_upload(service: &Service) {
         "{upload_res}"
     );
 
-    // Follow-up `/keys/device_signing/upload` registers MSK + SSK and preserves SSK's inline sig.
+    let queried = query_user_keys(service, "carol-token-1", &carol).await;
+    let uploaded = &queried["device_keys"][carol.as_str()][carol_dev1.as_str()];
+    let ssk_id = format!("ed25519:{ssk_pub}");
+    let device_id = format!("ed25519:{carol_dev1}");
+    assert_eq!(
+        uploaded["signatures"][carol.as_str()][&device_id],
+        carol_base_keys["signatures"][carol.as_str()][&device_id],
+        "{queried}"
+    );
+    assert!(
+        uploaded["signatures"][carol.as_str()]
+            .get(&ssk_id)
+            .is_none(),
+        "{queried}"
+    );
+
+    let stored = data::user::get_device_keys(&carol, &carol_dev1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(serde_json::to_value(stored).unwrap(), carol_base_keys);
+
+    // Register the cross-signing keys before publishing the signature separately.
     ok(
         service,
         "carol-token-1",
@@ -1088,13 +1112,34 @@ async fn verify_pre_bootstrap_self_signing_device_upload(service: &Service) {
         })),
     )
     .await;
-    let carol_queried = query_user_keys(service, "carol-token-1", &carol).await;
+    let queried = query_user_keys(service, "carol-token-1", &carol).await;
     assert!(
-        carol_queried["device_keys"][carol.as_str()][carol_dev1.as_str()]["signatures"]
-            [carol.as_str()]
-        .get(format!("ed25519:{ssk_pub}"))
-        .is_some(),
-        "valid pre-bootstrap SSK signature lost after /keys/device_signing/upload: {carol_queried}"
+        queried["device_keys"][carol.as_str()][carol_dev1.as_str()]["signatures"][carol.as_str()]
+            .get(&ssk_id)
+            .is_none(),
+        "{queried}"
+    );
+
+    let mut signed_device = pre_signed_carol_keys.clone();
+    signed_device["signatures"][carol.as_str()]
+        .as_object_mut()
+        .unwrap()
+        .remove(&device_id);
+    let signatures = ok(
+        service,
+        "carol-token-1",
+        TestClient::post(format!("{CLIENT_V3}/keys/signatures/upload")).json(&json!({
+            carol.as_str(): { carol_dev1.as_str(): signed_device },
+        })),
+    )
+    .await;
+    assert_eq!(signatures, json!({}));
+    let queried = query_user_keys(service, "carol-token-1", &carol).await;
+    assert_eq!(
+        queried["device_keys"][carol.as_str()][carol_dev1.as_str()]["signatures"][carol.as_str()]
+            [&ssk_id],
+        pre_signed_carol_keys["signatures"][carol.as_str()][&ssk_id],
+        "{queried}"
     );
 
     // Once cross-signing keys exist for the user, unknown self-describing Ed25519 signatures on
@@ -1110,82 +1155,4 @@ async fn verify_pre_bootstrap_self_signing_device_upload(service: &Service) {
     .await;
     assert_eq!(rogue_status, StatusCode::BAD_REQUEST, "{rogue_err}");
     assert_eq!(rogue_err["errcode"], "M_INVALID_PARAM", "{rogue_err}");
-
-    // 2. If a pre-bootstrap upload aborts before `/keys/device_signing/upload` and another device
-    //    establishes a different cross-signing identity, the orphaned pre-bootstrap inline
-    //    signature must be scrubbed when the real `self_signing_key` is registered.
-    let dave = provision_user("dave_aborted_bootstrap", Some(ALICE_PASSWORD)).await;
-    let dave_dev1: OwnedDeviceId = "DAVE_DEV1".into();
-    let dave_dev2: OwnedDeviceId = "DAVE_DEV2".into();
-    data::user::device::create_device(&dave, &dave_dev1, "dave-token-1", None, None)
-        .await
-        .unwrap();
-    data::user::device::create_device(&dave, &dave_dev2, "dave-token-2", None, None)
-        .await
-        .unwrap();
-
-    let dave_dev1_pair = keypair(dave_dev1.as_str());
-    let (aborted_ssk_pair, aborted_ssk_pub) = self_describing_keypair();
-    let dave_dev1_keys = sign_object(
-        make_device_keys(&dave, dave_dev1.as_str(), &dave_dev1_pair, None),
-        &dave,
-        &aborted_ssk_pair,
-    );
-    ok(
-        service,
-        "dave-token-1",
-        TestClient::post(format!("{CLIENT_V3}/keys/upload"))
-            .json(&json!({ "device_keys": dave_dev1_keys })),
-    )
-    .await;
-
-    let dave_dev2_pair = keypair(dave_dev2.as_str());
-    let dave_dev2_keys = make_device_keys(&dave, dave_dev2.as_str(), &dave_dev2_pair, None);
-    ok(
-        service,
-        "dave-token-2",
-        TestClient::post(format!("{CLIENT_V3}/keys/upload"))
-            .json(&json!({ "device_keys": dave_dev2_keys })),
-    )
-    .await;
-
-    let (real_msk_pair, real_msk_pub) = self_describing_keypair();
-    let real_msk_json = json!({
-        "user_id": dave,
-        "usage": ["master"],
-        "keys": { format!("ed25519:{real_msk_pub}"): real_msk_pub },
-    });
-    let (_real_ssk_pair, real_ssk_pub) = self_describing_keypair();
-    let real_ssk_json = sign_object(
-        json!({
-            "user_id": dave,
-            "usage": ["self_signing"],
-            "keys": { format!("ed25519:{real_ssk_pub}"): real_ssk_pub },
-        }),
-        &dave,
-        &real_msk_pair,
-    );
-    ok(
-        service,
-        "dave-token-2",
-        TestClient::post(format!("{CLIENT_V3}/keys/device_signing/upload")).json(&json!({
-            "master_key": real_msk_json,
-            "self_signing_key": real_ssk_json,
-        })),
-    )
-    .await;
-
-    let dave_queried = query_user_keys(service, "dave-token-2", &dave).await;
-    let dave_dev1_sigs = &dave_queried["device_keys"][dave.as_str()][dave_dev1.as_str()]["signatures"]
-        [dave.as_str()];
-    assert!(
-        dave_dev1_sigs
-            .get(format!("ed25519:{aborted_ssk_pub}"))
-            .is_none(),
-        "aborted pre-bootstrap SSK signature survived initial /keys/device_signing/upload: {dave_queried}"
-    );
-    assert!(
-        dave_dev1_sigs.get(format!("ed25519:{dave_dev1}")).is_some(),
-        "DAVE_DEV1 self-signature should remain intact: {dave_queried}"
-    );
 }
