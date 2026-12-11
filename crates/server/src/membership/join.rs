@@ -15,8 +15,8 @@ use crate::appservice::RegistrationInfo;
 use crate::core::UnixMillis;
 use crate::core::client::membership::{JoinRoomResBody, ThirdPartySigned};
 use crate::core::device::DeviceListUpdateContent;
-use crate::core::events::TimelineEventType;
 use crate::core::events::room::member::{MembershipState, RoomMemberEventContent};
+use crate::core::events::{StateEventType, TimelineEventType};
 use crate::core::federation::membership::{
     MakeJoinReqArgs, MakeJoinResBody, SendJoinArgs, SendJoinReqBody, SendJoinResBodyV2,
 };
@@ -393,11 +393,26 @@ pub async fn join_room(
         .transaction::<_, AppError, _>(async |conn| {
             crate::data::room::timeline::lock_event_append(conn, room_id).await?;
             let (new_room_state, guards) = match room::get_frame_id(room_id, None).await {
-                Ok(_) => {
+                // Only run StateRes v2 against an existing frame when this server
+                // already holds a real room state snapshot (with `m.room.create`).
+                // A pre-join invite creates a 1-event synthetic stub frame that is
+                // not a competing state fork.
+                Ok(frame_id)
+                    if state::get_state_event_id(frame_id, &StateEventType::RoomCreate, "")
+                        .await
+                        .is_ok() =>
+                {
                     let incoming_state: IndexMap<i64, OwnedEventId> =
                         state.iter().map(|(k, (id, _))| (*k, id.clone())).collect();
                     crate::event::resolver::resolve_state(room_id, &room_version, incoming_state)
                         .await?
+                }
+                Ok(_) => {
+                    let compressed: state::CompressedState = state
+                        .iter()
+                        .map(|(k, (_id, event_sn))| CompressedEvent::new(*k, *event_sn))
+                        .collect();
+                    (Arc::new(compressed), Vec::new())
                 }
                 Err(e) if e.is_not_found() => {
                     let compressed: state::CompressedState = state

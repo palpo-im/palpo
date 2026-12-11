@@ -357,6 +357,20 @@ pub async fn process_to_outlier_pdu(
     process_to_outlier_pdu_inner(remote_server, event_id, room_id, room_version, value, false).await
 }
 
+/// Verify and prepare a state/auth PDU fetched via `/state` for outlier storage,
+/// including while a remote join is still in flight and the server is not yet
+/// marked joined in `room_joined_servers`.
+#[tracing::instrument(skip_all)]
+pub(super) async fn process_to_outlier_pdu_for_state(
+    remote_server: &ServerName,
+    event_id: &EventId,
+    room_id: &RoomId,
+    room_version: &RoomVersionId,
+    value: CanonicalJsonObject,
+) -> AppResult<Option<OutlierPdu>> {
+    process_to_outlier_pdu_inner(remote_server, event_id, room_id, room_version, value, true).await
+}
+
 async fn process_to_outlier_pdu_inner(
     remote_server: &ServerName,
     event_id: &EventId,
@@ -1044,14 +1058,21 @@ pub async fn auth_check(
             };
 
             match state_at_incoming_event.get(&state_key_id) {
+                Some(event_id) if *event_id == incoming_pdu.event_id => {
+                    // Never allow an event to authorise against an after-state
+                    // snapshot containing itself, and do not silently coerce that
+                    // bad snapshot into `Leave` -> permanent `Forbidden`.
+                    warn!(
+                        "resolved state before {} unexpectedly contains the event itself",
+                        incoming_pdu.event_id
+                    );
+                    Err(StateError::NotFound(event_id.clone()))
+                }
                 Some(event_id) => match timeline::get_pdu(event_id).await {
                     Ok(pdu) => Ok(pdu.into_inner()),
                     Err(e) => {
-                        warn!("failed to get pdu for state resolution: {}", e);
-                        Err(StateError::other(format!(
-                            "failed to get pdu for state resolution: {}",
-                            e
-                        )))
+                        warn!("failed to get pdu {event_id} for state resolution: {}", e);
+                        Err(StateError::NotFound(event_id.clone()))
                     }
                 },
                 None => {

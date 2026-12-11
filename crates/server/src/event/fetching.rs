@@ -15,7 +15,9 @@ use crate::core::identifiers::*;
 use crate::core::state::Event;
 use crate::data::diesel_exists;
 use crate::data::schema::*;
-use crate::event::handler::{process_pulled_pdu_with_pending_state, process_to_outlier_pdu};
+use crate::event::handler::{
+    process_pulled_pdu_with_pending_state, process_to_outlier_pdu, process_to_outlier_pdu_for_state,
+};
 use crate::event::{parse_fetched_pdu, seen_event_ids};
 use crate::exts::*;
 use crate::room::state::ensure_field_id;
@@ -372,32 +374,71 @@ pub async fn fetch_and_process_missing_state(
 
     let mut state_events: IndexMap<_, OwnedEventId> = IndexMap::new();
     let mut auth_events: IndexMap<_, OwnedEventId> = IndexMap::new();
-    for pdu in &res_body.pdus {
-        let (event_id, event_val) = parse_fetched_pdu(room_id, room_version, pdu)?;
-        let event_type = match event_val.get("type") {
-            Some(v) => v.as_str().unwrap_or(""),
-            None => continue,
-        };
-        let state_key = match event_val.get("state_key") {
-            Some(v) => v.as_str().unwrap_or(""),
-            None => continue,
-        };
-        let field_id = ensure_field_id(&event_type.into(), state_key).await?;
-        state_events.insert(field_id, event_id);
-    }
+    let mut to_persist: IndexMap<OwnedEventId, crate::core::serde::CanonicalJsonObject> =
+        IndexMap::new();
 
     for event in &res_body.auth_chain {
-        let (event_id, event_val) = parse_fetched_pdu(room_id, room_version, event)?;
-        let event_type = match event_val.get("type") {
-            Some(v) => v.as_str().unwrap_or(""),
-            None => continue,
+        let (fetched_id, event_val) = parse_fetched_pdu(room_id, room_version, event)?;
+        let Some(event_type) = event_val.get("type").and_then(|v| v.as_str()) else {
+            continue;
         };
-        let state_key = match event_val.get("state_key") {
-            Some(v) => v.as_str().unwrap_or(""),
-            None => continue,
+        let Some(state_key) = event_val.get("state_key").and_then(|v| v.as_str()) else {
+            continue;
         };
         let field_id = ensure_field_id(&event_type.into(), state_key).await?;
-        auth_events.insert(field_id, event_id);
+        auth_events.insert(field_id, fetched_id.clone());
+        if fetched_id != event_id {
+            to_persist.entry(fetched_id).or_insert(event_val);
+        }
+    }
+
+    for pdu in &res_body.pdus {
+        let (fetched_id, event_val) = parse_fetched_pdu(room_id, room_version, pdu)?;
+        let Some(event_type) = event_val.get("type").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(state_key) = event_val.get("state_key").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let field_id = ensure_field_id(&event_type.into(), state_key).await?;
+        state_events.insert(field_id, fetched_id.clone());
+        if fetched_id != event_id {
+            to_persist.entry(fetched_id).or_insert(event_val);
+        }
+    }
+
+    // Verify and persist any unseen auth/state PDUs as outliers so subsequent
+    // `auth_check` lookups can load them via `timeline::get_pdu`. Never persist
+    // `event_id` itself from a peer's `/state` response.
+    if !to_persist.is_empty() {
+        let candidate_ids: Vec<OwnedEventId> = to_persist.keys().cloned().collect();
+        let seen = seen_event_ids(room_id, &candidate_ids).await?;
+        let mut ordered: Vec<_> = to_persist
+            .into_iter()
+            .filter(|(id, _)| !seen.contains(id))
+            .collect();
+        ordered.sort_by_key(|(_, val)| val.get("depth").and_then(|v| v.as_integer()).unwrap_or(0));
+        for (fetched_id, event_val) in ordered {
+            match process_to_outlier_pdu_for_state(
+                origin,
+                &fetched_id,
+                room_id,
+                room_version,
+                event_val,
+            )
+            .await
+            {
+                Ok(Some(outlier_pdu)) => {
+                    if let Err(e) = outlier_pdu.save_to_database(true).await {
+                        warn!("failed to save fetched state event {fetched_id}: {e}");
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    warn!("failed to verify fetched state event {fetched_id}: {e}");
+                }
+            }
+        }
     }
 
     Ok(FetchedState {
