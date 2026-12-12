@@ -108,31 +108,86 @@ async fn compute_active_rooms<'a>(
     active_rooms
 }
 
-/// Sort rooms by last activity (most recent first) using event sequence numbers.
-async fn sort_rooms_by_activity(rooms: &mut [&RoomId]) -> AppResult<()> {
-    if rooms.is_empty() {
-        return Ok(());
+/// The idle path can fall through to process_lists. Share one lazy snapshot
+/// across both paths, without querying activity for count-only polls.
+struct ListActivity<'a> {
+    user: &'a UserId,
+    all: &'a [&'a RoomId],
+    joined: &'a [&'a RoomId],
+    invited: &'a [&'a RoomId],
+    knocked: &'a [&'a RoomId],
+    next_batch: Seqnum,
+    snapshot: tokio::sync::OnceCell<BTreeMap<String, Seqnum>>,
+}
+
+impl<'a> ListActivity<'a> {
+    async fn candidates(&self, list: &ReqList, dm_rooms: &HashSet<OwnedRoomId>) -> Vec<&'a RoomId> {
+        compute_active_rooms(list, self.invited, self.joined, self.all, dm_rooms).await
     }
 
-    let room_strs: Vec<&str> = rooms.iter().map(|r| r.as_str()).collect();
+    async fn load(&self) -> AppResult<BTreeMap<String, Seqnum>> {
+        use diesel::sql_types::{Array, BigInt, Text};
 
-    let results: Vec<(String, i64)> = event_points::table
-        .filter(event_points::room_id.eq_any(&room_strs))
-        .distinct_on(event_points::room_id)
-        .order_by((event_points::room_id.asc(), event_points::event_sn.desc()))
-        .select((event_points::room_id, event_points::event_sn))
-        .load(&mut crate::data::db())
+        #[derive(QueryableByName)]
+        struct Activity {
+            #[diesel(sql_type = Text)]
+            room_id: String,
+            #[diesel(sql_type = BigInt)]
+            sn: Seqnum,
+        }
+
+        // One descending index seek per joined room. For stripped state only
+        // the user's own membership is visible. Remote invites and knocks
+        // may have a membership sequence but no live event point.
+        let joined: Vec<_> = self.joined.iter().map(|r| r.as_str()).collect();
+        let stripped: Vec<_> = self
+            .invited
+            .iter()
+            .chain(self.knocked)
+            .map(|r| r.as_str())
+            .collect();
+        let rows = diesel::sql_query(
+            "SELECT r.room_id, p.live_published_sn AS sn
+             FROM unnest($1::text[]) AS r(room_id)
+             CROSS JOIN LATERAL (
+                 SELECT live_published_sn FROM event_points
+                 WHERE room_id = r.room_id AND live_published_sn < $2
+                 ORDER BY live_published_sn DESC LIMIT 1
+             ) p
+             UNION ALL
+             SELECT m.room_id, COALESCE(p.live_published_sn, m.event_sn) AS sn
+             FROM unnest($3::text[]) AS r(room_id)
+             CROSS JOIN LATERAL (
+                 SELECT room_id, event_id, event_sn, membership FROM room_users
+                 WHERE user_id = $4 AND room_id = r.room_id
+                 ORDER BY id DESC LIMIT 1
+             ) m
+             LEFT JOIN event_points p ON p.room_id = m.room_id AND p.event_id = m.event_id
+             WHERE m.membership IN ('invite', 'knock')
+               AND COALESCE(p.live_published_sn, m.event_sn) < $2",
+        )
+        .bind::<Array<Text>, _>(&joined)
+        .bind::<BigInt, _>(self.next_batch)
+        .bind::<Array<Text>, _>(&stripped)
+        .bind::<Text, _>(self.user)
+        .load::<Activity>(&mut data::db())
         .await?;
+        Ok(rows.into_iter().map(|row| (row.room_id, row.sn)).collect())
+    }
 
-    let last_sn: BTreeMap<&str, i64> = results.iter().map(|(r, sn)| (r.as_str(), *sn)).collect();
-
-    rooms.sort_by(|a, b| {
-        let sn_a = last_sn.get(a.as_str()).copied().unwrap_or(0);
-        let sn_b = last_sn.get(b.as_str()).copied().unwrap_or(0);
-        sn_b.cmp(&sn_a)
-    });
-
-    Ok(())
+    async fn sort(&self, rooms: &mut [&RoomId]) -> AppResult<()> {
+        if rooms.len() < 2 {
+            return Ok(());
+        }
+        let activity = self.snapshot.get_or_try_init(|| self.load()).await?;
+        rooms.sort_unstable_by(|a, b| {
+            activity
+                .get(b.as_str())
+                .cmp(&activity.get(a.as_str()))
+                .then_with(|| a.cmp(b))
+        });
+        Ok(())
+    }
 }
 
 type ListWindow = BTreeMap<usize, OwnedRoomId>;
@@ -1244,8 +1299,8 @@ async fn sync_events_at_position(
     let all_rooms: Vec<&RoomId> = all_joined_rooms
         .iter()
         .map(AsRef::as_ref)
-        .chain(all_invited_rooms.iter().map(AsRef::as_ref))
-        .chain(all_knocked_rooms.iter().map(AsRef::as_ref))
+        .chain(all_invited_rooms.iter().copied())
+        .chain(all_knocked_rooms.iter().copied())
         .collect();
 
     let all_joined_rooms: Vec<&RoomId> = all_joined_rooms.iter().map(AsRef::as_ref).collect();
@@ -1253,7 +1308,6 @@ async fn sync_events_at_position(
     let sticky_enabled = req_body.extensions.sticky_events.enabled;
     #[cfg(not(feature = "unstable-msc4480"))]
     let sticky_enabled = false;
-    let all_invited_rooms: Vec<&RoomId> = all_invited_rooms.iter().map(AsRef::as_ref).collect();
 
     // Load DM room set from m.direct account data
     let dm_rooms: HashSet<OwnedRoomId> = data::user::get_data::<DirectEventContent>(
@@ -1264,6 +1318,16 @@ async fn sync_events_at_position(
     .await
     .map(|direct| direct.0.values().flatten().cloned().collect())
     .unwrap_or_default();
+
+    let activity = ListActivity {
+        user: sender_id,
+        all: &all_rooms,
+        joined: &all_joined_rooms,
+        invited: &all_invited_rooms,
+        knocked: &all_knocked_rooms,
+        next_batch,
+        snapshot: Default::default(),
+    };
 
     // Fast path: client's pos is ahead of curr_sn (the typical idle case where
     // a client immediately re-polls with the pos we just handed it). There are
@@ -1308,14 +1372,7 @@ async fn sync_events_at_position(
         #[cfg(feature = "unstable-msc4262")]
         let mut room_subset = BTreeSet::new();
         for (list_id, list) in &req_body.lists {
-            let active_rooms = compute_active_rooms(
-                list,
-                &all_invited_rooms,
-                &all_joined_rooms,
-                &all_rooms,
-                &dm_rooms,
-            )
-            .await;
+            let mut active_rooms = activity.candidates(list, &dm_rooms).await;
             if cfg!(feature = "unstable-msc4494")
                 || profiles_enabled
                 || presence_enabled
@@ -1323,8 +1380,7 @@ async fn sync_events_at_position(
                     .iter()
                     .any(|room_id| invite_snapshot.has_pending_delivery(room_id))
             {
-                let mut sorted_rooms = active_rooms.clone();
-                sort_rooms_by_activity(&mut sorted_rooms).await?;
+                activity.sort(&mut active_rooms).await?;
                 let mut selected = BTreeSet::new();
                 #[cfg(feature = "unstable-msc4494")]
                 let mut window = ListWindow::new();
@@ -1334,19 +1390,19 @@ async fn sync_events_at_position(
                     list.ranges.clone()
                 };
                 for (start, inclusive_end) in ranges {
-                    let start = start.min(sorted_rooms.len());
-                    let end = inclusive_end.saturating_add(1).min(sorted_rooms.len());
+                    let start = start.min(active_rooms.len());
+                    let end = inclusive_end.saturating_add(1).min(active_rooms.len());
                     if start < end {
                         #[cfg(feature = "unstable-msc4494")]
                         window.extend(
                             (start..end).zip(
-                                sorted_rooms[start..end]
+                                active_rooms[start..end]
                                     .iter()
                                     .map(|room_id| (*room_id).to_owned()),
                             ),
                         );
                         selected.extend(
-                            sorted_rooms[start..end]
+                            active_rooms[start..end]
                                 .iter()
                                 .map(|room_id| (*room_id).to_owned()),
                         );
@@ -1452,9 +1508,7 @@ async fn sync_events_at_position(
 
     let listed_rooms = process_lists(
         sync_info,
-        &all_invited_rooms,
-        &all_joined_rooms,
-        &all_rooms,
+        &activity,
         &dm_rooms,
         &mut todo_rooms,
         known_rooms,
@@ -1802,14 +1856,11 @@ async fn record_returned_invites(
     snapshot.record_returned(&returned).await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn process_lists(
     SyncInfo {
         since_sn, req_body, ..
     }: SyncInfo<'_>,
-    all_invited_rooms: &Vec<&RoomId>,
-    all_joined_rooms: &Vec<&RoomId>,
-    all_rooms: &Vec<&RoomId>,
+    activity: &ListActivity<'_>,
     dm_rooms: &HashSet<OwnedRoomId>,
     todo_rooms: &mut TodoRooms,
     known_rooms: &KnownRooms,
@@ -1820,18 +1871,8 @@ async fn process_lists(
     // room that has just entered a list.
     let mut selected: BTreeMap<String, BTreeSet<OwnedRoomId>> = BTreeMap::new();
     for (list_id, list) in &req_body.lists {
-        let active_rooms = compute_active_rooms(
-            list,
-            all_invited_rooms,
-            all_joined_rooms,
-            all_rooms,
-            dm_rooms,
-        )
-        .await;
-
-        // Sort rooms by last activity (most recent first)
-        let mut sorted_rooms = active_rooms;
-        sort_rooms_by_activity(&mut sorted_rooms).await?;
+        let mut sorted_rooms = activity.candidates(list, dm_rooms).await;
+        activity.sort(&mut sorted_rooms).await?;
         let count = sorted_rooms.len();
 
         let mut new_known_rooms: BTreeSet<OwnedRoomId> = BTreeSet::new();
@@ -3250,6 +3291,132 @@ mod tests {
         RoomId::parse(s).unwrap().to_owned()
     }
 
+    #[tokio::test]
+    #[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL"]
+    async fn database_list_windows_share_visible_activity_before_next_batch() {
+        use serde_json::json;
+
+        use super::*;
+
+        crate::test_database::init();
+        let user = UserId::parse("@activity:example.org").unwrap();
+        let a = rid("!activity_a:example.org");
+        let b = rid("!activity_b:example.org");
+        let c = rid("!activity_c:example.org");
+        let d = rid("!activity_d:example.org");
+        let joined: [&RoomId; 2] = [&a, &b];
+        let all: [&RoomId; 4] = [&a, &b, &c, &d];
+        let activity = ListActivity {
+            user: &user,
+            all: &all,
+            joined: &joined,
+            invited: &[&c],
+            knocked: &[&d],
+            next_batch: 10,
+            snapshot: Default::default(),
+        };
+        // A later publication of an older event identity belongs to the
+        // next response. An unpublished point must never affect either list.
+        diesel::sql_query(
+            "INSERT INTO event_points
+                (event_id, event_sn, room_id, live_published_sn, live_published_frame_id)
+             VALUES
+                ('$activity_a', 3, '!activity_a:example.org', 5, 1),
+                ('$activity_b', 2, '!activity_b:example.org', 6, 1),
+                ('$activity_late', 1, '!activity_a:example.org', 10, 1),
+                ('$activity_unpublished', 99, '!activity_b:example.org', NULL, NULL),
+                ('$activity_hidden_invite', 7, '!activity_c:example.org', 8, 1),
+                ('$activity_hidden_knock', 8, '!activity_d:example.org', 9, 1)",
+        )
+        .execute(&mut data::db())
+        .await
+        .unwrap();
+        diesel::sql_query(
+            "INSERT INTO room_users
+                (event_id, event_sn, room_id, user_id, user_server_id, sender_id, membership, created_at)
+             VALUES
+                ('$activity_invite', 4, '!activity_c:example.org', '@activity:example.org',
+                 'example.org', '@inviter:example.org', 'invite', 0),
+                ('$activity_knock', 3, '!activity_d:example.org', '@activity:example.org',
+                 'example.org', '@activity:example.org', 'knock', 0)",
+        ).execute(&mut data::db()).await.unwrap();
+
+        // The idle path may establish the ordering before process_lists runs.
+        let mut idle = all;
+        activity.sort(&mut idle).await.unwrap();
+        assert_eq!(idle, [&*b, &*a, &*c, &*d]);
+        // A live point now supersedes C's membership fallback. Re-reading
+        // activity in the full path would move it behind D in this response.
+        diesel::sql_query(
+            "INSERT INTO event_points
+                (event_id, event_sn, room_id, live_published_sn, live_published_frame_id)
+             VALUES ('$activity_invite', 4, '!activity_c:example.org', 11, 1)",
+        )
+        .execute(&mut data::db())
+        .await
+        .unwrap();
+        let request: SyncEventsReqBody = serde_json::from_value(json!({"lists": {
+            "all": {"ranges": [[0, 2]], "timeline_limit": 0},
+            "joined": {"ranges": [[0, 0]], "timeline_limit": 0, "filters": {"is_invite": false}}
+        }}))
+        .unwrap();
+        let mut response = SyncEventsResBody::new(activity.next_batch.to_string());
+        process_lists(
+            SyncInfo {
+                sender_id: &user,
+                device_id: "ACTIVITY".into(),
+                since_sn: 0,
+                req_body: &request,
+            },
+            &activity,
+            &HashSet::new(),
+            &mut TodoRooms::new(),
+            &KnownRooms::new(),
+            &mut response,
+        )
+        .await
+        .unwrap();
+        let lists = serde_json::to_value(&response.lists).unwrap();
+        assert_eq!(lists["all"]["ops"][0]["room_ids"], json!([b, a, c]));
+        assert_eq!(lists["joined"]["ops"][0]["room_ids"], json!([b]));
+
+        let next = ListActivity {
+            next_batch: 11,
+            snapshot: Default::default(),
+            ..activity
+        };
+        next.sort(&mut idle).await.unwrap();
+        assert_eq!(idle, [&*a, &*b, &*d, &*c]);
+    }
+
+    #[tokio::test]
+    async fn tied_or_missing_activity_uses_room_id_in_both_input_orders() {
+        use super::*;
+
+        let user = UserId::parse("@activity:example.org").unwrap();
+        let a = rid("!a:example.org");
+        let b = rid("!b:example.org");
+        let sorted: [&RoomId; 2] = [&a, &b];
+        for snapshot in [
+            BTreeMap::new(),
+            BTreeMap::from([(a.to_string(), 2), (b.to_string(), 2)]),
+        ] {
+            let activity = ListActivity {
+                user: &user,
+                all: &sorted,
+                joined: &sorted,
+                invited: &[],
+                knocked: &[],
+                next_batch: 3,
+                snapshot: tokio::sync::OnceCell::new_with(Some(snapshot)),
+            };
+            for mut input in [sorted, [&*b, &*a]] {
+                activity.sort(&mut input).await.unwrap();
+                assert_eq!(input, sorted);
+            }
+        }
+    }
+
     fn list_with(filters: ReqListFilters) -> ReqList {
         ReqList {
             filters: Some(filters),
@@ -3370,16 +3537,10 @@ mod tests {
                 .try_into()
                 .unwrap();
             let sender: OwnedUserId = "@invite_window_sender:example.org".try_into().unwrap();
-            let letters = if mode == "multiple" {
-                vec!["a", "b", "c", "d", "e"]
-            } else if mode == "after" {
-                vec!["z", "b", "c"]
-            } else {
-                vec!["a", "b", "c"]
-            };
+            let count = if mode == "multiple" { 5 } else { 3 };
             let mut targets = Vec::new();
-            for letter in letters {
-                let room = rid(&format!("!invite_window_{mode}_{letter}:example.org"));
+            for i in 0..count {
+                let room = rid(&format!("!invite_window_{mode}_{i}:example.org"));
                 diesel::insert_into(rooms::table)
                     .values(data::room::NewDbRoom {
                         id: room.clone(),
@@ -3394,7 +3555,7 @@ mod tests {
                     .unwrap();
                 diesel::insert_into(room_users::table)
                     .values(data::room::NewDbRoomUser {
-                        event_id: format!("$invite_window_{mode}_{letter}:example.org")
+                        event_id: format!("$invite_window_{mode}_{i}:example.org")
                             .try_into()
                             .unwrap(),
                         event_sn: data::next_sn().await.unwrap(),
@@ -3414,6 +3575,11 @@ mod tests {
                     .await
                     .unwrap();
                 targets.push(room);
+            }
+            // Newest membership first. Put the pending invite last in "after".
+            targets.reverse();
+            if mode == "after" {
+                targets.rotate_right(1);
             }
             let pending = &targets[0];
             data::user::set_data(
