@@ -1,6 +1,7 @@
 //! Types for the `org.matrix.msc3381.poll.response` event, the unstable version
 //! of `m.poll.response`.
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -20,7 +21,8 @@ use crate::macros::EventContent;
 /// events, use [`PollResponseEventContent`].
 ///
 /// [`PollResponseEventContent`]: super::response::PollResponseEventContent
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize, EventContent)]
 #[palpo_event(type = "org.matrix.msc3381.poll.response", kind = MessageLike)]
 pub struct UnstablePollResponseEventContent {
     /// The response's content.
@@ -66,7 +68,8 @@ impl OriginalUnstablePollResponseEvent {
 }
 
 /// An unstable block for poll response content.
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UnstablePollResponseContentBlock {
     /// The selected answers for the response.
     pub answers: Vec<String>,

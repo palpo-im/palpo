@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use salvo::oapi::extract::{JsonBody, *};
+use salvo::extract::{JsonBody, *};
 use salvo::prelude::*;
 
 use crate::core::client::presence::{PresenceResBody, SetPresenceReqBody};
@@ -22,7 +22,8 @@ pub fn authed_router() -> Router {
 /// Gets the presence state of the given user.
 ///
 /// - Only works if you share a room with the user
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn get_status(
     user_id: PathParam<OwnedUserId>,
     depot: &mut Depot,
@@ -72,7 +73,8 @@ async fn get_status(
 
 /// #PUT /_matrix/client/r0/presence/{user_id}/status
 /// Sets the presence state of the sender user.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn set_status(
     _aa: AuthArgs,
     user_id: PathParam<OwnedUserId>,

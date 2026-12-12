@@ -2,13 +2,15 @@ use std::fmt;
 use std::ops::{Bound, RangeBounds, RangeFrom, RangeTo, RangeToInclusive};
 use std::str::FromStr;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// One of `==`, `<`, `>`, `>=` or `<=`.
 ///
 /// Used by `RoomMemberCountIs`. Defaults to `==`.
-#[derive(ToSchema, Copy, Clone, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 #[allow(clippy::exhaustive_enums)]
 pub enum ComparisonOperator {
     /// Equals
@@ -55,7 +57,8 @@ pub enum ComparisonOperator {
 /// // (equivalent to `is: ">3"`)
 /// let greater = RoomMemberCountIs::gt(3);
 /// ```
-#[derive(ToSchema, Copy, Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[allow(clippy::exhaustive_structs)]
 pub struct RoomMemberCountIs {
     /// One of `==`, `<`, `>`, `>=`, `<=`, or no prefix.

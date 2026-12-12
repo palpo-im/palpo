@@ -12,7 +12,7 @@ use std::cmp::max;
 use std::collections::BTreeMap;
 
 pub(crate) use membership::knock_room;
-use salvo::oapi::extract::*;
+use salvo::extract::*;
 use salvo::prelude::*;
 use serde_json::json;
 use serde_json::value::to_raw_value;
@@ -146,7 +146,8 @@ pub fn authed_router() -> Router {
 }
 
 // `#GET /_matrix/client/r0/rooms/{room_id}/initialSync`
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn initial_sync(
     _aa: AuthArgs,
     args: InitialSyncReqArgs,
@@ -340,7 +341,8 @@ fn parse_peek_pdu(
 /// yet known locally this first establishes an MSC2444 federation peek so the
 /// room is mirrored locally and kept live. The room then appears in this user's
 /// sync `peek` section until they unpeek.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn peek_room(
     _aa: AuthArgs,
     room_id: PathParam<OwnedRoomId>,
@@ -373,7 +375,8 @@ async fn peek_room(
 /// #POST /_matrix/client/v3/rooms/{room_id}/unpeek  (MSC2753)
 /// Stop peeking a room. When the last local user stops peeking a remote room we
 /// also tear down the federation peek subscription.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn unpeek_room(
     _aa: AuthArgs,
     room_id: PathParam<OwnedRoomId>,
@@ -397,7 +400,8 @@ async fn unpeek_room(
 ///
 /// - Updates fully-read account data event to `fully_read`
 /// - If `read_receipt` is set: Update private marker and public read receipt EDU
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn set_read_markers(
     _aa: AuthArgs,
     room_id: PathParam<OwnedRoomId>,
@@ -469,7 +473,8 @@ async fn set_read_markers(
 /// Lists all aliases of the room.
 ///
 /// - Only users joined to the room are allowed to call this, unless the room is world readable
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn get_aliases(
     _aa: AuthArgs,
     room_id: PathParam<OwnedRoomId>,
@@ -499,7 +504,8 @@ async fn get_aliases(
 /// - Transfers some state events
 /// - Moves local aliases
 /// - Modifies old room power levels to prevent users from speaking
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn upgrade(
     _aa: AuthArgs,
     room_id: PathParam<OwnedRoomId>,
@@ -851,7 +857,8 @@ async fn upgrade(
 /// Lists the public rooms on this server.
 ///
 /// - Rooms are ordered by the number of joined members
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn get_public_rooms(
     _aa: AuthArgs,
     args: PublicRoomsReqArgs,
@@ -871,7 +878,8 @@ pub(super) async fn get_public_rooms(
 /// Lists the public rooms on this server.
 ///
 /// - Rooms are ordered by the number of joined members
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn get_filtered_public_rooms(
     _aa: AuthArgs,
     server: QueryParam<OwnedServerName, false>,
@@ -904,7 +912,8 @@ pub(super) async fn get_filtered_public_rooms(
 /// - Send events listed in initial state
 /// - Send events implied by `name` and `topic`
 /// - Send invite events
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn create_room(
     _aa: AuthArgs,
     body: JsonBody<CreateRoomReqBody>,

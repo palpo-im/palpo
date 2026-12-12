@@ -4,6 +4,7 @@
 /// `/v3/` ([spec])
 ///
 /// [spec]: https://spec.matrix.org/latest/client-server-api/#get_matrixclientv3profileuser_idavatar_url
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -25,7 +26,8 @@ pub use crate::profile::{ProfileFieldName, ProfileFieldValue};
 /// [1]: https://github.com/matrix-org/matrix-spec-proposals/pull/4466
 #[cfg(feature = "unstable-msc4466")]
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doc/string_enum.md"))]
-#[derive(ToSchema, Clone, Default, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Default, StringEnum)]
 #[palpo_enum(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum PropagateTo {
@@ -41,7 +43,7 @@ pub enum PropagateTo {
     None,
 
     #[doc(hidden)]
-    #[salvo(schema(value_type = String))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = String)))]
     _Custom(PrivOwnedStr),
 }
 
@@ -64,7 +66,8 @@ pub enum PropagateTo {
 // }
 
 /// Response type for the `get_avatar_url` endpoint.
-#[derive(ToSchema, Serialize, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Deserialize, Debug)]
 pub struct AvatarUrlResBody {
     /// The user's avatar URL, if set.
     #[serde(
@@ -111,7 +114,8 @@ impl AvatarUrlResBody {
 //     }
 // };
 /// Response type for the `get_display_name` endpoint.
-#[derive(ToSchema, Serialize, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Deserialize, Debug)]
 pub struct DisplayNameResBody {
     /// The user's display name, if set.
     #[serde(
@@ -146,7 +150,8 @@ impl DisplayNameResBody {
 // };
 
 /// Request type for the `set_avatar_url` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct SetAvatarUrlReqBody {
     /// The new avatar URL for the user.
@@ -169,10 +174,16 @@ pub struct SetAvatarUrlReqBody {
 
 /// Query parameters for the `set_avatar_url` endpoint.
 #[cfg(feature = "unstable-msc4466")]
-#[derive(ToParameters, Deserialize, Debug, Default)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug, Default)]
 pub struct SetAvatarUrlReqArgs {
     /// The propagation mode to use for this profile update.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(
         default,
         rename = "computer.gingershaped.msc4466.propagate_to",
@@ -199,7 +210,8 @@ pub struct SetAvatarUrlReqArgs {
 // };
 
 /// Request type for the `set_display_name` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct SetDisplayNameReqBody {
     /// The new display name for the user.
@@ -213,10 +225,16 @@ pub struct SetDisplayNameReqBody {
 
 /// Query parameters for the `set_display_name` endpoint.
 #[cfg(feature = "unstable-msc4466")]
-#[derive(ToParameters, Deserialize, Debug, Default)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug, Default)]
 pub struct SetDisplayNameReqArgs {
     /// The propagation mode to use for this profile update.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(
         default,
         rename = "computer.gingershaped.msc4466.propagate_to",

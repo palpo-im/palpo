@@ -81,7 +81,8 @@ fn paginate_mutual_rooms(
 /// members of.
 ///
 /// This implements MSC2666: Get rooms in common with another user.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn get_mutual_rooms(
     _aa: AuthArgs,
     args: MutualRoomsReqArgs,
@@ -98,7 +99,8 @@ pub(super) async fn get_mutual_rooms(
 }
 
 /// Get shared rooms using the current MSC2666 wire format.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn get_mutual_rooms_unstable(
     _aa: AuthArgs,
     args: MutualRoomsUnstableReqArgs,
@@ -114,7 +116,8 @@ pub(super) async fn get_mutual_rooms_unstable(
 /// Get a paginated list of rooms shared by the authenticated user and another user.
 ///
 /// This is the stable Matrix v1.19 form of MSC2666.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn get_mutual_rooms_v1(
     _aa: AuthArgs,
     args: MutualRoomsV1ReqArgs,

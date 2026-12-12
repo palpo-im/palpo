@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -13,7 +14,8 @@ use crate::macros::EventContent;
 /// The content of a `dm.filament.do_not_disturb` event.
 ///
 /// A list of rooms in "Do not Disturb" mode.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, EventContent)]
 #[palpo_event(type = "dm.filament.do_not_disturb", kind = GlobalAccountData)]
 pub struct DoNotDisturbEventContent {
     /// A map of rooms in which to inhibit notifications.
@@ -64,7 +66,8 @@ impl Extend<OwnedRoomId> for DoNotDisturbEventContent {
 /// The key for a "Do not Disturb" setting.
 ///
 /// This either matches a single room or all rooms.
-#[derive(ToSchema, Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub enum DoNotDisturbRoomKey {
     /// Match any room.
     #[serde(rename = "*")]
@@ -78,7 +81,8 @@ pub enum DoNotDisturbRoomKey {
 /// Details about a room in "Do not Disturb" mode.
 ///
 /// This is currently empty.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct DoNotDisturbRoom {}
 
 impl DoNotDisturbRoom {

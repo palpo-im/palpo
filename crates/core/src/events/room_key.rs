@@ -4,6 +4,7 @@
 
 pub mod withheld;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -14,7 +15,8 @@ use crate::{EventEncryptionAlgorithm, OwnedRoomId};
 ///
 /// Typically encrypted as an `m.room.encrypted` event, then sent as a to-device
 /// event.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug, EventContent)]
 #[palpo_event(type = "m.room_key", kind = ToDevice)]
 pub struct ToDeviceRoomKeyEventContent {
     /// The encryption algorithm the key in this event is to be used with.

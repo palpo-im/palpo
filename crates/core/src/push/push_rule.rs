@@ -15,6 +15,7 @@
 //! - sender rules
 //! - underride rules
 
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -26,7 +27,8 @@ use crate::{OwnedRoomId, OwnedUserId, PrivOwnedStr};
 
 /// The kinds of push rules that are available.
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doc/string_enum.md"))]
-#[derive(ToSchema, Clone, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, StringEnum)]
 #[palpo_enum(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum RuleKind {
@@ -51,12 +53,13 @@ pub enum RuleKind {
     PostContent,
 
     #[doc(hidden)]
-    #[salvo(schema(value_type = String))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = String)))]
     _Custom(PrivOwnedStr),
 }
 
 /// A push rule to update or create.
-#[derive(ToSchema, Deserialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Clone, Debug)]
 pub enum NewPushRule {
     /// Rules that override all other kinds.
     Override(NewConditionalPushRule),
@@ -108,7 +111,8 @@ impl NewPushRule {
 
 /// The scope of a push rule.
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doc/string_enum.md"))]
-#[derive(ToSchema, Clone, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, StringEnum)]
 #[palpo_enum(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum RuleScope {
@@ -116,7 +120,7 @@ pub enum RuleScope {
     Global,
 
     #[doc(hidden)]
-    #[salvo(schema(skip))]
+    #[cfg_attr(feature = "openapi", salvo(schema(skip)))]
     _Custom(PrivOwnedStr),
 }
 
@@ -124,7 +128,8 @@ pub enum RuleScope {
 /// `pattern` and `conditions` being optional.
 ///
 /// To create an instance of this type, use one of its `From` implementations.
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PushRule {
     /// The actions to perform when this rule is matched.
     pub actions: Vec<Action>,
@@ -153,17 +158,26 @@ pub struct PushRule {
     pub pattern: Option<String>,
 }
 
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct ScopeKindRuleReqArgs {
     /// The scope to fetch rules from.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub scope: RuleScope,
 
     /// The kind of rule.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub kind: RuleKind,
 
     /// The identifier for the rule.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub rule_id: String,
 }

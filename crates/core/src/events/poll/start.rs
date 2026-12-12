@@ -2,6 +2,7 @@
 
 use std::ops::Deref;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -27,7 +28,8 @@ use crate::{PrivOwnedStr, UnixMillis};
 /// extensible events, use [`UnstablePollStartEventContent`].
 ///
 /// [`UnstablePollStartEventContent`]: super::unstable_start::UnstablePollStartEventContent
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize, EventContent)]
 #[palpo_event(type = "m.poll.start", kind = MessageLike, without_relation)]
 pub struct PollStartEventContent {
     /// The poll content of the message.
@@ -123,7 +125,8 @@ impl OriginalSyncPollStartEvent {
 }
 
 /// A block for poll content.
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PollContentBlock {
     /// The question of the poll.
     pub question: PollQuestion,
@@ -168,7 +171,8 @@ impl PollContentBlock {
 }
 
 /// The question of a poll.
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PollQuestion {
     /// The text representation of the question.
     #[serde(rename = "m.text")]
@@ -183,7 +187,8 @@ impl From<TextContentBlock> for PollQuestion {
 
 /// The kind of poll.
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doc/string_enum.md"))]
-#[derive(ToSchema, Clone, Default, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Default, StringEnum)]
 pub enum PollKind {
     /// The results are revealed once the poll is closed.
     #[default]
@@ -203,7 +208,8 @@ pub enum PollKind {
 /// Must include between 1 and 20 `PollAnswer`s.
 ///
 /// To build this, use the `TryFrom` implementations.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 #[serde(try_from = "PollAnswersDeHelper")]
 pub struct PollAnswers(Vec<PollAnswer>);
 
@@ -258,7 +264,8 @@ impl Deref for PollAnswers {
 }
 
 /// Poll answer.
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PollAnswer {
     /// The ID of the answer.
     ///

@@ -3,6 +3,7 @@
 //! This event was removed from the current Matrix spec, but palpo keeps typed support for legacy
 //! room versions that still need `m.room.aliases` auth and redaction compatibility.
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -14,7 +15,8 @@ use crate::{OwnedRoomAliasId, OwnedServerName};
 /// The content of an `m.room.aliases` event.
 ///
 /// Informs the room about what room aliases it has been given.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug, EventContent)]
 #[palpo_event(type = "m.room.aliases", kind = State, state_key_type = OwnedServerName, custom_redacted)]
 pub struct RoomAliasesEventContent {
     /// A list of room aliases.
@@ -38,7 +40,8 @@ impl RedactContent for RoomAliasesEventContent {
 }
 
 /// An aliases event that has been redacted.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct RedactedRoomAliasesEventContent {
     /// A list of room aliases.
     ///

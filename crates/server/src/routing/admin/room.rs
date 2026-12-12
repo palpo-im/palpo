@@ -1,4 +1,4 @@
-use salvo::oapi::extract::*;
+use salvo::extract::*;
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
@@ -41,7 +41,8 @@ pub fn router() -> Router {
 }
 
 /// Room info response (detailed)
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct RoomInfoResponse {
     pub room_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -74,7 +75,8 @@ pub struct RoomInfoResponse {
 }
 
 /// Room list response
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct RoomsListResponse {
     pub rooms: Vec<RoomInfoResponse>,
     pub offset: i64,
@@ -86,20 +88,23 @@ pub struct RoomsListResponse {
 }
 
 /// Room members response
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct RoomMembersResponse {
     pub members: Vec<String>,
     pub total: u64,
 }
 
 /// Room state response
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct RoomStateResponse {
     pub state: Vec<JsonValue>,
 }
 
 /// Room messages response
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct RoomMessagesResponse {
     pub chunk: Vec<JsonValue>,
     pub start: String,
@@ -108,7 +113,8 @@ pub struct RoomMessagesResponse {
 }
 
 /// Room block status
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct RoomBlockStatus {
     pub block: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -116,7 +122,8 @@ pub struct RoomBlockStatus {
 }
 
 /// Delete room request
-#[derive(Debug, Deserialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Deserialize)]
 pub struct DeleteRoomReqBody {
     #[serde(default)]
     pub block: bool,
@@ -129,7 +136,8 @@ fn default_purge() -> bool {
 }
 
 /// Delete room response
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct DeleteRoomResponse {
     pub kicked_users: Vec<String>,
     pub failed_to_kick_users: Vec<String>,
@@ -138,13 +146,15 @@ pub struct DeleteRoomResponse {
 }
 
 /// Forward extremities response
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct ForwardExtremitiesResponse {
     pub count: u64,
     pub results: Vec<ForwardExtremity>,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct ForwardExtremity {
     pub event_id: String,
     pub state_group: Option<i64>,
@@ -247,7 +257,8 @@ async fn get_detailed_room_info(room_id: &RoomId) -> RoomInfoResponse {
 }
 
 /// List all rooms
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn list_rooms(
     from: QueryParam<i64, false>,
     limit: QueryParam<i64, false>,
@@ -367,7 +378,8 @@ fn filter_room_page(
 }
 
 /// Get room details
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn get_room(room_id: PathParam<OwnedRoomId>) -> JsonResult<RoomInfoResponse> {
     let room_id = room_id.into_inner();
 
@@ -379,7 +391,8 @@ pub async fn get_room(room_id: PathParam<OwnedRoomId>) -> JsonResult<RoomInfoRes
 }
 
 /// Get room hierarchy
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn get_hierarchy(
     _aa: AuthArgs,
     args: HierarchyReqArgs,
@@ -391,7 +404,8 @@ pub async fn get_hierarchy(
 }
 
 /// List directory mappings, independently of preferred aliases and room membership.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn get_local_aliases(room_id: PathParam<OwnedRoomId>) -> JsonResult<JsonValue> {
     if !room::room_exists(&room_id).await? {
         return Err(MatrixError::not_found("Room not found").into());
@@ -401,7 +415,8 @@ pub async fn get_local_aliases(room_id: PathParam<OwnedRoomId>) -> JsonResult<Js
     json_ok(serde_json::json!({"aliases":aliases}))
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MakeRoomAdminBody {
     pub user_id: OwnedUserId,
@@ -410,7 +425,8 @@ pub struct MakeRoomAdminBody {
 /// Promote an existing member using a joined local actor with actual room authority.
 /// Server-admin authentication does not bypass Matrix event authorization or invent
 /// an unavailable remote signer. Rooms with no suitable local actor fail explicitly.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn make_room_admin(
     room_id: PathParam<OwnedRoomId>,
     body: JsonBody<MakeRoomAdminBody>,
@@ -483,7 +499,8 @@ pub async fn make_room_admin(
 }
 
 /// Get room members
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn get_room_members(
     room_id: PathParam<OwnedRoomId>,
     from: QueryParam<i64, false>,
@@ -527,7 +544,8 @@ pub async fn get_room_members(
 }
 
 /// Get room state
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn get_room_state(room_id: PathParam<OwnedRoomId>) -> JsonResult<RoomStateResponse> {
     let room_id = room_id.into_inner();
 
@@ -550,7 +568,8 @@ pub async fn get_room_state(room_id: PathParam<OwnedRoomId>) -> JsonResult<RoomS
 }
 
 /// Get room messages
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn get_room_messages(
     room_id: PathParam<OwnedRoomId>,
     from: QueryParam<String, false>,
@@ -599,7 +618,8 @@ pub async fn get_room_messages(
 }
 
 /// Get room block status
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn get_room_block(room_id: PathParam<OwnedRoomId>) -> JsonResult<RoomBlockStatus> {
     let room_id = room_id.into_inner();
     let blocked = crate::data::room::is_banned(&room_id).await?;
@@ -611,7 +631,8 @@ pub async fn get_room_block(room_id: PathParam<OwnedRoomId>) -> JsonResult<RoomB
 }
 
 /// Set room block status
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn set_room_block(
     room_id: PathParam<OwnedRoomId>,
     body: JsonBody<RoomBlockStatus>,
@@ -632,7 +653,8 @@ pub async fn set_room_block(
 /// Disable admission, publish local member departures, remove local aliases, then
 /// optionally purge non-state history. Errors propagate; a retry resumes from the
 /// remaining members/aliases rather than reporting unfinished work as successful.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn delete_room(
     room_id: PathParam<OwnedRoomId>,
     body: JsonBody<DeleteRoomReqBody>,
@@ -693,7 +715,8 @@ pub async fn delete_room(
 }
 
 /// Purge history request
-#[derive(Debug, Deserialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Deserialize)]
 pub struct PurgeHistoryReqBody {
     #[serde(default)]
     pub purge_up_to_ts: Option<i64>,
@@ -702,14 +725,16 @@ pub struct PurgeHistoryReqBody {
 }
 
 /// Purge history response
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct PurgeHistoryResponse {
     pub purge_id: String,
     pub deleted_events: i64,
 }
 
 /// Purge room history before a given timestamp or event
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn purge_history(
     room_id: PathParam<OwnedRoomId>,
     body: JsonBody<PurgeHistoryReqBody>,
@@ -749,7 +774,8 @@ pub async fn purge_history(
 }
 
 /// Get forward extremities
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn get_forward_extremities(
     room_id: PathParam<OwnedRoomId>,
 ) -> JsonResult<ForwardExtremitiesResponse> {

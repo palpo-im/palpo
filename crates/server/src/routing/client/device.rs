@@ -1,6 +1,6 @@
 use diesel::prelude::*;
 use horme::RunQueryDsl;
-use salvo::oapi::extract::{JsonBody, PathParam};
+use salvo::extract::{JsonBody, PathParam};
 use salvo::prelude::*;
 
 use crate::core::OwnedDeviceId;
@@ -43,7 +43,8 @@ pub fn authed_router() -> Router {
 
 /// #GET /_matrix/client/r0/devices/{device_id}
 /// Get metadata on a single device of the sender user.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn get_device(
     _aa: AuthArgs,
     device_id: PathParam<OwnedDeviceId>,
@@ -59,7 +60,8 @@ async fn get_device(
 
 /// #GET /_matrix/client/r0/devices
 /// Get metadata on all devices of the sender user.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn list_devices(_aa: AuthArgs, depot: &mut Depot) -> JsonResult<DevicesResBody> {
     let authed = depot.authed_info()?;
 
@@ -77,7 +79,8 @@ async fn list_devices(_aa: AuthArgs, depot: &mut Depot) -> JsonResult<DevicesRes
 
 /// #PUT /_matrix/client/r0/devices/{device_id}
 /// Updates device metadata, or creates the requested device for an authorized Appservice.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn update_device(
     _aa: AuthArgs,
     device_id: PathParam<OwnedDeviceId>,
@@ -153,7 +156,8 @@ async fn update_device(
 /// - Deletes device metadata (device id, device display name, last seen ip, last seen ts)
 /// - Forgets to-device events
 /// - Triggers device list updates
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn delete_device(
     _aa: AuthArgs,
     device_id: PathParam<OwnedDeviceId>,
@@ -239,7 +243,8 @@ async fn delete_device(
 /// - Deletes device metadata (device id, device display name, last seen ip, last seen ts)
 /// - Forgets to-device events
 /// - Triggers device list updates
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn delete_devices(
     _aa: AuthArgs,
     body: JsonBody<DeleteDevicesReqBody>,
@@ -285,7 +290,8 @@ async fn delete_devices(
     empty_ok()
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn dehydrated(
     _aa: AuthArgs,
     depot: &mut Depot,
@@ -300,7 +306,8 @@ pub(super) async fn dehydrated(
     json_ok(GetDehydratedDeviceResBody::new(device_id, device_data))
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn delete_dehydrated(
     _aa: AuthArgs,
     depot: &mut Depot,
@@ -318,7 +325,8 @@ pub(super) async fn delete_dehydrated(
     json_ok(DeleteDehydratedDeviceResBody::new(device_id))
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn upsert_dehydrated(
     _aa: AuthArgs,
     body: JsonBody<UpsertDehydratedDeviceReqBody>,

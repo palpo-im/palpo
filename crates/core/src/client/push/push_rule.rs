@@ -1,3 +1,4 @@
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 /// `GET /_matrix/client/*/pushrules/{scope}/{kind}/{rule_id}`
 ///
@@ -20,7 +21,8 @@ use crate::push::{Action, PushCondition, PushRule, RuleKind, RuleScope, Ruleset}
 // };
 
 /// Response type for the `get_pushrule` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct RuleResBody {
     /// The specific push rule.
     #[serde(flatten)]
@@ -50,7 +52,8 @@ impl RuleResBody {
 //     }
 // };
 /// Response type for the `get_pushrules_all` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct RulesResBody {
     /// The global ruleset.
     pub global: Ruleset,
@@ -99,21 +102,30 @@ impl RulesResBody {
 //     #[serde(default)]
 //     pub after: Option<String>,
 // }
-#[derive(ToParameters, Deserialize, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Serialize, Debug)]
 pub struct SetRuleReqArgs {
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub scope: RuleScope,
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub kind: RuleKind,
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub rule_id: String,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub before: Option<String>,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub after: Option<String>,
 }
 
@@ -124,18 +136,21 @@ pub struct SetRuleReqArgs {
 //     Conditional(ConditionalReqBody),
 // }
 
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct SimpleReqBody {
     pub actions: Vec<Action>,
 }
 
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct PatternedReqBody {
     pub actions: Vec<Action>,
     pub pattern: String,
 }
 
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct ConditionalReqBody {
     pub actions: Vec<Action>,
     pub conditions: Vec<PushCondition>,
@@ -182,7 +197,8 @@ pub struct ConditionalReqBody {
 
 /// Request type for the `set_pushrule_enabled` endpoint.
 
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct SetRuleEnabledReqBody {
     // /// The scope to fetch a rule from.
     // #[salvo(parameter(parameter_in = Path))]
@@ -218,23 +234,25 @@ pub struct SetRuleEnabledReqBody {
 
 /// Request type for the `get_pushrule_enabled` endpoint.
 
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct RuleEnabledReqBody {
     /// The scope to fetch a rule from.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
     pub scope: RuleScope,
 
     /// The kind of rule
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
     pub kind: RuleKind,
 
     /// The identifier for the rule.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
     pub rule_id: String,
 }
 
 /// Response type for the `get_pushrule_enabled` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct RuleEnabledResBody {
     /// Whether the push rule is enabled or not.
     pub enabled: bool,
@@ -295,7 +313,8 @@ impl RuleEnabledResBody {
 // };
 
 /// Response type for the `get_pushrules_global_scope` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct DeleteRuleResBody {
     /// The global ruleset.
     #[serde(flatten)]
@@ -342,7 +361,8 @@ impl DeleteRuleResBody {
 // }
 
 /// Response type for the `get_pushrule_actions` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct RuleActionsResBody {
     /// The actions to perform for this rule.
     pub actions: Vec<Action>,
@@ -373,7 +393,8 @@ impl RuleActionsResBody {
 
 /// Request type for the `set_pushrule_actions` endpoint.
 
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct SetRuleActionsReqBody {
     // /// The scope to fetch a rule from.
     // #[salvo(parameter(parameter_in = Path))]

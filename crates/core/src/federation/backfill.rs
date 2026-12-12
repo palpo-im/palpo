@@ -7,6 +7,7 @@
 //! [spec]: https://spec.matrix.org/latest/server-server-api/#get_matrixfederationv1backfillroomid
 
 use reqwest::Url;
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -38,23 +39,31 @@ pub fn backfill_request(origin: &str, args: BackfillReqArgs) -> SendResult<SendR
 }
 
 /// Request type for the `get_backfill` endpoint.
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct BackfillReqArgs {
     /// The room ID to backfill.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub room_id: OwnedRoomId,
 
     /// The event IDs to backfill from.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub v: Vec<OwnedEventId>,
 
     /// The maximum number of PDUs to retrieve, including the given events.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub limit: usize,
 }
 
 /// Response type for the `get_backfill` endpoint.
-#[derive(ToSchema, Serialize, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Deserialize, Debug)]
 
 pub struct BackfillResBody {
     /// The `server_name` of the homeserver sending this transaction.
@@ -65,7 +74,7 @@ pub struct BackfillResBody {
     pub origin_server_ts: UnixMillis,
 
     /// List of persistent updates to rooms.
-    #[salvo(schema(value_type = Vec<Object>))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Vec<Object>)))]
     pub pdus: Vec<Box<RawJsonValue>>,
 }
 impl BackfillResBody {

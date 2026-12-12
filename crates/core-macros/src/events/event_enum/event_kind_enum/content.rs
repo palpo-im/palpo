@@ -33,7 +33,8 @@ impl EventEnum<'_> {
 
         Ok(quote! {
             #( #attrs )*
-            #[derive(salvo::oapi::ToSchema, #serde::Serialize, Clone, Debug)]
+            #[cfg_attr(feature = "openapi", derive(salvo::oapi::ToSchema))]
+            #[derive(#serde::Serialize, Clone, Debug)]
             #[serde(untagged)]
             #[allow(clippy::large_enum_variant, unused_qualifications)]
             pub enum #ident {
@@ -165,7 +166,8 @@ impl EventEnum<'_> {
 
         Ok(quote! {
             #( #attrs )*
-            #[derive(salvo::oapi::ToSchema, Clone, Debug)]
+            #[cfg_attr(feature = "openapi", derive(salvo::oapi::ToSchema))]
+            #[derive(Clone, Debug)]
             #[allow(clippy::large_enum_variant, unused_qualifications)]
             pub enum #ident {
                 #(

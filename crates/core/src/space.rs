@@ -2,6 +2,7 @@
 //!
 //! [spaces]: https://spec.matrix.org/latest/client-server-api/#spaces
 
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 
 use crate::PrivOwnedStr;
@@ -15,7 +16,8 @@ use crate::room::JoinRule;
 /// server is assumed to only return rooms the user is allowed to join in a
 /// space hierarchy listing response.
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doc/string_enum.md"))]
-#[derive(ToSchema, Clone, Default, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Default, StringEnum)]
 #[palpo_enum(rename_all = "snake_case")]
 pub enum SpaceRoomJoinRule {
     /// A user who wishes to join the room must first receive an invite to the
@@ -48,7 +50,7 @@ pub enum SpaceRoomJoinRule {
     Public,
 
     #[doc(hidden)]
-    #[salvo(schema(value_type = String))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = String)))]
     _Custom(PrivOwnedStr),
 }
 impl From<JoinRule> for SpaceRoomJoinRule {

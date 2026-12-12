@@ -36,6 +36,7 @@ pub use patterned_push_rule::*;
 pub use push_rule::{RuleKind, *};
 pub use pusher::*;
 pub use ruleset::Ruleset;
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 pub use simple_push_rule::*;
 
@@ -66,7 +67,8 @@ use crate::serde::StringEnum;
 ///
 /// [spec]: https://spec.matrix.org/latest/push-gateway-api/#homeserver-behaviour
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doc/string_enum.md"))]
-#[derive(ToSchema, Clone, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, StringEnum)]
 #[palpo_enum(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum PushFormat {
@@ -74,7 +76,7 @@ pub enum PushFormat {
     EventIdOnly,
 
     #[doc(hidden)]
-    #[salvo(schema(skip))]
+    #[cfg_attr(feature = "openapi", salvo(schema(skip)))]
     _Custom(PrivOwnedStr),
 }
 

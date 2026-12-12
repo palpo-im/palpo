@@ -10,6 +10,7 @@
 /// [spec]: https://spec.matrix.org/latest/server-server-api/#put_matrixfederationv13pidonbind
 use std::collections::BTreeMap;
 
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -27,7 +28,8 @@ use crate::{OwnedRoomId, OwnedServerName, OwnedServerSigningKeyId, OwnedUserId};
 
 /// Request type for the `bind_callback` endpoint.
 
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct BindCallbackReqBody {
     /// The type of third party identifier.
     ///
@@ -47,7 +49,8 @@ pub struct BindCallbackReqBody {
 }
 
 /// A pending invite the third party identifier has received.
-#[derive(ToSchema, Debug, Clone, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ThirdPartyInvite {
     /// The type of third party invite issues.
     ///
@@ -111,10 +114,11 @@ impl ThirdPartyInvite {
 // };
 
 /// Request type for the `exchange_invite` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct ExchangeInviteReqBody {
     /// The room ID to exchange a third party invite in.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
     pub room_id: OwnedRoomId,
 
     /// The event type.

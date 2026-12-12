@@ -4,6 +4,7 @@
 
 use std::ops::Deref;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -23,7 +24,8 @@ use crate::macros::EventContent;
 ///
 /// [MSC3552]: https://github.com/matrix-org/matrix-spec-proposals/pull/3552
 /// [`message`]: super::message
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize, EventContent)]
 #[palpo_event(type = "org.matrix.msc1767.image", kind = MessageLike, without_relation)]
 pub struct ImageEventContent {
     /// The text representation of the message.
@@ -119,7 +121,8 @@ impl ImageEventContent {
 }
 
 /// A block for details of image content.
-#[derive(ToSchema, Default, Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Default, Clone, Debug, Serialize, Deserialize)]
 pub struct ImageDetailsContentBlock {
     /// The height of the image in pixels.
     pub height: u64,
@@ -154,7 +157,8 @@ impl ImageDetailsContentBlock {
 ///
 /// To construct a `ThumbnailContentBlock` convert a `Vec<Thumbnail>` with
 /// `ThumbnailContentBlock::from()` / `.into()`.
-#[derive(ToSchema, Clone, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[allow(clippy::exhaustive_structs)]
 pub struct ThumbnailContentBlock(Vec<Thumbnail>);
 
@@ -186,7 +190,8 @@ impl Deref for ThumbnailContentBlock {
 }
 
 /// Thumbnail content.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct Thumbnail {
     /// The file info of the thumbnail.
     #[serde(rename = "org.matrix.msc1767.file")]
@@ -211,7 +216,8 @@ impl Thumbnail {
 }
 
 /// A block for thumbnail file content.
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ThumbnailFileContentBlock {
     /// The URL to the thumbnail.
     pub url: OwnedMxcUri,
@@ -270,7 +276,8 @@ impl ThumbnailFileContentBlock {
 }
 
 /// A block for details of thumbnail image content.
-#[derive(ToSchema, Default, Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Default, Clone, Debug, Serialize, Deserialize)]
 pub struct ThumbnailImageDetailsContentBlock {
     /// The height of the image in pixels.
     pub height: i64,
@@ -294,7 +301,8 @@ impl ThumbnailImageDetailsContentBlock {
 ///
 /// To construct an `AltTextContentBlock` with a custom [`TextContentBlock`],
 /// convert it with `AltTextContentBlock::from()` / `.into()`.
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AltTextContentBlock {
     /// The alternative text.
     #[serde(rename = "org.matrix.msc1767.text")]

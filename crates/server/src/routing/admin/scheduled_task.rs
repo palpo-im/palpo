@@ -2,7 +2,7 @@
 //!
 //! - GET /_synapse/admin/v1/scheduled_tasks
 
-use salvo::oapi::extract::*;
+use salvo::extract::*;
 use salvo::prelude::*;
 use serde::Serialize;
 
@@ -12,12 +12,14 @@ pub fn router() -> Router {
     Router::new().push(Router::with_path("v1/scheduled_tasks").get(list_scheduled_tasks))
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct ScheduledTasksResponse {
     pub scheduled_tasks: Vec<ScheduledTask>,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct ScheduledTask {
     pub id: String,
     pub action: String,
@@ -34,7 +36,8 @@ pub struct ScheduledTask {
 /// GET /_synapse/admin/v1/scheduled_tasks
 ///
 /// List scheduled tasks
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub fn list_scheduled_tasks(
     _action_name: QueryParam<String, false>,
     _resource_id: QueryParam<String, false>,

@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use diesel::prelude::*;
 use horme::RunQueryDsl;
-use salvo::oapi::extract::PathParam;
+use salvo::extract::PathParam;
 use salvo::prelude::*;
 
 use crate::core::UnixMillis;
@@ -18,7 +18,8 @@ const OPENID_TOKEN_LENGTH: usize = 64;
 ///
 /// The access_token generated is only valid for the OpenID Connect userinfo
 /// endpoint at `/_matrix/federation/v1/openid/userinfo`.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn request_token(
     _aa: AuthArgs,
     user_id: PathParam<OwnedUserId>,

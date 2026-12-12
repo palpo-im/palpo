@@ -76,7 +76,8 @@ impl EventTypeEnum<'_> {
             /// This type can hold an arbitrary string. To build events with a custom type, convert it
             /// from a string with `::from()` / `.into()`. To check for events that are not available as a
             /// documented variant here, use its string representation, obtained through `.to_string()`.
-            #[derive(salvo::oapi::ToSchema, Clone, PartialEq, Eq, Hash, diesel::deserialize::FromSqlRow, diesel::expression::AsExpression)]
+            #[cfg_attr(feature = "openapi", derive(salvo::oapi::ToSchema))]
+            #[derive(Clone, PartialEq, Eq, Hash, diesel::deserialize::FromSqlRow, diesel::expression::AsExpression)]
             #[diesel(sql_type = diesel::sql_types::Text)]
             pub enum #ident {
                 #( #variants )*

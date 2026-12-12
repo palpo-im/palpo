@@ -14,7 +14,7 @@ fn legacy_url_preview_enabled(media: &MediaConfig) -> bool {
 
 pub fn router() -> Router {
     let media_config = &config::get().media;
-    let mut media = Router::with_path("media").oapi_tag("media");
+    let mut media = crate::routing::tagged(Router::with_path("media"), "media");
     if !legacy_media_enabled(media_config) {
         return media;
     }

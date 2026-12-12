@@ -51,13 +51,14 @@ impl State {
     }
 }
 
-#[derive(salvo::oapi::ToSchema, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(salvo::oapi::ToSchema))]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Status {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub msg: Option<String>,
     #[serde(flatten)]
-    #[salvo(schema(skip))]
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(skip)))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub extensions: BTreeMap<String, Value>,
 }
 

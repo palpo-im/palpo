@@ -4,7 +4,7 @@ mod account_deactivate_review_tests;
 mod password;
 mod threepid;
 
-use salvo::oapi::extract::*;
+use salvo::extract::*;
 use salvo::prelude::*;
 
 use crate::core::client::account::{
@@ -45,7 +45,8 @@ pub fn authed_router() -> Router {
 /// account"
 ///
 /// - 403 signals that The homeserver does not allow the third party identifier as a contact option.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn token_via_email(_aa: AuthArgs) -> EmptyResult {
     Err(MatrixError::threepid_denied("Third party identifier is not allowed").into())
 }
@@ -54,7 +55,8 @@ async fn token_via_email(_aa: AuthArgs) -> EmptyResult {
 /// "This API should be used to request validation tokens when adding an phone number to an account"
 ///
 /// - 403 signals that The homeserver does not allow the third party identifier as a contact option.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn token_via_msisdn(_aa: AuthArgs) -> EmptyResult {
     Err(MatrixError::threepid_denied("Third party identifier is not allowed").into())
 }
@@ -64,7 +66,8 @@ async fn token_via_msisdn(_aa: AuthArgs) -> EmptyResult {
 /// Get user_id of the sender user.
 ///
 /// Note: Also works for Application Services
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn whoami(_aa: AuthArgs, depot: &mut Depot) -> JsonResult<WhoamiResBody> {
     let authed = depot.take_authed_info()?;
 
@@ -84,7 +87,8 @@ async fn whoami(_aa: AuthArgs, depot: &mut Depot) -> JsonResult<WhoamiResBody> {
 /// - Forgets all to-device events
 /// - Triggers device list updates
 /// - Removes ability to log in again
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn deactivate(
     _aa: AuthArgs,
     body: JsonBody<DeactivateReqBody>,

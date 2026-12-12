@@ -2,6 +2,7 @@
 //!
 //! [`m.space.parent`]: https://spec.matrix.org/latest/client-server-api/#mspaceparent
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -15,7 +16,8 @@ use crate::{OwnedRoomId, OwnedServerName};
 /// Similar to `m.space.child`, the `state_key` is the ID of the parent space,
 /// and the content must contain a `via` key which gives a list of candidate
 /// servers that can be used to join the parent.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug, EventContent)]
 #[palpo_event(type = "m.space.parent", kind = State, state_key_type = OwnedRoomId)]
 pub struct SpaceParentEventContent {
     /// List of candidate servers that can be used to join the room.

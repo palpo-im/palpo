@@ -15,7 +15,7 @@
 
 use std::collections::HashSet;
 
-use salvo::oapi::extract::*;
+use salvo::extract::*;
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -45,7 +45,8 @@ pub fn router() -> Router {
 
 // Types
 
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct QueryUserResponse {
     pub user_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -56,7 +57,8 @@ pub struct QueryUserResponse {
     pub is_suspended: bool,
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Deserialize)]
 pub struct ProvisionUserReqBody {
     pub localpart: String,
     #[serde(default)]
@@ -77,7 +79,8 @@ pub struct ProvisionUserReqBody {
     pub admin: Option<bool>,
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Deserialize)]
 pub struct UpsertDeviceReqBody {
     pub localpart: String,
     pub device_id: String,
@@ -85,38 +88,44 @@ pub struct UpsertDeviceReqBody {
     pub display_name: Option<String>,
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Deserialize)]
 pub struct UpdateDeviceDisplayNameReqBody {
     pub localpart: String,
     pub device_id: String,
     pub display_name: String,
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Deserialize)]
 pub struct DeleteDeviceReqBody {
     pub localpart: String,
     pub device_id: String,
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Deserialize)]
 pub struct SyncDevicesReqBody {
     pub localpart: String,
     pub devices: HashSet<String>,
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Deserialize)]
 pub struct DeleteUserReqBody {
     pub localpart: String,
     #[serde(default)]
     pub erase: bool,
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Deserialize)]
 pub struct LocalpartReqBody {
     pub localpart: String,
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Deserialize)]
 pub struct SetDisplaynameReqBody {
     pub localpart: String,
     pub displayname: String,
@@ -125,7 +134,8 @@ pub struct SetDisplaynameReqBody {
 // Endpoints
 
 /// GET _synapse/mas/query_user?localpart=X
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn query_user(localpart: QueryParam<String, true>) -> JsonResult<QueryUserResponse> {
     let user_id = localpart_to_user_id(&localpart.into_inner())?;
     let db_user = data::user::get_user(&user_id)
@@ -143,7 +153,8 @@ pub async fn query_user(localpart: QueryParam<String, true>) -> JsonResult<Query
 }
 
 /// POST _synapse/mas/provision_user
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn provision_user(
     body: JsonBody<ProvisionUserReqBody>,
     res: &mut salvo::Response,
@@ -183,7 +194,8 @@ pub async fn provision_user(
 }
 
 /// GET _synapse/mas/is_localpart_available?localpart=X
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn is_localpart_available(localpart: QueryParam<String, true>) -> EmptyResult {
     let localpart = localpart.into_inner();
     if !localpart.is_ascii() {
@@ -197,7 +209,8 @@ pub async fn is_localpart_available(localpart: QueryParam<String, true>) -> Empt
 }
 
 /// POST _synapse/mas/upsert_device
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn upsert_device(body: JsonBody<UpsertDeviceReqBody>) -> EmptyResult {
     let body = body.into_inner();
     let user_id = localpart_to_user_id(&body.localpart)?;
@@ -232,7 +245,8 @@ pub async fn upsert_device(body: JsonBody<UpsertDeviceReqBody>) -> EmptyResult {
 }
 
 /// POST _synapse/mas/update_device_display_name
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn update_device_display_name(
     body: JsonBody<UpdateDeviceDisplayNameReqBody>,
 ) -> EmptyResult {
@@ -256,7 +270,8 @@ pub async fn update_device_display_name(
 }
 
 /// POST _synapse/mas/delete_device
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn mas_delete_device(body: JsonBody<DeleteDeviceReqBody>) -> EmptyResult {
     let body = body.into_inner();
     let user_id = localpart_to_user_id(&body.localpart)?;
@@ -266,7 +281,8 @@ pub async fn mas_delete_device(body: JsonBody<DeleteDeviceReqBody>) -> EmptyResu
 }
 
 /// POST _synapse/mas/sync_devices
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn sync_devices(body: JsonBody<SyncDevicesReqBody>) -> EmptyResult {
     let body = body.into_inner();
     let user_id = localpart_to_user_id(&body.localpart)?;
@@ -300,7 +316,8 @@ pub async fn sync_devices(body: JsonBody<SyncDevicesReqBody>) -> EmptyResult {
 }
 
 /// POST _synapse/mas/delete_user
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn delete_user(body: JsonBody<DeleteUserReqBody>) -> EmptyResult {
     let body = body.into_inner();
     let user_id = localpart_to_user_id(&body.localpart)?;
@@ -316,7 +333,8 @@ pub async fn delete_user(body: JsonBody<DeleteUserReqBody>) -> EmptyResult {
 }
 
 /// POST _synapse/mas/reactivate_user
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn reactivate_user(body: JsonBody<LocalpartReqBody>) -> EmptyResult {
     let user_id = localpart_to_user_id(&body.into_inner().localpart)?;
     if !data::user::user_exists(&user_id).await? {
@@ -327,7 +345,8 @@ pub async fn reactivate_user(body: JsonBody<LocalpartReqBody>) -> EmptyResult {
 }
 
 /// POST _synapse/mas/set_displayname
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn set_displayname(body: JsonBody<SetDisplaynameReqBody>) -> EmptyResult {
     let body = body.into_inner();
     let user_id = localpart_to_user_id(&body.localpart)?;
@@ -336,7 +355,8 @@ pub async fn set_displayname(body: JsonBody<SetDisplaynameReqBody>) -> EmptyResu
 }
 
 /// POST _synapse/mas/unset_displayname
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn unset_displayname(body: JsonBody<LocalpartReqBody>) -> EmptyResult {
     let user_id = localpart_to_user_id(&body.into_inner().localpart)?;
     user::profile::set_display_name(&user_id, None).await?;
@@ -344,7 +364,8 @@ pub async fn unset_displayname(body: JsonBody<LocalpartReqBody>) -> EmptyResult 
 }
 
 /// POST _synapse/mas/allow_cross_signing_reset
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn allow_cross_signing_reset(body: JsonBody<LocalpartReqBody>) -> EmptyResult {
     let user_id = localpart_to_user_id(&body.into_inner().localpart)?;
     if !data::user::user_exists(&user_id).await? {

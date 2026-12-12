@@ -2,6 +2,7 @@
 //!
 //! [`m.room.server_acl`]: https://spec.matrix.org/latest/client-server-api/#mroomserver_acl
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 use wildmatch::WildMatch;
@@ -13,7 +14,8 @@ use crate::macros::EventContent;
 /// The content of an `m.room.server_acl` event.
 ///
 /// An event to indicate which servers are permitted to participate in the room.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug, EventContent)]
 #[palpo_event(type = "m.room.server_acl", kind = State, state_key_type = EmptyStateKey)]
 pub struct RoomServerAclEventContent {
     /// Whether to allow server names that are IP address literals.

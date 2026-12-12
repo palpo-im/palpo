@@ -1,5 +1,6 @@
 //! Types for the MSC4495 room presence-sharing state event.
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -9,7 +10,8 @@ use crate::macros::EventContent;
 use crate::serde::StringEnum;
 
 /// A room's presence-sharing hint.
-#[derive(ToSchema, Clone, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, StringEnum)]
 #[non_exhaustive]
 #[palpo_enum(rename_all = "snake_case")]
 pub enum PresenceSharingHint {
@@ -24,7 +26,8 @@ pub enum PresenceSharingHint {
 }
 
 /// The content of the MSC4495 room presence-sharing state event.
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize, EventContent)]
 #[non_exhaustive]
 #[palpo_event(
     type = "org.continuwuity.presence_v2.msc4495.room.presence_sharing",

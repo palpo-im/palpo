@@ -42,7 +42,8 @@ pub enum IdentifierHashingAlgorithm {
 
 /// Request type for the `lookup_3pid` endpoint.
 
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct LookupThreepidReqBody {
     /// The algorithm the client is using to encode the `addresses`. This should be one of the
     /// available options from `/hash_details`.
@@ -60,7 +61,8 @@ pub struct LookupThreepidReqBody {
 }
 
 /// Response type for the `lookup_3pid` endpoint.
-#[derive(ToSchema,Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct LookupThreepidResBody {
     /// Any applicable mappings of `addresses` to Matrix User IDs.
     ///
@@ -94,7 +96,8 @@ impl LookupThreepidResBody {
 // };
 
 /// Response type for the `get_hash_parameters` endpoint.
-#[derive(ToSchema,Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct HashParametersResBody {
     /// The pepper the client MUST use in hashing identifiers, and MUST supply to the /lookup
     /// endpoint when performing lookups.

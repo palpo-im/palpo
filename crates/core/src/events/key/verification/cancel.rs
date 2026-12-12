@@ -2,6 +2,7 @@
 //!
 //! [`m.key.verification.cancel`]: https://spec.matrix.org/latest/client-server-api/#mkeyverificationcancel
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -13,7 +14,8 @@ use crate::{OwnedTransactionId, PrivOwnedStr};
 /// The content of a to-device `m.key.verification.cancel` event.
 ///
 /// Cancels a key verification process/request.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug, EventContent)]
 #[palpo_event(type = "m.key.verification.cancel", kind = ToDevice)]
 pub struct ToDeviceKeyVerificationCancelEventContent {
     /// The opaque identifier for the verification process/request.
@@ -44,7 +46,8 @@ impl ToDeviceKeyVerificationCancelEventContent {
 /// The content of an in-room `m.key.verification.cancel` event.
 ///
 /// Cancels a key verification process/request.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug, EventContent)]
 #[palpo_event(type = "m.key.verification.cancel", kind = MessageLike)]
 pub struct KeyVerificationCancelEventContent {
     /// A human readable description of the `code`.
@@ -78,7 +81,8 @@ impl KeyVerificationCancelEventContent {
 /// Custom error codes should use the Java package naming convention.
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doc/string_enum.md"))]
 // FIXME: Add `m.foo_bar` as a naming scheme in StringEnum and remove rename attributes.
-#[derive(ToSchema, Clone, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, StringEnum)]
 #[palpo_enum(rename_all(prefix = "m.", rule = "snake_case"))]
 #[non_exhaustive]
 pub enum CancelCode {

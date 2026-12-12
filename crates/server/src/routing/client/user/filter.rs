@@ -1,4 +1,4 @@
-use salvo::oapi::extract::*;
+use salvo::extract::*;
 use salvo::prelude::*;
 
 use crate::core::client::filter::{CreateFilterReqBody, CreateFilterResBody, FilterResBody};
@@ -8,7 +8,8 @@ use crate::{AuthArgs, DepotExt, JsonResult, data, json_ok};
 /// Loads a filter that was previously created.
 ///
 /// - A user can only access their own filters
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn get_filter(
     _aa: AuthArgs,
     filter_id: PathParam<i64>,
@@ -21,7 +22,8 @@ pub(super) async fn get_filter(
 
 /// #POST /_matrix/client/r0/user/{user_id}/filter
 /// Creates a new filter to be used by other endpoints.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn create_filter(
     _aa: AuthArgs,
     body: JsonBody<CreateFilterReqBody>,

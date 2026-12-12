@@ -22,7 +22,8 @@ pub fn router() -> Router {
 /// Load media from our server or over federation.
 ///
 /// - Only allows federation if `allow_remote` is true
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn get_content(
     args: ContentReqArgs,
     _req: &mut Request,
@@ -75,7 +76,8 @@ pub async fn get_content(
 }
 
 /// # `GET /_matrix/federation/v1/media/thumbnail/{serverName}/{mediaId}`
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn get_thumbnail(
     _aa: AuthArgs,
     args: ThumbnailReqArgs,

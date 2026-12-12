@@ -5,6 +5,7 @@ mod thread;
 mod thread_msc4306;
 mod thread_msc4308;
 pub use alias::*;
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 pub use summary::*;
@@ -48,7 +49,8 @@ use crate::{
 // };
 
 /// Request type for the `create_room` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct CreateRoomReqBody {
     /// Extra keys to be added to the content of the `m.room.create`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -118,7 +120,8 @@ pub struct CreateRoomReqBody {
 }
 
 /// Response type for the `create_room` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct CreateRoomResBody {
     /// The created room's ID.
     pub room_id: OwnedRoomId,
@@ -128,7 +131,8 @@ pub struct CreateRoomResBody {
 ///
 /// This is the same as the event content struct for `m.room.create`, but
 /// without some fields that servers are supposed to ignore.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct CreationContent {
     /// A list of user IDs to consider as additional creators, and hence grant an "infinite"
     /// immutable power level, from room version 12 onwards.
@@ -193,7 +197,8 @@ impl Default for CreationContent {
 
 /// A convenience parameter for setting a few default state events.
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doc/string_enum.md"))]
-#[derive(ToSchema, Clone, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, StringEnum)]
 #[palpo_enum(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum RoomPreset {
@@ -210,7 +215,7 @@ pub enum RoomPreset {
     TrustedPrivateChat,
 
     #[doc(hidden)]
-    #[salvo(schema(value_type = String))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = String)))]
     _Custom(PrivOwnedStr),
 }
 
@@ -232,7 +237,8 @@ pub enum RoomPreset {
 // };
 
 /// Request type for the `upgrade_room` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct UpgradeRoomReqBody {
     /// A list of user IDs to consider as additional creators, and hence grant an "infinite"
     /// immutable power level, from room version 12 onwards.
@@ -248,7 +254,8 @@ pub struct UpgradeRoomReqBody {
 }
 
 /// Response type for the `upgrade_room` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct UpgradeRoomResBody {
     /// ID of the new room.
     pub replacement_room: OwnedRoomId,
@@ -289,7 +296,8 @@ pub struct UpgradeRoomResBody {
 // };
 
 /// Response type for the `get_room_event` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct RoomEventResBody(
     /// Arbitrary JSON of the event body.
     pub RawJson<AnyTimelineEvent>,
@@ -319,18 +327,27 @@ impl RoomEventResBody {
 
 /// Request type for the `report_content` endpoint.
 
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct ReportContentReqArgs {
     /// Room in which the event to be reported is located.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub room_id: OwnedRoomId,
 
     /// Event to report.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub event_id: OwnedEventId,
 }
 
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct ReportContentReqBody {
     /// Integer between -100 and 0 rating offensivness.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -354,7 +371,8 @@ pub struct ReportContentReqBody {
 // };
 
 /// Request type for the `set_read_marker` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct SetReadMarkerReqBody {
     // /// The room ID to set the read marker in for the user.
     // #[salvo(parameter(parameter_in = Path))]
@@ -412,14 +430,22 @@ pub struct SetReadMarkerReqBody {
 
 // /// Request type for the `get_context` endpoint.
 
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct ContextReqArgs {
     /// The room to get events from.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub room_id: OwnedRoomId,
 
     /// The event to get context around.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub event_id: OwnedEventId,
 
     /// The maximum number of context events to return.
@@ -429,12 +455,12 @@ pub struct ContextReqArgs {
     /// the limit is `0`.
     ///
     /// Defaults to 10.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(default = "default_limit", skip_serializing_if = "is_default_limit")]
     pub limit: usize,
 
     /// A RoomEventFilter to filter returned events with.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(
         with = "crate::serde::json_string",
         default,
@@ -448,7 +474,8 @@ fn default_limit() -> usize {
 }
 /// Response type for the `get_context` endpoint.
 
-#[derive(ToSchema, Serialize, Default, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Default, Debug)]
 pub struct ContextResBody {
     /// A token that can be used to paginate backwards with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -461,23 +488,23 @@ pub struct ContextResBody {
     /// A list of room events that happened just before the requested event,
     /// in reverse-chronological order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub events_before: Vec<RawJson<AnyTimelineEvent>>,
 
     /// Details of the requested event.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub event: Option<RawJson<AnyTimelineEvent>>,
 
     /// A list of room events that happened just after the requested event,
     /// in chronological order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub events_after: Vec<RawJson<AnyTimelineEvent>>,
 
     /// The state of the room at the last event returned.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub state: Vec<RawJson<AnyStateEvent>>,
 }
 
@@ -499,22 +526,29 @@ impl ContextResBody {
 // };
 
 /// Request type for the `knock_room` endpoint.
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct KnockReqArgs {
     /// The room the user should knock on.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub room_id_or_alias: OwnedRoomOrAliasId,
 
     /// The servers to attempt to knock on the room through.
     ///
     /// One of the servers must be participating in the room.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
     pub via: Vec<OwnedServerName>,
 
     /// Deprecated since Matrix 1.12 in favour of `via`, but still sent by
     /// older clients. Only used when `via` is empty.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
     pub server_name: Vec<OwnedServerName>,
 }
@@ -531,7 +565,8 @@ impl KnockReqArgs {
     }
 }
 /// Request type for the `knock_room` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct KnockReqBody {
     /// The reason for joining a room.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -541,7 +576,8 @@ pub struct KnockReqBody {
 }
 
 /// Response type for the `knock_room` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct KnockResBody {
     /// The room that the user knocked on.
     pub room_id: OwnedRoomId,
@@ -564,20 +600,28 @@ impl KnockResBody {
 // };
 
 /// Request type for the `get_room_event` endpoint.
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct InitialSyncReqArgs {
     /// The ID of the room.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub room_id: String,
 
     /// Limit messages chunks size
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
 }
 
 /// Response type for the `get_room_event` endpoint.
-#[derive(ToSchema, Deserialize, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Debug)]
 pub struct InitialSyncResBody {
     /// The private data that this user has attached to this room.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -608,7 +652,8 @@ pub struct InitialSyncResBody {
 }
 
 /// Page of timeline events
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct PaginationChunk {
     /// If the user is a member of the room this will be a list of the most
     /// recent messages for this room. If the user has left the room this

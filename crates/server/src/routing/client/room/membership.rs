@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use diesel::prelude::*;
 use horme::RunQueryDsl;
 use palpo_core::Seqnum;
-use salvo::oapi::extract::*;
+use salvo::extract::*;
 use salvo::prelude::*;
 use serde_json::from_value as from_json_value;
 use serde_json::value::to_raw_value;
@@ -48,7 +48,8 @@ fn insert_joined_member(
 /// Lists all joined users in a room.
 ///
 /// - Only works if the user is currently joined
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn get_members(
     _aa: AuthArgs,
     args: MembersReqArgs,
@@ -213,7 +214,8 @@ fn membership_filter(
 /// - The sender user must be in the room
 /// - TODO: An appservice just needs a puppet joined
 /// https://spec.matrix.org/latest/client-server-api/#knocking-on-rooms
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn joined_members(
     _aa: AuthArgs,
     room_id: PathParam<OwnedRoomId>,
@@ -303,7 +305,8 @@ mod tests {
 
 /// #POST /_matrix/client/r0/joined_rooms
 /// Lists all rooms the user has joined.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(crate) async fn joined_rooms(
     _aa: AuthArgs,
     depot: &mut Depot,
@@ -323,7 +326,8 @@ pub(crate) async fn joined_rooms(
 ///
 /// Note: Other devices of the user have no way of knowing the room was forgotten, so this has to
 /// be called from every device
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn forget_room(
     _aa: AuthArgs,
     room_id: PathParam<OwnedRoomId>,
@@ -341,7 +345,8 @@ pub(super) async fn forget_room(
 /// Tries to leave the sender user from a room.
 ///
 /// - This should always work if the user is currently joined.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn leave_room(
     _aa: AuthArgs,
     room_id: PathParam<OwnedRoomId>,
@@ -359,7 +364,8 @@ pub(super) async fn leave_room(
 ///
 /// - If the server knowns about this room: creates the join event and does auth rules locally
 /// - If the server does not know about the room: asks other servers over federation
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn join_room_by_id(
     _aa: AuthArgs,
     room_id: PathParam<OwnedRoomId>,
@@ -417,7 +423,8 @@ pub(super) async fn join_room_by_id(
 
 /// #POST /_matrix/client/r0/rooms/{room_id}/invite
 /// Tries to send an invite event into the room.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn invite_user(
     _aa: AuthArgs,
     room_id: PathParam<OwnedRoomId>,
@@ -455,7 +462,8 @@ pub(super) async fn invite_user(
 ///
 /// - If the server knowns about this room: creates the join event and does auth rules locally
 /// - If the server does not know about the room: asks other servers over federation
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(crate) async fn join_room_by_id_or_alias(
     _aa: AuthArgs,
     room_id_or_alias: PathParam<OwnedRoomOrAliasId>,
@@ -581,7 +589,8 @@ pub(crate) async fn join_room_by_id_or_alias(
 
 /// #POST /_matrix/client/r0/rooms/{room_id}/ban
 /// Tries to send a ban event into the room.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn ban_user(
     _aa: AuthArgs,
     room_id: PathParam<OwnedRoomId>,
@@ -707,7 +716,8 @@ pub(super) async fn ban_user(
 
 /// #POST /_matrix/client/r0/rooms/{room_id}/unban
 /// Tries to send an unban event into the room.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn unban_user(
     _aa: AuthArgs,
     room_id: PathParam<OwnedRoomId>,
@@ -766,7 +776,8 @@ pub(super) async fn unban_user(
 
 /// #POST /_matrix/client/r0/rooms/{room_id}/kick
 /// Tries to send a kick event into the room.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn kick_user(
     _aa: AuthArgs,
     room_id: PathParam<OwnedRoomId>,
@@ -845,7 +856,8 @@ pub(super) async fn kick_user(
 }
 
 /// #POST /_matrix/client/v3/knock/{room_id_or_alias}
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(crate) async fn knock_room(
     _aa: AuthArgs,
     args: KnockReqArgs,

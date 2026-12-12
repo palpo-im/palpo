@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use reqwest::Url;
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -45,28 +46,30 @@ pub fn claim_keys_request(origin: &str, body: ClaimKeysReqBody) -> SendResult<Se
 }
 
 /// Request type for the `claim_keys` endpoint.
-#[derive(ToSchema, Deserialize, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Debug)]
 pub struct ClaimKeysReqBody {
     #[serde(
         with = "crate::serde::duration::opt_ms",
         default,
         skip_serializing_if = "Option::is_none"
     )]
-    #[salvo(schema(value_type = Option<u64>))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Option<u64>)))]
     pub timeout: Option<Duration>,
 
     /// The keys to be claimed.
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub one_time_keys: OneTimeKeyClaims,
 }
 crate::json_body_modifier!(ClaimKeysReqBody);
 
 /// Response type for the `claim_keys` endpoint.
-#[derive(ToSchema, Deserialize, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Debug)]
 
 pub struct ClaimKeysResBody {
     /// One-time keys for the queried devices
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub one_time_keys: OneTimeKeys,
 }
 impl ClaimKeysResBody {
@@ -125,7 +128,8 @@ pub fn query_keys_request(origin: &str, body: QueryKeysReqBody) -> SendResult<Se
 
 /// Request type for the `get_keys` endpoint.
 
-#[derive(ToSchema, Deserialize, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Debug)]
 pub struct QueryKeysReqBody {
     /// The keys to be downloaded.
     ///
@@ -135,7 +139,8 @@ pub struct QueryKeysReqBody {
 crate::json_body_modifier!(QueryKeysReqBody);
 
 /// Response type for the `get_keys` endpoint.
-#[derive(ToSchema, Deserialize, Serialize, Default, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Default, Debug)]
 
 pub struct QueryKeysResBody {
     /// Keys from the queried devices.

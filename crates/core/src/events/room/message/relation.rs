@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::{ComposeSchema, ToSchema};
 use serde::Deserialize;
 
@@ -7,8 +8,12 @@ use crate::events::relation::{CustomRelation, InReplyTo, RelationType, Replaceme
 use crate::serde::JsonObject;
 
 /// Message event relationship.
-#[derive(ToSchema, Deserialize, Clone, Debug)]
-#[salvo(schema(bound = "C: ToSchema + ComposeSchema + 'static"))]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Clone, Debug)]
+#[cfg_attr(
+    feature = "openapi",
+    salvo(schema(bound = "C: ToSchema + ComposeSchema + 'static"))
+)]
 #[allow(clippy::manual_non_exhaustive)]
 pub enum Relation<C> {
     /// An `m.in_reply_to` relation indicating that the event is a reply to
@@ -25,14 +30,11 @@ pub enum Relation<C> {
     Thread(Thread),
 
     #[doc(hidden)]
-    #[salvo(schema(skip))]
+    #[cfg_attr(feature = "openapi", salvo(schema(skip)))]
     _Custom(CustomRelation),
 }
 
-impl<C> Relation<C>
-where
-    C: ToSchema,
-{
+impl<C> Relation<C> {
     /// The type of this `Relation`.
     ///
     /// Returns an `Option` because the `Reply` relation does not have
@@ -68,7 +70,8 @@ where
 }
 
 /// Message event relationship, except a replacement.
-#[derive(ToSchema, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug)]
 #[allow(clippy::manual_non_exhaustive)]
 pub enum RelationWithoutReplacement {
     /// An `m.in_reply_to` relation indicating that the event is a reply to
@@ -116,10 +119,7 @@ impl RelationWithoutReplacement {
     }
 }
 
-impl<C> TryFrom<Relation<C>> for RelationWithoutReplacement
-where
-    C: ToSchema,
-{
+impl<C> TryFrom<Relation<C>> for RelationWithoutReplacement {
     type Error = Replacement<C>;
 
     fn try_from(value: Relation<C>) -> Result<Self, Self::Error> {

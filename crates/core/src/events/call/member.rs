@@ -13,6 +13,7 @@ use as_variant::as_variant;
 pub use focus::*;
 pub use member_data::*;
 pub use member_state_key::*;
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -29,7 +30,8 @@ use crate::{OwnedDeviceId, PrivOwnedStr, UnixMillis};
 ///
 /// This is the object containing all the data related to a matrix users
 /// participation in a matrixRTC session. It consists of memberships / sessions.
-#[derive(ToSchema, Clone, Debug, PartialEq, Serialize, Deserialize, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, EventContent)]
 #[palpo_event(type = "org.matrix.msc3401.call.member", kind = State, state_key_type = CallMemberStateKey, custom_redacted, custom_possibly_redacted)]
 #[serde(untagged)]
 pub enum CallMemberEventContent {
@@ -161,7 +163,8 @@ impl CallMemberEventContent {
 }
 
 /// This describes the CallMember event if the user is not part of the current session.
-#[derive(ToSchema, PartialEq, Clone, Serialize, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(PartialEq, Clone, Serialize, Deserialize, Debug)]
 pub struct EmptyMembershipData {
     /// An empty call member state event can optionally contain a leave reason.
     /// If it is `None` the user has left the call ordinarily. (Intentional hangup)
@@ -174,7 +177,8 @@ pub struct EmptyMembershipData {
 ///
 /// It is used when the user disconnected and a Future ([MSC4140](https://github.com/matrix-org/matrix-spec-proposals/pull/4140))
 /// was used to update the membership after the client was not reachable anymore.
-#[derive(ToSchema, Clone, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, StringEnum)]
 #[palpo_enum(rename_all(prefix = "m.", rule = "snake_case"))]
 pub enum LeaveReason {
     /// The user left the call by losing network connection or closing
@@ -207,7 +211,8 @@ impl PossiblyRedactedStateEventContent for PossiblyRedactedCallMemberEventConten
 }
 
 /// The Redacted version of [`CallMemberEventContent`].
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[allow(clippy::exhaustive_structs)]
 pub struct RedactedCallMemberEventContent {}
 
@@ -225,7 +230,8 @@ impl StaticEventContent for RedactedCallMemberEventContent {
 }
 
 /// Legacy content with an array of memberships. See also: [`CallMemberEventContent`]
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct LegacyMembershipContent {
     /// A list of all the memberships that user currently has in this room.
     ///
@@ -243,7 +249,8 @@ pub struct LegacyMembershipContent {
 /// A membership describes one of the sessions this user currently partakes.
 ///
 /// The application defines the type of the session.
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(test, derive(PartialEq))]
 pub struct Membership {
     /// The type of the matrixRTC session the membership belongs to.
@@ -263,7 +270,7 @@ pub struct Membership {
     /// The time a member has joined is defined as:
     /// `MIN(content.created_ts, event.origin_server_ts)`
     #[serde(with = "palpo_core::serde::duration::ms")]
-    #[salvo(schema(value_type = u64))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = u64)))]
     pub expires: Duration,
 
     /// Stores a copy of the `origin_server_ts` of the initial session event.

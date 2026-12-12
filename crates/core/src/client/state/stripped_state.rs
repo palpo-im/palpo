@@ -4,6 +4,7 @@
 //! MSC4560 permits optional access-token authentication and requires rate
 //! limiting. These types alone do not install a server route.
 
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -14,14 +15,21 @@ pub use crate::stripped_state::StrippedStateMsc4560ReqBody;
 use crate::{MatrixError, MatrixResult, OwnedRoomOrAliasId, OwnedServerName};
 
 /// Path and query parameters for a stripped-state client request.
-#[derive(ToParameters, Debug, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Debug, Deserialize)]
 pub struct StrippedStateMsc4560ReqArgs {
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub room_id_or_alias: OwnedRoomOrAliasId,
 
     /// Candidate servers to try when the local server is not resident.
     /// Count entries before deduplicating, including repeated server names.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(default)]
     pub via: Vec<OwnedServerName>,
 }
@@ -41,7 +49,8 @@ impl StrippedStateMsc4560ReqArgs {
 }
 
 /// Client response. `via` names the server that actually supplied the data.
-#[derive(ToSchema, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct StrippedStateMsc4560ResBody {
     pub state: Vec<RawJson<AnyStrippedStateEvent>>,
 

@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -11,7 +12,8 @@ use crate::serde::{Base64, JsonValue, StringEnum};
 use crate::{EventEncryptionAlgorithm, OwnedDeviceId, OwnedDeviceKeyId, OwnedUserId, PrivOwnedStr};
 
 /// Identity keys for a device.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct DeviceKeys {
     /// The ID of the user the device belongs to.
     ///
@@ -49,7 +51,7 @@ pub struct DeviceKeys {
     /// and republished device keys match the exact JSON object signed by the
     /// client.
     #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
-    #[salvo(schema(skip))]
+    #[cfg_attr(feature = "openapi", salvo(schema(skip)))]
     pub extra_data: BTreeMap<String, JsonValue>,
 }
 
@@ -77,7 +79,8 @@ impl DeviceKeys {
 }
 
 /// Additional data added to device key information by intermediate servers.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct UnsignedDeviceInfo {
     /// The display name which the user set on the device.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -100,10 +103,11 @@ impl UnsignedDeviceInfo {
 pub type SignedKeySignatures = BTreeMap<OwnedUserId, BTreeMap<OwnedDeviceKeyId, String>>;
 
 /// A key for the SignedCurve25519 algorithm
-#[derive(ToSchema, Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignedKey {
     /// Base64-encoded 32-byte Curve25519 public key.
-    #[salvo(schema(value_type = String))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = String)))]
     pub key: Base64,
 
     /// Signatures for the key object.
@@ -135,7 +139,8 @@ impl SignedKey {
 }
 
 /// A one-time public key for "pre-key" messages.
-#[derive(ToSchema, Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum OneTimeKey {
     /// A key containing signatures, for the SignedCurve25519 algorithm.
@@ -149,7 +154,8 @@ pub enum OneTimeKey {
 pub type CrossSigningKeySignatures = BTreeMap<OwnedUserId, BTreeMap<OwnedDeviceKeyId, String>>;
 
 /// A cross signing key.
-#[derive(ToSchema, Deserialize, Serialize, PartialEq, Eq, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, PartialEq, Eq, Clone, Debug)]
 pub struct CrossSigningKey {
     /// The ID of the user the key belongs to.
     pub user_id: OwnedUserId,
@@ -189,7 +195,8 @@ impl CrossSigningKey {
 
 /// The usage of a cross signing key.
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doc/string_enum.md"))]
-#[derive(ToSchema, Clone, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, StringEnum)]
 #[palpo_enum(rename_all = "snake_case")]
 pub enum KeyUsage {
     /// Master key.
@@ -202,6 +209,6 @@ pub enum KeyUsage {
     UserSigning,
 
     #[doc(hidden)]
-    #[salvo(schema(skip))]
+    #[cfg_attr(feature = "openapi", salvo(schema(skip)))]
     _Custom(PrivOwnedStr),
 }

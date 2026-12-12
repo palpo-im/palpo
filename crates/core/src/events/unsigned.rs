@@ -1,6 +1,7 @@
 #[cfg(feature = "unstable-msc4354")]
 use std::time::Duration;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -16,7 +17,8 @@ use crate::{OwnedEventId, OwnedTransactionId, OwnedUserId, UnixMillis};
 
 /// Extra information about a message event that is not incorporated into the
 /// event's hash.
-#[derive(ToSchema, Clone, Debug, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(bound = "OriginalSyncMessageLikeEvent<C>: DeserializeOwned")]
 pub struct MessageLikeUnsigned<C: MessageLikeEventContent> {
     /// The time in milliseconds that has elapsed since the event was sent.
@@ -38,14 +40,14 @@ pub struct MessageLikeUnsigned<C: MessageLikeEventContent> {
     ///
     /// [Bundled aggregations]: https://spec.matrix.org/latest/client-server-api/#aggregations-of-child-events
     #[serde(rename = "m.relations", default)]
-    #[salvo(schema(value_type = Object))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object)))]
     pub relations: BundledMessageLikeRelations<OriginalSyncMessageLikeEvent<C>>,
 
     /// Milliseconds remaining until this sticky event expires.
     #[cfg(feature = "unstable-msc4354")]
     #[serde(rename = "msc4354_sticky_duration_ttl_ms", default)]
     #[serde(with = "crate::serde::duration::opt_ms")]
-    #[salvo(schema(value_type = Option<u64>))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Option<u64>)))]
     pub sticky_duration_ttl_ms: Option<Duration>,
 }
 
@@ -89,7 +91,8 @@ impl<C: MessageLikeEventContent> CanBeEmpty for MessageLikeUnsigned<C> {
 
 /// Extra information about a state event that is not incorporated into the
 /// event's hash.
-#[derive(ToSchema, Clone, Debug, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize)]
 pub struct StateUnsigned<C: PossiblyRedactedStateEventContent> {
     /// The time in milliseconds that has elapsed since the event was sent.
     ///
@@ -127,7 +130,7 @@ pub struct StateUnsigned<C: PossiblyRedactedStateEventContent> {
     #[cfg(feature = "unstable-msc4354")]
     #[serde(rename = "msc4354_sticky_duration_ttl_ms", default)]
     #[serde(with = "crate::serde::duration::opt_ms")]
-    #[salvo(schema(value_type = Option<u64>))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Option<u64>)))]
     pub sticky_duration_ttl_ms: Option<Duration>,
 }
 
@@ -188,7 +191,8 @@ impl<C: PossiblyRedactedStateEventContent> Default for StateUnsigned<C> {
 
 /// Extra information about a redacted event that is not incorporated into the
 /// event's hash.
-#[derive(ToSchema, Clone, Debug, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize)]
 pub struct RedactedUnsigned {
     /// The event that redacted this event, if any.
     pub redacted_because: UnsignedRoomRedactionEvent,
@@ -215,7 +219,8 @@ impl RedactedUnsigned {
 ///
 /// It is intentionally not possible to create an instance of this type other
 /// than through `Clone` or `Deserialize`.
-#[derive(ToSchema, Clone, Debug, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize)]
 #[non_exhaustive]
 pub struct UnsignedRoomRedactionEvent {
     /// Data specific to the event type.

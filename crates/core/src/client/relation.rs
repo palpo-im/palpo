@@ -1,3 +1,4 @@
+#[cfg(feature = "openapi")]
 use salvo::oapi::{ToParameters, ToSchema};
 use serde::{Deserialize, Serialize};
 
@@ -26,18 +27,27 @@ use crate::{Direction, OwnedEventId, OwnedRoomId};
 /// Request type for the `get_relating_events_with_rel_type_and_event_type`
 /// endpoint.
 
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct RelatingEventsWithRelTypeAndEventTypeReqArgs {
     /// The ID of the room containing the parent event.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub room_id: OwnedRoomId,
 
     /// The ID of the parent event whose child events are to be returned.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub event_id: OwnedEventId,
 
     /// The relationship type to search for.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub rel_type: RelationType,
 
     /// The event type of child events to search for.
@@ -45,7 +55,8 @@ pub struct RelatingEventsWithRelTypeAndEventTypeReqArgs {
     /// Note that in encrypted rooms this will typically always be
     /// `m.room.encrypted` regardless of the event type contained within the
     /// encrypted payload.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub event_type: TimelineEventType,
 
     /// The pagination token to start returning results from.
@@ -60,14 +71,14 @@ pub struct RelatingEventsWithRelTypeAndEventTypeReqArgs {
     /// token in terms of topological ordering, because it is only possible
     /// to paginate "backwards" through events, starting at `from`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub from: Option<String>,
 
     /// The direction to return events from.
     ///
     /// Defaults to [`Direction::Backward`].
     #[serde(default, skip_serializing_if = "crate::serde::is_default")]
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub dir: Direction,
 
     /// The pagination token to stop returning results at.
@@ -78,7 +89,7 @@ pub struct RelatingEventsWithRelTypeAndEventTypeReqArgs {
     /// Like `from`, this can be a previous token from a prior call to this
     /// endpoint or from `/messages` or `/sync`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub to: Option<String>,
 
     /// The maximum number of results to return in a single `chunk`.
@@ -88,7 +99,7 @@ pub struct RelatingEventsWithRelTypeAndEventTypeReqArgs {
     ///
     /// Similarly, the server should apply a default value when not supplied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub limit: Option<usize>,
 
     /// Whether to include events which relate indirectly to the given event.
@@ -102,7 +113,7 @@ pub struct RelatingEventsWithRelTypeAndEventTypeReqArgs {
     ///
     /// Default to `false`.
     #[serde(default, skip_serializing_if = "crate::serde::is_default")]
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub recurse: bool,
 }
 
@@ -126,18 +137,27 @@ pub struct RelatingEventsWithRelTypeAndEventTypeReqArgs {
 // };
 
 /// Request type for the `get_relating_events_with_rel_type` endpoint.
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct RelatingEventsWithRelTypeReqArgs {
     /// The ID of the room containing the parent event.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub room_id: OwnedRoomId,
 
     /// The ID of the parent event whose child events are to be returned.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub event_id: OwnedEventId,
 
     /// The relationship type to search for.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub rel_type: RelationType,
 
     /// The pagination token to start returning results from.
@@ -152,14 +172,14 @@ pub struct RelatingEventsWithRelTypeReqArgs {
     /// token in terms of topological ordering, because it is only possible
     /// to paginate "backwards" through events, starting at `from`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub from: Option<String>,
 
     /// The direction to return events from.
     ///
     /// Defaults to [`Direction::Backward`].
     #[serde(default, skip_serializing_if = "crate::serde::is_default")]
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub dir: Direction,
 
     /// The pagination token to stop returning results at.
@@ -170,7 +190,7 @@ pub struct RelatingEventsWithRelTypeReqArgs {
     /// Like `from`, this can be a previous token from a prior call to this
     /// endpoint or from `/messages` or `/sync`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub to: Option<String>,
 
     /// The maximum number of results to return in a single `chunk`.
@@ -180,7 +200,7 @@ pub struct RelatingEventsWithRelTypeReqArgs {
     ///
     /// Similarly, the server should apply a default value when not supplied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub limit: Option<usize>,
 
     /// Whether to include events which relate indirectly to the given event.
@@ -194,7 +214,7 @@ pub struct RelatingEventsWithRelTypeReqArgs {
     ///
     /// Default to `false`.
     #[serde(default, skip_serializing_if = "crate::serde::is_default")]
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub recurse: bool,
 }
 
@@ -216,14 +236,22 @@ pub struct RelatingEventsWithRelTypeReqArgs {
 // };
 
 /// Request type for the `get_relating_events` endpoint.
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct RelatingEventsReqArgs {
     /// The ID of the room containing the parent event.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub room_id: OwnedRoomId,
 
     /// The ID of the parent event whose child events are to be returned.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub event_id: OwnedEventId,
 
     /// The pagination token to start returning results from.
@@ -239,14 +267,14 @@ pub struct RelatingEventsReqArgs {
     /// token in terms of topological ordering, because it is only possible
     /// to paginate "backwards" through events, starting at `from`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub from: Option<String>,
 
     /// The direction to return events from.
     ///
     /// Defaults to [`Direction::Backward`].
     #[serde(default, skip_serializing_if = "crate::serde::is_default")]
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub dir: Direction,
 
     /// The pagination token to stop returning results at.
@@ -257,7 +285,7 @@ pub struct RelatingEventsReqArgs {
     /// Like `from`, this can be a previous token from a prior call to this
     /// endpoint or from `/messages` or `/sync`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub to: Option<String>,
 
     /// The maximum number of results to return in a single `chunk`.
@@ -267,7 +295,7 @@ pub struct RelatingEventsReqArgs {
     ///
     /// Similarly, the server should apply a default value when not supplied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub limit: Option<usize>,
 
     /// Whether to include events which relate indirectly to the given event.
@@ -281,12 +309,13 @@ pub struct RelatingEventsReqArgs {
     ///
     /// Default to `false`.
     #[serde(default, skip_serializing_if = "crate::serde::is_default")]
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub recurse: bool,
 }
 
 /// Response type for the `get_relating_events` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct RelationEventsResBody {
     /// The paginated child events which point to the parent.
     ///
@@ -294,7 +323,7 @@ pub struct RelationEventsResBody {
     ///
     /// If no events are related to the parent or the pagination yields no
     /// results, an empty `chunk` is returned.
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub chunk: Vec<RawJson<AnyMessageLikeEvent>>,
 
     /// An opaque string representing a pagination token.

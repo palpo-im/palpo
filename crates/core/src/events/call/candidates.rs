@@ -2,6 +2,7 @@
 //!
 //! [`m.call.candidates`]: https://spec.matrix.org/latest/client-server-api/#mcallcandidates
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -13,7 +14,8 @@ use crate::{OwnedVoipId, VoipVersionId};
 /// This event is sent by callers after sending an invite and by the callee
 /// after answering. Its purpose is to give the other party additional ICE
 /// candidates to try using to communicate.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug, EventContent)]
 #[palpo_event(type = "m.call.candidates", kind = MessageLike)]
 pub struct CallCandidatesEventContent {
     /// A unique identifier for the call.
@@ -72,7 +74,8 @@ impl CallCandidatesEventContent {
 }
 
 /// An ICE (Interactive Connectivity Establishment) candidate.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Candidate {
     /// The SDP "a" line of the candidate.

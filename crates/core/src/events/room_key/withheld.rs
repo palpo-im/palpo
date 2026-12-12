@@ -4,6 +4,7 @@
 
 use std::borrow::Cow;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize, de};
 use serde_json::value::RawValue as RawJsonValue;
@@ -17,7 +18,8 @@ use crate::{EventEncryptionAlgorithm, OwnedRoomId, PrivOwnedStr};
 /// Typically encrypted as an `m.room.encrypted` event, then sent as a to-device event.
 ///
 /// [`m.room_key.withheld`]: https://spec.matrix.org/latest/client-server-api/#mroom_keywithheld
-#[derive(ToSchema, Clone, Debug, Serialize, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, EventContent)]
 #[palpo_event(type = "m.room_key.withheld", kind = ToDevice)]
 pub struct ToDeviceRoomKeyWithheldEventContent {
     /// The encryption algorithm the key in this event is to be used with.
@@ -87,7 +89,8 @@ impl<'de> Deserialize<'de> for ToDeviceRoomKeyWithheldEventContent {
 }
 
 /// The possible codes for why a megolm key was not sent, and the associated session data.
-#[derive(ToSchema, Debug, Clone, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Clone, Serialize)]
 #[serde(tag = "code")]
 pub enum RoomKeyWithheldCodeInfo {
     /// `m.blacklisted`
@@ -175,7 +178,8 @@ impl<'de> Deserialize<'de> for RoomKeyWithheldCodeInfo {
 }
 
 /// The session data associated to a withheld room key.
-#[derive(ToSchema, Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoomKeyWithheldSessionData {
     /// The room for the key.
     pub room_id: OwnedRoomId,
@@ -196,7 +200,8 @@ impl RoomKeyWithheldSessionData {
 
 /// The payload for a custom room key withheld code.
 #[doc(hidden)]
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct CustomRoomKeyWithheldCodeInfo {
     /// A custom code.
     code: String,

@@ -1,3 +1,4 @@
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -28,29 +29,39 @@ use crate::{OwnedEventId, OwnedRoomId, PrivOwnedStr, UnixMillis};
 // };
 
 /// Request type for the `get_state_events_for_key` endpoint.
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct StateEventsForKeyReqArgs {
     /// The room to look up the state for.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub room_id: OwnedRoomId,
 
     /// The type of state to look up.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub event_type: StateEventType,
 
     /// The key of the state to look up.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub state_key: String,
 
     /// Optional parameter to return the event content
     /// or the full state event.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub format: Option<StateEventFormat>,
 }
 
 /// The format to use for the returned data.
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doc/string_enum.md"))]
-#[derive(ToSchema, Default, Clone, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Default, Clone, StringEnum)]
 #[palpo_enum(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum StateEventFormat {
@@ -65,28 +76,37 @@ pub enum StateEventFormat {
     Event,
 
     #[doc(hidden)]
-    #[salvo(schema(value_type = String))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = String)))]
     _Custom(PrivOwnedStr),
 }
 
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct StateEventsForEmptyKeyReqArgs {
     /// The room to look up the state for.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub room_id: OwnedRoomId,
 
     /// The type of state to look up.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub event_type: StateEventType,
 
     /// Optional parameter to return the event content
     /// or the full state event.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub format: Option<String>,
 }
 
 /// Response type for the `get_state_events_for_key` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 
 pub struct StateEventsForKeyResBody {
     /// The content of the state event.
@@ -139,7 +159,8 @@ impl StateEventsForKeyResBody {
 // }
 
 /// Response type for the `get_state_events` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 
 pub struct StateEventsResBody(
     /// If the user is a member of the room this will be the current state of
@@ -147,7 +168,7 @@ pub struct StateEventsResBody(
     ///
     /// If the user has left the room then this will be the state of the room
     /// when they left as a list of events.
-    #[salvo(schema(value_type = Vec<Object>, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Vec<Object>, additional_properties = true)))]
     Vec<RawJson<AnyStateEvent>>,
 );
 impl StateEventsResBody {
@@ -198,37 +219,47 @@ impl StateEventsResBody {
 //     /// [timestamp massaging]: https://spec.matrix.org/latest/application-service-api/#timestamp-massaging
 //     pub timestamp: Option<UnixMillis>,
 // }
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct SendStateEventReqBody(
     /// The event content to send.
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     #[serde(deserialize_with = "crate::serde::deserialize_raw_object")]
     pub RawJson<AnyStateEventContent>,
 );
 
 /// Path and query parameters for the `send_state_event` endpoint.
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct SendStateEventReqArgs {
     /// The room to set the state in.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub room_id: OwnedRoomId,
 
     /// The event type to send.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub event_type: StateEventType,
 
     /// The state key, or the empty string when omitted from the endpoint path.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub state_key: Option<String>,
 
     /// Timestamp to use for the `origin_server_ts` of the event.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(default, rename = "ts", skip_serializing_if = "Option::is_none")]
     pub timestamp: Option<UnixMillis>,
 
     /// The duration for which the event should receive sticky delivery guarantees.
     #[cfg(feature = "unstable-msc4354")]
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(
         default,
         deserialize_with = "crate::events::sticky::deserialize_query_duration",
@@ -239,7 +270,8 @@ pub struct SendStateEventReqArgs {
 }
 
 /// Response type for the `send_state_event` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 
 pub struct SendStateEventResBody {
     /// A unique identifier for the event.

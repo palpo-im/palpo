@@ -1,4 +1,4 @@
-use salvo::oapi::extract::*;
+use salvo::extract::*;
 use salvo::prelude::*;
 use serde::Serialize;
 
@@ -8,13 +8,15 @@ pub fn router() -> Router {
     Router::new().push(Router::with_path("username_available").get(check_username_available))
 }
 
-#[derive(Serialize, ToSchema, Debug, Clone)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug, Clone)]
 struct AvailableResBody {
     available: bool,
 }
 /// An admin API to check if a given username is available, regardless of whether registration is
 /// enabled.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn check_username_available(
     _aa: AuthArgs,
     username: QueryParam<String, true>,

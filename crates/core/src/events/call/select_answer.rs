@@ -2,6 +2,7 @@
 //!
 //! [`m.call.select_answer`]: https://spec.matrix.org/latest/client-server-api/#mcallselect_answer
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -11,7 +12,8 @@ use crate::{OwnedVoipId, VoipVersionId};
 /// **Added in VoIP version 1.** The content of an `m.call.select_answer` event.
 ///
 /// This event is sent by the caller when it has chosen an answer.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug, EventContent)]
 #[palpo_event(type = "m.call.select_answer", kind = MessageLike)]
 pub struct CallSelectAnswerEventContent {
     /// The ID of the call this event relates to.

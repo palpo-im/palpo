@@ -11,6 +11,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
+openapi = ["salvo/oapi", "palpo-core/openapi", "palpo-data/openapi"]
 sync-v4 = ["palpo-core/unstable-msc4186", "dep:js_option"]
 unstable-msc4563 = ["palpo-data/unstable-msc4563"]
 compat-push-unicode-word-boundaries = ["palpo-core/compat-push-unicode-word-boundaries"]
@@ -183,7 +184,6 @@ salvo = { workspace = true, features = [
     "cors",
     "jwt-auth",
     "logging",
-    "oapi",
     "proxy",
     "serve-static",
     "sse",

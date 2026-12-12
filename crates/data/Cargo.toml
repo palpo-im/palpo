@@ -11,6 +11,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
+openapi = ["salvo/oapi", "palpo-core/openapi"]
 unstable-msc4563 = ["palpo-core/unstable-msc4563"]
 unstable-msc4532 = ["palpo-core/unstable-msc4532"]
 # manage = []
@@ -77,7 +78,6 @@ rust-argon2 = { workspace = true }
 salvo = { workspace = true, features = [
     "jwt-auth",
     "logging",
-    "oapi",
     "proxy",
     "serve-static",
     "sse",

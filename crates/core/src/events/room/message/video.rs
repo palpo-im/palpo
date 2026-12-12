@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -7,7 +8,8 @@ use crate::OwnedMxcUri;
 use crate::events::room::{EncryptedFile, MediaSource, ThumbnailInfo};
 
 /// The payload for a video message.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 #[serde(tag = "msgtype", rename = "m.video")]
 pub struct VideoMessageEventContent {
     /// A description of the video, e.g. "Gangnam Style", or some kind of
@@ -60,7 +62,8 @@ impl VideoMessageEventContent {
 }
 
 /// Metadata about a video.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct VideoInfo {
     /// The duration of the video in milliseconds.
     #[serde(
@@ -68,7 +71,7 @@ pub struct VideoInfo {
         default,
         skip_serializing_if = "Option::is_none"
     )]
-    #[salvo(schema(value_type = Option<u64>))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Option<u64>)))]
     pub duration: Option<Duration>,
 
     /// The height of the video in pixels.

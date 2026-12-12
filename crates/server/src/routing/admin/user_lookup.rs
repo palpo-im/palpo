@@ -3,14 +3,15 @@
 //! - GET /_synapse/admin/v1/auth_providers/{provider}/users/{external_id}
 //! - GET /_synapse/admin/v1/threepid/{medium}/users/{address}
 
-use salvo::oapi::extract::PathParam;
+use salvo::extract::PathParam;
 use salvo::prelude::*;
 use serde::Serialize;
 
 use crate::routing::prelude::*;
 
 /// Response for user lookup endpoints
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct UserIdResponse {
     pub user_id: String,
 }
@@ -18,7 +19,8 @@ pub struct UserIdResponse {
 /// GET /_synapse/admin/v1/auth_providers/{provider}/users/{external_id}
 ///
 /// Find a user based on an external ID from an auth provider (SSO/OIDC)
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn get_user_by_external_id(
     provider: PathParam<String>,
     external_id: PathParam<String>,
@@ -38,7 +40,8 @@ pub async fn get_user_by_external_id(
 /// GET /_synapse/admin/v1/threepid/{medium}/users/{address}
 ///
 /// Find a user based on 3PID (email, phone, etc.)
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn get_user_by_threepid(
     medium: PathParam<String>,
     address: PathParam<String>,

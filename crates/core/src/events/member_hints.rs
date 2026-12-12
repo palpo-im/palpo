@@ -6,6 +6,7 @@
 
 use std::collections::BTreeSet;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -17,7 +18,8 @@ use crate::macros::EventContent;
 ///
 /// Any users (service members) listed in the content should not be considered
 /// when computing the room name or avatar based on the member list.
-#[derive(ToSchema, Clone, Debug, Default, Serialize, Deserialize, EventContent, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, EventContent, PartialEq)]
 #[palpo_event(type = "io.element.functional_members", kind = State, state_key_type = EmptyStateKey)]
 pub struct MemberHintsEventContent {
     /// The list of user IDs that should be considered a service member of the

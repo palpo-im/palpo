@@ -2,6 +2,7 @@
 //!
 //! [`m.call.negotiate`]: https://spec.matrix.org/latest/client-server-api/#mcallnegotiate
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -17,7 +18,8 @@ use crate::{OwnedVoipId, VoipVersionId};
 ///
 /// First an event must be sent with an `offer` session description, which is
 /// replied to with an event with an `answer` session description.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug, EventContent)]
 #[palpo_event(type = "m.call.negotiate", kind = MessageLike)]
 pub struct CallNegotiateEventContent {
     /// The ID of the call this event relates to.

@@ -1,4 +1,5 @@
 use reqwest::Url;
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 /// Spaces endpoints.
 use serde::{Deserialize, Serialize};
@@ -11,7 +12,8 @@ use crate::space::SpaceRoomJoinRule;
 use crate::{EventEncryptionAlgorithm, OwnedMxcUri, OwnedRoomAliasId, OwnedRoomId, RoomVersionId};
 
 /// The summary of a parent space.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct SpaceHierarchyParentSummary {
     /// The canonical alias of the room, if any.
     #[serde(
@@ -91,7 +93,8 @@ pub struct SpaceHierarchyParentSummary {
 /// The summary of a space's child.
 ///
 /// To create an instance of this type.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct SpaceHierarchyChildSummary {
     /// The canonical alias of the room, if any.
     #[serde(
@@ -225,22 +228,30 @@ pub fn hierarchy_request(origin: &str, args: HierarchyReqArgs) -> SendResult<Sen
     Ok(crate::sending::get(url))
 }
 /// Request type for the `hierarchy` endpoint.
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct HierarchyReqArgs {
     /// The room ID of the space to get a hierarchy for.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub room_id: OwnedRoomId,
 
     /// Whether or not the server should only consider suggested rooms.
     ///
     /// Suggested rooms are annotated in their `m.space.child` event contents.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(default, skip_serializing_if = "crate::serde::is_default")]
     pub suggested_only: bool,
 }
 
 /// Response type for the `hierarchy` endpoint.
-#[derive(ToSchema, Serialize, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Deserialize, Debug)]
 pub struct HierarchyResBody {
     /// A summary of the space’s children.
     ///

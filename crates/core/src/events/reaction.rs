@@ -2,6 +2,7 @@
 //!
 //! [`m.reaction`]: https://spec.matrix.org/latest/client-server-api/#mreaction
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -11,7 +12,8 @@ use crate::macros::EventContent;
 /// The payload for a `m.reaction` event.
 ///
 /// A reaction to another event.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug, EventContent)]
 #[palpo_event(type = "m.reaction", kind = MessageLike)]
 pub struct ReactionEventContent {
     /// Information about the related event.

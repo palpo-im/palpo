@@ -3,6 +3,7 @@
 
 use std::ops::Deref;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -35,7 +36,8 @@ use crate::{OwnedEventId, UnixMillis};
 /// events, use [`PollStartEventContent`].
 ///
 /// [`PollStartEventContent`]: super::start::PollStartEventContent
-#[derive(ToSchema, Clone, Debug, Serialize, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, EventContent)]
 #[palpo_event(type = "org.matrix.msc3381.poll.start", kind = MessageLike, custom_redacted)]
 #[serde(untagged)]
 #[allow(clippy::large_enum_variant)]
@@ -110,7 +112,8 @@ impl OriginalSyncUnstablePollStartEvent {
 }
 
 /// A new unstable poll start event.
-#[derive(ToSchema, Clone, Debug, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize)]
 pub struct NewUnstablePollStartEventContent {
     /// The poll content of the message.
     #[serde(rename = "org.matrix.msc3381.poll.start")]
@@ -163,7 +166,8 @@ impl MessageLikeEventContent for NewUnstablePollStartEventContent {
 ///
 /// To construct this type, construct a [`NewUnstablePollStartEventContent`] and
 /// then use one of its `::from()` / `.into()` methods.
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NewUnstablePollStartEventContentWithoutRelation {
     /// The poll content of the message.
     #[serde(rename = "org.matrix.msc3381.poll.start")]
@@ -185,7 +189,8 @@ impl From<NewUnstablePollStartEventContent> for NewUnstablePollStartEventContent
 }
 
 /// A replacement unstable poll start event.
-#[derive(ToSchema, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug)]
 pub struct ReplacementUnstablePollStartEventContent {
     /// The poll content of the message.
     pub poll_start: Option<UnstablePollStartContentBlock>,
@@ -245,7 +250,8 @@ impl MessageLikeEventContent for ReplacementUnstablePollStartEventContent {
 }
 
 /// Redacted form of UnstablePollStartEventContent
-#[derive(ToSchema, Clone, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RedactedUnstablePollStartEventContent {}
 
 impl RedactedUnstablePollStartEventContent {
@@ -267,7 +273,8 @@ impl RedactedMessageLikeEventContent for RedactedUnstablePollStartEventContent {
 }
 
 /// An unstable block for poll start content.
-#[derive(ToSchema, Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UnstablePollStartContentBlock {
     /// The question of the poll.
     pub question: UnstablePollQuestion,
@@ -301,7 +308,8 @@ impl UnstablePollStartContentBlock {
 }
 
 /// An unstable poll question.
-#[derive(ToSchema, Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UnstablePollQuestion {
     /// The text representation of the question.
     #[serde(rename = "org.matrix.msc1767.text")]
@@ -320,7 +328,8 @@ impl UnstablePollQuestion {
 /// Must include between 1 and 20 `UnstablePollAnswer`s.
 ///
 /// To build this, use one of the `TryFrom` implementations.
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(try_from = "UnstablePollAnswersDeHelper")]
 pub struct UnstablePollAnswers(Vec<UnstablePollAnswer>);
 
@@ -355,7 +364,8 @@ impl Deref for UnstablePollAnswers {
 }
 
 /// Unstable poll answer.
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UnstablePollAnswer {
     /// The ID of the answer.
     ///

@@ -1,3 +1,4 @@
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::ser::SerializeStruct as _;
 use serde::{Deserialize, Serialize, Serializer};
@@ -6,7 +7,8 @@ use serde::{Deserialize, Serialize, Serializer};
 /// supported endpoints
 ///
 /// [lazy-loading]: https://spec.matrix.org/latest/client-server-api/#lazy-loading-room-members
-#[derive(ToSchema, Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize)]
 #[serde(from = "LazyLoadJsonRepr")]
 #[allow(clippy::exhaustive_enums)]
 pub enum LazyLoadOptions {

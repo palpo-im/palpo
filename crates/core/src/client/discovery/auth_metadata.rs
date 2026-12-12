@@ -4,6 +4,7 @@
 use std::collections::BTreeSet;
 
 use ::serde::Serialize;
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use url::Url;
 
@@ -24,13 +25,14 @@ mod serde;
 
 /// Response type for the `client_well_known` endpoint.
 
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct AuthMetadtaResBody {
     /// The authorization server metadata as defined in [RFC 8414].
     ///
     /// [RFC 8414]: https://datatracker.ietf.org/doc/html/rfc8414
     #[serde(flatten)]
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub metadata: RawJson<AuthorizationServerMetadata>,
 }
 

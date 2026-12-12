@@ -383,7 +383,8 @@ pub async fn limit_rate() -> AppResult<()> {
     Ok(())
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 fn well_known_client(res: &mut Response) -> JsonResult<ClientResBody> {
     res.headers_mut().insert(
         CACHE_CONTROL,
@@ -414,7 +415,8 @@ fn well_known_client(res: &mut Response) -> JsonResult<ClientResBody> {
     json_ok(body)
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 fn well_known_support() -> JsonResult<SupportResBody> {
     let conf = config::get();
     let support_page = conf
@@ -465,7 +467,8 @@ fn well_known_support() -> JsonResult<SupportResBody> {
     })
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 fn well_known_policy_server() -> JsonResult<PolicyServerResBody> {
     json_ok(PolicyServerResBody::new(Base64::new(
         config::keypair().public_key().to_vec(),
@@ -596,7 +599,8 @@ mod tests {
     }
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 fn well_known_server(res: &mut Response) -> JsonResult<ServerResBody> {
     res.headers_mut().insert(
         CACHE_CONTROL,
@@ -605,4 +609,10 @@ fn well_known_server(res: &mut Response) -> JsonResult<ServerResBody> {
     json_ok(ServerResBody {
         server: config::get().well_known_server(),
     })
+}
+
+fn tagged(router: Router, _tag: &'static str) -> Router {
+    #[cfg(feature = "openapi")]
+    let router = router.oapi_tag(_tag);
+    router
 }

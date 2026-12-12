@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -73,7 +74,8 @@ impl DehydratedDeviceV2 {
 
 /// The algorithms used for dehydrated devices.
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doc/string_enum.md"))]
-#[derive(ToSchema, Clone, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, StringEnum)]
 #[non_exhaustive]
 pub enum DeviceDehydrationAlgorithm {
     /// The `org.matrix.msc3814.v1.olm` device dehydration algorithm.
@@ -87,13 +89,14 @@ pub enum DeviceDehydrationAlgorithm {
 }
 
 /// Request type for storing a dehydrated device.
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct UpsertDehydratedDeviceReqBody {
     /// The ID of the dehydrated device.
     pub device_id: OwnedDeviceId,
 
     /// The dehydrated device payload.
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub device_data: DehydratedDeviceData,
 
     /// Identity keys for the dehydrated device.
@@ -113,7 +116,8 @@ pub struct UpsertDehydratedDeviceReqBody {
 }
 
 /// Response type for storing a dehydrated device.
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct UpsertDehydratedDeviceResBody {
     /// The ID of the stored dehydrated device.
     pub device_id: OwnedDeviceId,
@@ -127,7 +131,8 @@ impl UpsertDehydratedDeviceResBody {
 }
 
 /// Response type for deleting a dehydrated device.
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct DeleteDehydratedDeviceResBody {
     /// The ID of the deleted dehydrated device.
     pub device_id: OwnedDeviceId,
@@ -141,13 +146,14 @@ impl DeleteDehydratedDeviceResBody {
 }
 
 /// Response type for retrieving a dehydrated device.
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct GetDehydratedDeviceResBody {
     /// The ID of the dehydrated device.
     pub device_id: OwnedDeviceId,
 
     /// The dehydrated device payload.
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub device_data: DehydratedDeviceData,
 }
 
@@ -162,21 +168,28 @@ impl GetDehydratedDeviceResBody {
 }
 
 /// Path and query parameters for retrieving a dehydrated device's to-device messages.
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct DehydratedDeviceEventsReqArgs {
     /// The ID of the dehydrated device whose messages are being retrieved.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub device_id: OwnedDeviceId,
 
     /// The `next_batch` token from a previous response.
     ///
     /// Omitted to start from the beginning of the device's messages.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
 
     /// The maximum number of messages to return.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
 }
@@ -185,7 +198,8 @@ pub struct DehydratedDeviceEventsReqArgs {
 ///
 /// Only used by the deprecated `POST` form of the endpoint, which an earlier draft of
 /// MSC3814 specified; the current draft uses `GET` with a `from` query parameter.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct DehydratedDeviceEventsReqBody {
     /// The `next_batch` token from a previous response.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -195,7 +209,8 @@ pub struct DehydratedDeviceEventsReqBody {
 crate::json_body_modifier!(DehydratedDeviceEventsReqBody);
 
 /// Response type for retrieving a dehydrated device's to-device messages.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct DehydratedDeviceEventsResBody {
     /// The to-device messages in this batch.
     pub events: Vec<RawJson<AnyToDeviceEvent>>,

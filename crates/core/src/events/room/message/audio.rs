@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -7,7 +8,8 @@ use crate::OwnedMxcUri;
 use crate::events::room::{EncryptedFile, MediaSource};
 
 /// The payload for an audio message.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 #[serde(tag = "msgtype", rename = "m.audio")]
 pub struct AudioMessageEventContent {
     /// The textual representation of this message.
@@ -85,7 +87,8 @@ impl AudioMessageEventContent {
 }
 
 /// Metadata about an audio clip.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct AudioInfo {
     /// The duration of the audio in milliseconds.
     #[serde(
@@ -93,7 +96,7 @@ pub struct AudioInfo {
         default,
         skip_serializing_if = "Option::is_none"
     )]
-    #[salvo(schema(value_type = Option<u64>))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Option<u64>)))]
     pub duration: Option<Duration>,
 
     /// The mimetype of the audio, e.g. "audio/aac".
@@ -116,14 +119,15 @@ impl AudioInfo {
 /// [first version of MSC3245][msc].
 ///
 /// [msc]: https://github.com/matrix-org/matrix-spec-proposals/blob/83f6c5b469c1d78f714e335dcaa25354b255ffa5/proposals/3245-voice-messages.md
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct UnstableAudioDetailsContentBlock {
     /// The duration of the audio in milliseconds.
     ///
     /// Note that the MSC says this should be in seconds but for compatibility
     /// with the Element clients, this uses milliseconds.
     #[serde(with = "palpo_core::serde::duration::ms")]
-    #[salvo(schema(value_type = u64))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = u64)))]
     pub duration: Duration,
 
     /// The waveform representation of the audio content, if any.
@@ -145,7 +149,8 @@ impl UnstableAudioDetailsContentBlock {
 /// [first version of MSC3245][msc].
 ///
 /// [msc]: https://github.com/matrix-org/matrix-spec-proposals/blob/83f6c5b469c1d78f714e335dcaa25354b255ffa5/proposals/3245-voice-messages.md
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct UnstableVoiceContentBlock {}
 
 impl UnstableVoiceContentBlock {
@@ -158,9 +163,8 @@ impl UnstableVoiceContentBlock {
 /// The unstable version of the amplitude of a waveform sample.
 ///
 /// Must be an integer between 0 and 1024.
-#[derive(
-    ToSchema, Clone, Copy, Debug, Default, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize,
-)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct UnstableAmplitude(u64);
 
 impl UnstableAmplitude {

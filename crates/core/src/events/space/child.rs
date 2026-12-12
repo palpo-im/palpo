@@ -2,6 +2,7 @@
 //!
 //! [`m.space.child`]: https://spec.matrix.org/latest/client-server-api/#mspacechild
 
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -16,7 +17,8 @@ use crate::{OwnedRoomId, OwnedServerName, OwnedUserId, UnixMillis};
 /// The `state_key` is the ID of a child room or space, and the content must
 /// contain a `via` key which gives a list of candidate servers that can be used
 /// to join the room.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug, EventContent)]
 #[palpo_event(type = "m.space.child", kind = State, state_key_type = OwnedRoomId)]
 pub struct SpaceChildEventContent {
     /// List of candidate servers that can be used to join the room.
@@ -62,7 +64,8 @@ impl SpaceChildEventContent {
 
 /// An `m.space.child` event represented as a Stripped State Event with an added
 /// `origin_server_ts` key.
-#[derive(ToSchema, Clone, Debug, Event)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Event)]
 pub struct HierarchySpaceChildEvent {
     /// The content of the space child event.
     pub content: SpaceChildEventContent,

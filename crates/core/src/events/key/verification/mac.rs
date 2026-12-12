@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -15,7 +16,8 @@ use crate::serde::Base64;
 /// The content of a to-device `m.key.verification.` event.
 ///
 /// Sends the MAC of a device's key to the partner device.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug, EventContent)]
 #[palpo_event(type = "m.key.verification.mac", kind = ToDevice)]
 pub struct ToDeviceKeyVerificationMacEventContent {
     /// An opaque identifier for the verification process.
@@ -54,7 +56,8 @@ impl ToDeviceKeyVerificationMacEventContent {
 /// The content of an in-room `m.key.verification.` event.
 ///
 /// Sends the MAC of a device's key to the partner device.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug, EventContent)]
 #[palpo_event(type = "m.key.verification.mac", kind = MessageLike)]
 pub struct KeyVerificationMacEventContent {
     /// A map of the key ID to the MAC of the key, using the algorithm in the

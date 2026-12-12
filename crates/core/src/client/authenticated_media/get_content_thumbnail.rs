@@ -27,18 +27,23 @@ use crate::{
 // }
 
 /// Request type for the `get_content_thumbnail` endpoint.
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(not(feature = "openapi"), salvo(extract(default_source(from = "query"))))]
+#[derive(Deserialize, Debug)]
 pub struct GetMediaThumbnailArgs {
     /// The server name from the mxc:// URI (the authoritory component).
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub server_name: OwnedServerName,
 
     /// The media ID from the mxc:// URI (the path component).
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub media_id: String,
 
     /// The desired resizing method.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub method: Option<Method>,
 
@@ -51,14 +56,14 @@ pub struct GetMediaThumbnailArgs {
     /// The *desired* height of the thumbnail.
     ///
     /// The actual thumbnail may not match the size specified.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub height: u32,
 
     /// The maximum duration that the client is willing to wait to start receiving data, in the
     /// case that the content has not yet been uploaded.
     ///
     /// The default value is 20 seconds.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(
         with = "crate::serde::duration::ms",
         default = "crate::media::default_download_timeout",
@@ -71,7 +76,7 @@ pub struct GetMediaThumbnailArgs {
     /// When `Some(true)`, the server should return an animated thumbnail if possible and
     /// supported. When `Some(false)`, the server must not return an animated
     /// thumbnail. When `None`, the server should not return an animated thumbnail.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub animated: Option<bool>,
 }

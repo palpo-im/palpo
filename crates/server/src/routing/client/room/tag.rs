@@ -1,4 +1,4 @@
-use salvo::oapi::extract::*;
+use salvo::extract::*;
 use salvo::prelude::*;
 
 use crate::core::client::tag::{OperateTagReqArgs, TagsResBody, UpsertTagReqBody};
@@ -11,7 +11,8 @@ use crate::{AuthArgs, DepotExt, EmptyResult, JsonResult, data, empty_ok, json_ok
 /// Returns tags on the room.
 ///
 /// - Gets the tag event of the room account data.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn list_tags(
     _aa: AuthArgs,
     args: UserRoomReqArgs,
@@ -36,7 +37,8 @@ pub(super) async fn list_tags(
 /// Adds a tag to the room.
 ///
 /// - Inserts the tag into the tag event of the room account data.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn upsert_tag(
     _aa: AuthArgs,
     args: OperateTagReqArgs,
@@ -71,7 +73,8 @@ pub(super) async fn upsert_tag(
 /// Deletes a tag from the room.
 ///
 /// - Removes the tag from the tag event of the room account data.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn delete_tag(
     _aa: AuthArgs,
     args: OperateTagReqArgs,

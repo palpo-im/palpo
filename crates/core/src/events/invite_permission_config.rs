@@ -2,6 +2,7 @@
 //!
 //! [`m.invite_permission_config`]: https://github.com/matrix-org/matrix-spec-proposals/pull/4380
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -13,7 +14,8 @@ use crate::macros::{EventContent, StringEnum};
 /// Controls whether invites to this account are permitted.
 ///
 /// [`m.invite_permission_config`]: https://github.com/matrix-org/matrix-spec-proposals/pull/4380
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, EventContent)]
 #[non_exhaustive]
 #[palpo_event(
     kind = GlobalAccountData,
@@ -42,7 +44,8 @@ impl InvitePermissionConfigEventContent {
 
 /// Possible actions in response to an invite.
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doc/string_enum.md"))]
-#[derive(ToSchema, Clone, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, StringEnum)]
 #[palpo_enum(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum InvitePermissionAction {

@@ -123,6 +123,8 @@ nano palpo.toml
 ./target/release/palpo
 ```
 
+OpenAPI metadata is disabled by default. To include it, build with `cargo build --release -p palpo --features openapi`. This does not expose a documentation endpoint.
+
 ### Docker Deployment
 
 ```bash

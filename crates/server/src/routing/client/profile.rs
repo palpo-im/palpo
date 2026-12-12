@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use salvo::oapi::extract::*;
+use salvo::extract::*;
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::from_value as from_json_value;
@@ -66,10 +66,11 @@ pub(super) fn msc4133_authed_router() -> Router {
         .delete(delete_profile_field)
 }
 
-#[derive(ToSchema, Serialize, Deserialize, Debug, Default)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Deserialize, Debug, Default)]
 struct ProfileFieldBody {
     #[serde(flatten)]
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     fields: JsonObject,
 }
 
@@ -169,7 +170,8 @@ fn ensure_profile_update_allowed(
 /// Returns the display_name, avatar_url and blurhash of the user.
 ///
 /// - If user is on another server: Fetches profile over federation
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn get_profile(_aa: AuthArgs, user_id: PathParam<OwnedUserId>) -> JsonResult<ProfileResBody> {
     let user_id = user_id.into_inner();
     let server_name = user_id.server_name().to_owned();
@@ -218,7 +220,8 @@ async fn get_profile(_aa: AuthArgs, user_id: PathParam<OwnedUserId>) -> JsonResu
 
 /// #GET /_matrix/client/v3/profile/{user_id}/{field}
 /// Returns one custom profile field.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn get_profile_field(
     _aa: AuthArgs,
     user_id: PathParam<OwnedUserId>,
@@ -263,7 +266,8 @@ async fn get_profile_field(
 /// Returns the avatar_url and blurhash of the user.
 ///
 /// - If user is on another server: Fetches avatar_url and blurhash over federation
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn get_avatar_url(
     _aa: AuthArgs,
     user_id: PathParam<OwnedUserId>,
@@ -307,7 +311,8 @@ async fn get_avatar_url(
 /// Updates the avatar_url and blurhash.
 ///
 /// - Also makes sure other users receive the update using presence EDUs
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn set_avatar_url(
     _aa: AuthArgs,
     user_id: PathParam<OwnedUserId>,
@@ -330,7 +335,8 @@ async fn set_avatar_url(
     update_avatar_url(&user_id, Some(avatar_url), blurhash).await
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn delete_avatar_url(
     _aa: AuthArgs,
     user_id: PathParam<OwnedUserId>,
@@ -354,7 +360,8 @@ async fn update_avatar_url(
 /// Returns the display_name of the user.
 ///
 /// - If user is on another server: Fetches display_name over federation
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn get_display_name(
     _aa: AuthArgs,
     user_id: PathParam<OwnedUserId>,
@@ -389,7 +396,8 @@ async fn get_display_name(
 /// Updates the display_name.
 ///
 /// - Also makes sure other users receive the update using presence EDUs
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn set_display_name(
     _aa: AuthArgs,
     user_id: PathParam<OwnedUserId>,
@@ -409,7 +417,8 @@ async fn set_display_name(
     update_display_name(&user_id, Some(display_name)).await
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn delete_display_name(
     _aa: AuthArgs,
     user_id: PathParam<OwnedUserId>,
@@ -427,7 +436,8 @@ async fn update_display_name(user_id: &UserId, display_name: Option<String>) -> 
 
 /// #PUT /_matrix/client/v3/profile/{user_id}/{field}
 /// Updates one custom profile field.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn set_profile_field(
     _aa: AuthArgs,
     user_id: PathParam<OwnedUserId>,
@@ -460,7 +470,8 @@ async fn set_profile_field(
 
 /// #DELETE /_matrix/client/v3/profile/{user_id}/{field}
 /// Deletes one custom profile field.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn delete_profile_field(
     _aa: AuthArgs,
     user_id: PathParam<OwnedUserId>,

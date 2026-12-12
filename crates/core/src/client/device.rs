@@ -1,3 +1,4 @@
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -6,7 +7,8 @@ use crate::client::uiaa::AuthData;
 use crate::{OwnedDeviceId, UnixMillis};
 
 /// Information about a registered device.
-#[derive(ToSchema, Clone, Debug, Deserialize, Hash, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Hash, Serialize)]
 pub struct Device {
     /// Device ID
     pub device_id: OwnedDeviceId,
@@ -54,7 +56,8 @@ impl Device {
 // };
 
 /// Request type for the `delete_device` endpoint.
-#[derive(ToSchema, Deserialize, Default, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Default, Debug)]
 pub struct DeleteDeviceReqBody {
     /// Additional authentication information for the user-interactive
     /// authentication API.
@@ -80,7 +83,8 @@ pub struct DeleteDeviceReqBody {
 // };
 
 /// Request type for the `delete_devices` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct DeleteDevicesReqBody {
     /// List of devices to delete.
     pub devices: Vec<OwnedDeviceId>,
@@ -118,7 +122,8 @@ pub struct DeleteDevicesReqBody {
 
 /// Response type for the `get_device` endpoint.
 
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 
 pub struct DeviceResBody(pub Device);
 impl DeviceResBody {
@@ -146,7 +151,8 @@ impl DeviceResBody {
 
 /// Response type for the `get_devices` endpoint.
 
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct DevicesResBody {
     /// A list of all registered devices for this user
     pub devices: Vec<Device>,
@@ -179,7 +185,8 @@ pub struct DevicesResBody {
 // };
 
 /// Request type for the `update_device` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct UpdatedDeviceReqBody {
     /// The new display name for this device.
     ///

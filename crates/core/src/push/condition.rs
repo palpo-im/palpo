@@ -8,6 +8,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use indexmap::IndexMap;
 use regex::bytes::Regex;
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 use wildmatch::WildMatch;
@@ -27,7 +28,8 @@ pub use self::room_member_count_is::{ComparisonOperator, RoomMemberCountIs};
 
 /// Features supported by room versions.
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doc/string_enum.md"))]
-#[derive(ToSchema, Clone, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, StringEnum)]
 pub enum RoomVersionFeature {
     /// m.extensible_events
     ///
@@ -38,7 +40,7 @@ pub enum RoomVersionFeature {
     ExtensibleEvents,
 
     #[doc(hidden)]
-    #[salvo(schema(skip))]
+    #[cfg_attr(feature = "openapi", salvo(schema(skip)))]
     _Custom(PrivOwnedStr),
 }
 
@@ -66,7 +68,8 @@ impl RoomVersionFeature {
 }
 
 /// A condition that must apply for an associated push rule's action to be taken.
-#[derive(ToSchema, Clone, Debug, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum PushCondition {
@@ -112,7 +115,7 @@ pub enum PushCondition {
 
     #[doc(hidden)]
     #[serde(untagged)]
-    #[salvo(schema(skip))]
+    #[cfg_attr(feature = "openapi", salvo(schema(skip)))]
     _Custom(_CustomPushCondition),
 }
 
@@ -216,7 +219,8 @@ impl From<ThreadSubscriptionConditionData> for PushCondition {
 }
 
 /// Data for the `event_match` [`PushCondition`].
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct EventMatchConditionData {
     /// The [dot-separated path] of the property of the event to match.
@@ -243,7 +247,8 @@ impl EventMatchConditionData {
 }
 
 /// Data for the `room_member_count` [`PushCondition`].
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct RoomMemberCountConditionData {
     /// The condition on the current number of members in the room.
@@ -262,7 +267,8 @@ impl RoomMemberCountConditionData {
 }
 
 /// Data for the `sender_notification_permission` [`PushCondition`].
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct SenderNotificationPermissionConditionData {
     /// The field in the power level event the user needs a minimum power level for.
@@ -304,7 +310,8 @@ impl SenderNotificationPermissionConditionData {
 
 /// Data for the `room_version_supports` [`PushCondition`].
 #[cfg(feature = "unstable-msc3931")]
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct RoomVersionSupportsConditionData {
     /// The feature the room must support for the push rule to apply.
@@ -329,7 +336,8 @@ impl RoomVersionSupportsConditionData {
 }
 
 /// Data for the `event_property_is` [`PushCondition`].
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct EventPropertyIsConditionData {
     /// The [dot-separated path] of the property of the event to match.
@@ -338,7 +346,7 @@ pub struct EventPropertyIsConditionData {
     pub key: String,
 
     /// The value to match against.
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub value: ScalarJsonValue,
 }
 
@@ -356,7 +364,8 @@ impl EventPropertyIsConditionData {
 }
 
 /// Data for the `event_property_contains` [`PushCondition`].
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct EventPropertyContainsConditionData {
     /// The [dot-separated path] of the property of the event to match.
@@ -365,7 +374,7 @@ pub struct EventPropertyContainsConditionData {
     pub key: String,
 
     /// The value to match against.
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub value: ScalarJsonValue,
 }
 
@@ -385,7 +394,8 @@ impl EventPropertyContainsConditionData {
 
 /// Data for the `io.element.msc4306.thread_subscription` [`PushCondition`].
 #[cfg(feature = "unstable-msc4306")]
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ThreadSubscriptionConditionData {
     /// Whether the user must be subscribed (`true`) or unsubscribed (`false`) to the thread

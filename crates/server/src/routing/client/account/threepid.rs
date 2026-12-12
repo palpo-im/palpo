@@ -28,7 +28,8 @@ pub fn authed_router() -> Router {
 /// Get a list of third party identifiers associated with this account.
 ///
 /// Returns contact information verified during registration.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn get(_aa: AuthArgs, depot: &mut Depot) -> JsonResult<ThreepidsResBody> {
     let authed = depot.authed_info()?;
     let entries = crate::data::user::get_threepids(authed.user_id()).await?;
@@ -48,7 +49,8 @@ async fn get(_aa: AuthArgs, depot: &mut Depot) -> JsonResult<ThreepidsResBody> {
 /// #POST /_matrix/client/v3/account/3pid/add
 ///
 /// - 403 signals that the homeserver does not allow the third party identifier as a contact option.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn add(_aa: AuthArgs) -> EmptyResult {
     Err(MatrixError::threepid_denied("Third party identifier is not allowed").into())
 }
@@ -56,7 +58,8 @@ async fn add(_aa: AuthArgs) -> EmptyResult {
 /// #POST /_matrix/client/v3/account/3pid/bind
 ///
 /// - 403 signals that the homeserver does not allow the third party identifier as a contact option.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn bind(_aa: AuthArgs) -> EmptyResult {
     Err(MatrixError::threepid_denied("Third party identifier is not allowed").into())
 }
@@ -64,7 +67,8 @@ async fn bind(_aa: AuthArgs) -> EmptyResult {
 /// #POST /_matrix/client/v3/account/3pid/unbind
 ///
 /// Contact changes remain disabled, including for contacts verified at registration.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn unbind(_aa: AuthArgs) -> EmptyResult {
     Err(MatrixError::threepid_denied(
         "Contact changes are not supported. Contact your server administrator.",
@@ -75,7 +79,8 @@ async fn unbind(_aa: AuthArgs) -> EmptyResult {
 /// #POST /_matrix/client/v3/account/3pid/delete
 ///
 /// Contact changes remain disabled, including for contacts verified at registration.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn delete(_aa: AuthArgs) -> EmptyResult {
     Err(MatrixError::threepid_denied(
         "Contact changes are not supported. Contact your server administrator.",

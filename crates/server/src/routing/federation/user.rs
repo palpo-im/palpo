@@ -2,7 +2,7 @@
 
 use diesel::prelude::*;
 use horme::RunQueryDsl;
-use salvo::oapi::extract::*;
+use salvo::extract::*;
 use salvo::prelude::*;
 
 use crate::core::federation::device::{Device, DevicesResBody};
@@ -30,7 +30,8 @@ pub fn router() -> Router {
 
 /// #POST /_matrix/federation/v1/user/keys/claim
 /// Claims one-time keys.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn claim_keys(
     _aa: AuthArgs,
     body: JsonBody<ClaimKeysReqBody>,
@@ -46,7 +47,8 @@ async fn claim_keys(
 }
 /// #POST /_matrix/federation/v1/user/keys/query
 /// Gets devices and identity keys for the given users.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn query_keys(
     _aa: AuthArgs,
     body: JsonBody<QueryKeysReqBody>,
@@ -73,7 +75,8 @@ async fn query_keys(
 
 /// #GET /_matrix/federation/v1/user/devices/{user_id}
 /// Gets information on all devices of the user.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn get_devices(
     _aa: AuthArgs,
     user_id: PathParam<OwnedUserId>,

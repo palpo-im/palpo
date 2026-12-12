@@ -1,6 +1,6 @@
 use diesel::prelude::*;
 use horme::{OptionalExtension as _, RunQueryDsl};
-use salvo::oapi::extract::{PathParam, QueryParam};
+use salvo::extract::{PathParam, QueryParam};
 use salvo::prelude::*;
 
 use crate::core::client::uiaa::AuthType;
@@ -18,7 +18,8 @@ pub fn authed_router() -> Router {
 /// This endpoint provides a fallback authentication page for clients that
 /// don't support a particular authentication type. The page handles the
 /// auth stage and notifies the client via postMessage when complete.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn uiaa_fallback(
     _aa: AuthArgs,
     auth_type: PathParam<AuthType>,

@@ -4,6 +4,7 @@
 
 use std::fmt;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::de::{self, Deserialize, Deserializer};
 use serde::ser::{Serialize, SerializeStruct as _, Serializer};
@@ -23,7 +24,8 @@ use crate::macros::EventContent;
 /// event and using the keyshare request to set up the session. The keyshare
 /// request and `m.dummy` combination should result in the original sending
 /// client receiving keys over the newly established session.
-#[derive(ToSchema, Clone, Debug, Default, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, EventContent)]
 #[allow(clippy::exhaustive_structs)]
 #[palpo_event(type = "m.dummy", kind = ToDevice)]
 pub struct ToDeviceDummyEventContent;

@@ -7,6 +7,7 @@
 //!
 //! [spec]: https://spec.matrix.org/latest/server-server-api/#get_matrixfederationv1userdevicesuser_id
 
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -32,7 +33,8 @@ use crate::{OwnedDeviceId, OwnedUserId};
 // }
 
 /// Response type for the `get_devices` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 
 pub struct DevicesResBody {
     /// The user ID devices were requested for.
@@ -72,7 +74,8 @@ impl DevicesResBody {
 }
 
 /// Information about a user's device.
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Device {
     /// The device ID.
     pub device_id: OwnedDeviceId,

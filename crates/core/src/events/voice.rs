@@ -4,6 +4,7 @@
 
 use std::time::Duration;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -21,7 +22,8 @@ use crate::macros::EventContent;
 ///
 /// [MSC3245]: https://github.com/matrix-org/matrix-spec-proposals/pull/3245
 /// [`message`]: super::message
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize, EventContent)]
 #[palpo_event(type = "org.matrix.msc3245.voice.v2", kind = MessageLike, without_relation)]
 pub struct VoiceEventContent {
     /// The text representation of the message.
@@ -88,11 +90,12 @@ impl VoiceEventContent {
 }
 
 /// A block for details of voice audio content.
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VoiceAudioDetailsContentBlock {
     /// The duration of the audio in seconds.
     #[serde(with = "palpo_core::serde::duration::secs")]
-    #[salvo(schema(value_type = u64))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = u64)))]
     pub duration: Duration,
 
     /// The waveform representation of the content.

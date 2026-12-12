@@ -7,6 +7,7 @@
 
 use std::time::Duration;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -16,7 +17,8 @@ use crate::macros::{EventContent, StringEnum};
 use crate::{PrivOwnedStr, UnixMillis};
 
 /// The content of an `m.rtc.notification` event.
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize, EventContent)]
 #[palpo_event(
     type = "m.rtc.notification",
     kind = MessageLike
@@ -30,7 +32,7 @@ pub struct RtcNotificationEventContent {
 
     /// Relative time from `sender_ts` during which the notification is considered valid.
     #[serde(with = "crate::serde::duration::ms")]
-    #[salvo(schema(value_type = u64))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = u64)))]
     pub lifetime: Duration,
 
     /// Intentional mentions determining who should be notified.
@@ -116,7 +118,8 @@ impl RtcNotificationEventContent {
 
 /// How this notification should notify the receiver.
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doc/string_enum.md"))]
-#[derive(ToSchema, Clone, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, StringEnum)]
 #[palpo_enum(rename_all = "snake_case")]
 pub enum NotificationType {
     /// The receiving client should ring with an audible sound.
@@ -131,7 +134,8 @@ pub enum NotificationType {
 
 /// Indication of whether the call is an "audio" or "video" (+audio) call.
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doc/string_enum.md"))]
-#[derive(ToSchema, Clone, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, StringEnum)]
 #[palpo_enum(rename_all = "snake_case")]
 pub enum CallIntent {
     /// Soft indication from the sender that the call is intended for audio.

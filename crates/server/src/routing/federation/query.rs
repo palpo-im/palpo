@@ -1,7 +1,7 @@
 //! Endpoints to retrieve information from a homeserver about a resource.
 
 use palpo_core::federation::query::ProfileReqArgs;
-use salvo::oapi::extract::*;
+use salvo::extract::*;
 use salvo::prelude::*;
 
 use crate::core::federation::query::{ProfileResBody, RoomInfoResBody};
@@ -26,7 +26,8 @@ pub fn router() -> Router {
 
 /// #GET /_matrix/federation/v1/query/profile
 /// Gets information on a profile.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn get_profile(_aa: AuthArgs, args: ProfileReqArgs) -> JsonResult<ProfileResBody> {
     if !config::get().federation.allow_inbound_profile_lookup {
         return Err(MatrixError::forbidden(
@@ -93,7 +94,8 @@ async fn get_profile(_aa: AuthArgs, args: ProfileReqArgs) -> JsonResult<ProfileR
 
 /// #GET /_matrix/federation/v1/query/directory
 /// Resolve a room alias to a room id.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn get_directory(
     _aa: AuthArgs,
     room_alias: QueryParam<OwnedRoomAliasId, true>,
@@ -110,7 +112,8 @@ async fn get_directory(
     servers.dedup();
     json_ok(RoomInfoResBody { room_id, servers })
 }
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn query_by_type(_aa: AuthArgs) -> EmptyResult {
     Err(MatrixError::unrecognized("Unsupported federation query type.").into())
 }
@@ -253,7 +256,8 @@ mod profile_tests {
 ///
 /// [MSC4495]: https://github.com/matrix-org/matrix-spec-proposals/pull/4495
 #[cfg(feature = "unstable-msc4495")]
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn get_presence_recipients(
     _aa: AuthArgs,
     args: crate::core::federation::query::PresenceRecipientsReqArgs,

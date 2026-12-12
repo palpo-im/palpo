@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -16,7 +17,8 @@ use crate::{OwnedEventId, OwnedRoomId, OwnedTransactionId, PrivOwnedStr, UnixMil
 
 /// The standard error response body stored for a delayed event that failed to
 /// be sent.
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DelayedEventError {
     /// The Matrix error code of the failure, e.g. `M_FORBIDDEN`.
     pub errcode: String,
@@ -27,12 +29,13 @@ pub struct DelayedEventError {
 
     /// Additional fields carried by the Matrix standard error response.
     #[serde(flatten)]
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub extra: BTreeMap<String, JsonValue>,
 }
 
 /// How a delayed event was finalized.
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DelayedEventFinalization {
     /// The error that prevented the delayed event from being sent.
     ///
@@ -50,7 +53,8 @@ pub struct DelayedEventFinalization {
 }
 
 /// The structure returned by the delayed-event lookup endpoint.
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DelayedEventData {
     /// The ID of the delayed event.
     pub delay_id: String,
@@ -70,12 +74,12 @@ pub struct DelayedEventData {
     ///
     /// This is the content that was submitted to the send endpoint, not the
     /// content of the final event.
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub content: JsonValue,
 
     /// The duration that the server should wait before sending this event.
     #[serde(rename = "delay_ms", with = "crate::serde::duration::ms")]
-    #[salvo(schema(value_type = u64))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = u64)))]
     pub delay: Duration,
 
     /// The timestamp when the delayed event was scheduled or last restarted.
@@ -89,7 +93,8 @@ pub struct DelayedEventData {
 
 /// The possible update actions for updating a delayed event.
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doc/string_enum.md"))]
-#[derive(ToSchema, Clone, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, StringEnum)]
 #[palpo_enum(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum UpdateAction {
@@ -121,14 +126,22 @@ pub enum UpdateAction {
 // };
 
 /// Request args for the `send_delayed_event` endpoint.
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct SendDelayedEventReqArgs {
     /// The room to send the event to.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub room_id: OwnedRoomId,
 
     /// The type of event to send.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub event_type: TimelineEventType,
 
     /// The transaction ID for this event.
@@ -136,7 +149,8 @@ pub struct SendDelayedEventReqArgs {
     /// Clients should generate a unique ID across requests within the
     /// same session. It will be used by the server to ensure idempotency of
     /// requests.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub txn_id: OwnedTransactionId,
 
     /// Timestamp to use for the `origin_server_ts` of the event when it is
@@ -146,14 +160,14 @@ pub struct SendDelayedEventReqArgs {
     /// Appservices.
     ///
     /// [timestamp massaging]: https://spec.matrix.org/latest/application-service-api/#timestamp-massaging
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "ts")]
     pub timestamp: Option<UnixMillis>,
 
     /// Legacy query parameter for sticky delivery. New clients should send the
     /// duration in the JSON body; conflicting body/query values are rejected.
     #[cfg(feature = "unstable-msc4354")]
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(
         default,
         deserialize_with = "crate::events::sticky::deserialize_query_duration",
@@ -190,7 +204,8 @@ mod sticky_tests {
 }
 
 /// Request body for the `send_delayed_event` endpoint.
-#[derive(ToSchema, Serialize, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Deserialize, Debug)]
 pub struct SendDelayedEventReqBody {
     /// Sticky delivery duration starting when the event is sent (MSC4354).
     #[cfg(feature = "unstable-msc4354")]
@@ -203,7 +218,7 @@ pub struct SendDelayedEventReqBody {
 
     /// The duration that the server should wait before sending this event.
     #[serde(rename = "delay_ms", with = "crate::serde::duration::ms")]
-    #[salvo(schema(value_type = u64))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = u64)))]
     pub delay: Duration,
 
     /// The state key if the event is a state event, nothing otherwise.
@@ -211,12 +226,13 @@ pub struct SendDelayedEventReqBody {
     pub state_key: Option<String>,
 
     /// The event content to send.
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub content: JsonValue,
 }
 
 /// Response type for the `send_delayed_event` endpoint.
-#[derive(ToSchema, Serialize, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Deserialize, Debug)]
 pub struct SendDelayedEventResBody {
     /// The `delay_id` generated for this delayed event. Used to interact with
     /// delayed events.
@@ -269,14 +285,22 @@ impl SendDelayedEventResBody {
 // };
 
 /// Request args for the `update_delayed_event` endpoint.
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct UpdateDelayedEventReqArgs {
     /// The delay id that we want to update.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub delay_id: String,
 
     /// Which kind of update we want to request for the delayed event.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub action: UpdateAction,
 }
 

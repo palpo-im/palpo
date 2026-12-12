@@ -1,3 +1,4 @@
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -5,7 +6,8 @@ use crate::events::{AnyGlobalAccountDataEventContent, AnyRoomAccountDataEventCon
 use crate::serde::RawJson;
 
 /// Response type for the `get_global_account_data` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct GlobalAccountDataResBody(
     /// Account data content for the given type.
     ///
@@ -22,7 +24,8 @@ pub struct GlobalAccountDataResBody(
 );
 
 /// Response type for the `get_room_account_data` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct RoomAccountDataResBody(
     /// Account data content for the given type.
     ///
@@ -55,8 +58,9 @@ pub struct RoomAccountDataResBody(
 //     }
 // };
 
-#[derive(ToSchema, Deserialize, Debug)]
-#[salvo(schema(value_type = Object))]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", salvo(schema(value_type = Object)))]
 pub struct SetGlobalAccountDataReqBody(
     /// Arbitrary JSON to store as config data.
     ///
@@ -66,11 +70,12 @@ pub struct SetGlobalAccountDataReqBody(
 
 /// Request type for the `set_room_account_data` endpoint.
 
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct SetRoomAccountDataReqBody {
     /// Arbitrary JSON to store as config data.
     ///
     /// To create a `RawJsonValue`, use `serde_json::value::to_raw_value`.
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub data: RawJson<AnyRoomAccountDataEventContent>,
 }

@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 
 use reqwest::Url;
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize, de};
 
@@ -42,7 +43,8 @@ pub fn send_message_request(
 
 /// Request type for the `send_transaction_message` endpoint.
 
-#[derive(ToSchema, Deserialize, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Debug)]
 pub struct SendMessageReqBody {
     // /// A transaction ID unique between sending and receiving homeservers.
     // #[salvo(parameter(parameter_in = Path))]
@@ -64,7 +66,7 @@ pub struct SendMessageReqBody {
         feature = "unstable-unspecified",
         serde(default, skip_serializing_if = "<[_]>::is_empty")
     )]
-    #[salvo(schema(value_type = Vec<Object>))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Vec<Object>)))]
     pub pdus: Vec<Box<RawJsonValue>>,
 
     /// List of ephemeral messages.
@@ -76,7 +78,8 @@ pub struct SendMessageReqBody {
 crate::json_body_modifier!(SendMessageReqBody);
 
 /// Response type for the `send_transaction_message` endpoint.
-#[derive(ToSchema, Serialize, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Deserialize, Debug)]
 
 pub struct SendMessageResBody {
     /// Map of event IDs and response for each PDU given in the request.
@@ -96,7 +99,8 @@ impl SendMessageResBody {
 }
 
 /// Type for passing ephemeral data to homeservers.
-#[derive(ToSchema, Clone, Debug, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize)]
 #[serde(tag = "edu_type", content = "content")]
 pub enum Edu {
     /// An EDU representing presence updates for users of the sending
@@ -128,12 +132,12 @@ pub enum Edu {
     /// An EDU that lets servers push details to each other when one of their
     /// users updates their cross-signing keys.
     #[serde(rename = "m.signing_key_update")]
-    #[salvo(schema(value_type = Object))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object)))]
     SigningKeyUpdate(SigningKeyUpdateContent),
 
     #[doc(hidden)]
     #[serde(untagged)]
-    #[salvo(schema(value_type = Object))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object)))]
     _Custom(CustomEdu),
 }
 
@@ -175,7 +179,8 @@ pub struct CustomEdu {
 }
 
 /// Mapping between user and `ReceiptData`.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct ReceiptMap {
     /// Read receipts for users in the room.
     #[serde(rename = "m.read")]
@@ -190,7 +195,8 @@ impl ReceiptMap {
 }
 
 /// Metadata about the event that was last read and when.
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ReceiptData {
     /// Metadata for the read receipt.
     pub data: Receipt,
@@ -207,7 +213,8 @@ impl ReceiptData {
 }
 
 /// The content for an `m.signing_key_update` EDU.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct SigningKeyUpdateContent {
     /// The user ID whose cross-signing keys have changed.
     pub user_id: OwnedUserId,

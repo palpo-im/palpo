@@ -3,7 +3,8 @@ use salvo::prelude::*;
 use crate::core::client::rtc::transports::{RtcTransportsResBody, StableRtcTransportsResBody};
 use crate::{AuthArgs, JsonResult, MatrixError, config, json_ok};
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) fn stable_transports(_aa: AuthArgs) -> JsonResult<StableRtcTransportsResBody> {
     ensure_enabled()?;
     json_ok(StableRtcTransportsResBody {
@@ -11,7 +12,8 @@ pub(super) fn stable_transports(_aa: AuthArgs) -> JsonResult<StableRtcTransports
     })
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) fn unstable_transports(_aa: AuthArgs) -> JsonResult<RtcTransportsResBody> {
     ensure_enabled()?;
     json_ok(RtcTransportsResBody::new(

@@ -7,7 +7,7 @@ use cookie::time::Duration as CookieDuration;
 use diesel::{ExpressionMethods, QueryDsl};
 use horme::RunQueryDsl;
 use palpo_data::user::set_display_name;
-use salvo::oapi::extract::*;
+use salvo::extract::*;
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -57,7 +57,8 @@ pub fn authed_router() -> Router {
 /// #GET /_matrix/client/r0/login
 /// Get the supported login types of this server. One of these should be used as the `type` field
 /// when logging in.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn login_types(_aa: AuthArgs) -> JsonResult<LoginTypesResBody> {
     let conf = config::get();
     let delegated_auth = conf.enabled_delegated_auth();
@@ -131,7 +132,8 @@ fn supported_login_flows(
 ///
 /// Note: You can use [`GET /_matrix/client/r0/login`](fn.get_supported_versions_route.html) to see
 /// supported login types.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn login(
     aa: AuthArgs,
     body: JsonBody<LoginReqBody>,
@@ -631,7 +633,8 @@ async fn verify_delegated_login_token(
 /// to log in with the m.login.token flow.
 ///
 /// <https://spec.matrix.org/v1.13/client-server-api/#post_matrixclientv1loginget_token>
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn get_access_token(
     _aa: AuthArgs,
     req: &mut Request,
@@ -702,7 +705,8 @@ async fn get_access_token(
 /// - Forgets to-device events
 /// - Triggers device list updates
 /// - With delegated auth: revokes the OAuth2 token at the auth provider
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn logout(aa: AuthArgs, depot: &mut Depot) -> EmptyResult {
     let Ok(authed) = depot.authed_info() else {
         return empty_ok();
@@ -1153,7 +1157,8 @@ mod tests {
 ///
 /// Note: This is equivalent to calling [`GET /_matrix/client/r0/logout`](fn.logout_route.html)
 /// from each device of this user.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn logout_all(_aa: AuthArgs, depot: &mut Depot) -> EmptyResult {
     let Ok(authed) = depot.authed_info() else {
         return empty_ok();
@@ -1164,7 +1169,8 @@ async fn logout_all(_aa: AuthArgs, depot: &mut Depot) -> EmptyResult {
     empty_ok()
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn refresh_access_token(
     body: JsonBody<RefreshTokenReqBody>,
     req: &mut Request,
@@ -1539,7 +1545,8 @@ struct DelegatedSsoTokenResponse {
 
 /// Complete legacy Matrix SSO via Palpo, then return a short-lived login token
 /// to the Matrix client. The client's redirectUrl is never sent to Pasion.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn delegated_sso_callback(req: &mut Request, res: &mut Response) -> AppResult<()> {
     let state = req
         .query::<String>("state")
@@ -1675,7 +1682,8 @@ fn default_oidc_provider(oidc: &config::OidcConfig) -> Result<String, MatrixErro
         .ok_or_else(|| MatrixError::not_found("SSO is not enabled on this server"))
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn redirect(_aa: AuthArgs, req: &mut Request, res: &mut Response) -> AppResult<()> {
     let conf = config::get();
     let redirect_url = get_redirect_url(req)?;
@@ -1712,7 +1720,8 @@ async fn redirect(_aa: AuthArgs, req: &mut Request, res: &mut Response) -> AppRe
     Ok(())
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn provider_url(
     _aa: AuthArgs,
     idp_id: PathParam<String>,

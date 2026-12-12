@@ -51,6 +51,7 @@ extern crate self as palpo_core;
 use std::fmt;
 
 use ::serde::{Deserialize, Serialize};
+#[cfg(feature = "openapi")]
 use salvo::oapi::{Components, RefOr, Schema, ToSchema};
 
 pub use self::identifiers::*;
@@ -71,6 +72,7 @@ impl fmt::Debug for PrivOwnedStr {
         self.0.fmt(f)
     }
 }
+#[cfg(feature = "openapi")]
 impl ToSchema for PrivOwnedStr {
     fn to_schema(components: &mut Components) -> RefOr<Schema> {
         <String>::to_schema(components)
@@ -78,7 +80,8 @@ impl ToSchema for PrivOwnedStr {
 }
 
 /// The direction to return events from.
-#[derive(ToSchema, Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[allow(clippy::exhaustive_enums)]
 pub enum Direction {
     /// Return events backwards in time from the requested `from` token.

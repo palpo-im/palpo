@@ -1,3 +1,4 @@
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -19,20 +20,28 @@ use crate::space::SpaceRoomJoinRule;
 // };
 
 /// Request type for the `get_summary` endpoint.
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct SummaryMsc3266ReqArgs {
     /// Alias or ID of the room to be summarized.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub room_id_or_alias: OwnedRoomOrAliasId,
 
     /// Limit messages chunks size
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub via: Vec<OwnedServerName>,
 }
 
 /// Response type for the `get_room_event` endpoint.
-#[derive(ToSchema, Deserialize, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Debug)]
 pub struct SummaryMsc3266ResBody {
     /// ID of the room (useful if it's an alias).
     pub room_id: OwnedRoomId,
@@ -130,7 +139,8 @@ impl SummaryMsc3266ResBody {
 }
 
 /// Response type for the stable `room_summary` endpoint.
-#[derive(ToSchema, Deserialize, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Debug)]
 pub struct RoomSummaryResBody {
     /// ID of the room (useful if it's an alias).
     pub room_id: OwnedRoomId,

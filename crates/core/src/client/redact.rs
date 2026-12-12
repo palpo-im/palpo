@@ -7,6 +7,7 @@
 //!
 //! [spec]: https://spec.matrix.org/latest/client-server-api/#put_matrixclientv3roomsroomidredacteventidtxnid
 
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -22,14 +23,22 @@ use crate::{OwnedEventId, OwnedRoomId, OwnedTransactionId};
 //     }
 // };
 
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct RedactEventReqArgs {
     /// The ID of the room of the event to redact.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub room_id: OwnedRoomId,
 
     /// The ID of the event to redact.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub event_id: OwnedEventId,
 
     /// The transaction ID for this event.
@@ -41,12 +50,14 @@ pub struct RedactEventReqArgs {
     /// It will be used by the server to ensure idempotency of requests.
     ///
     /// [access token is refreshed]: https://spec.matrix.org/latest/client-server-api/#refreshing-access-tokens
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub txn_id: OwnedTransactionId,
 }
 
 /// Request type for the `redact_event` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct RedactEventReqBody {
     /// The reason for the redaction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -54,7 +65,8 @@ pub struct RedactEventReqBody {
 }
 
 /// Response type for the `redact_event` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct RedactEventResBody {
     /// The ID of the redacted event.
     pub event_id: OwnedEventId,

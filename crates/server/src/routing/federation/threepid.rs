@@ -8,7 +8,8 @@ pub fn router() -> Router {
     Router::with_path("3pid/onbind").post(on_bind).put(on_bind)
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn on_bind() -> EmptyResult {
     Err(MatrixError::unrecognized("3PID bind notifications are not implemented.").into())
 }

@@ -1,4 +1,5 @@
 use reqwest::Url;
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -81,13 +82,21 @@ pub fn event_request(origin: &str, args: EventReqArgs) -> SendResult<SendRequest
     Ok(crate::sending::get(url))
 }
 
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct EventReqArgs {
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub event_id: OwnedEventId,
 
     /// Event to report.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub include_unredacted_content: Option<bool>,
 }
 impl EventReqArgs {
@@ -100,7 +109,8 @@ impl EventReqArgs {
 }
 
 /// Response type for the `get_event` endpoint.
-#[derive(ToSchema, Serialize, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Deserialize, Debug)]
 pub struct EventResBody {
     /// The `server_name` of the homeserver sending this transaction.
     pub origin: OwnedServerName,
@@ -110,7 +120,7 @@ pub struct EventResBody {
 
     /// The event.
     #[serde(rename = "pdus", with = "crate::serde::single_element_seq")]
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub pdu: Box<RawJsonValue>,
 }
 impl EventResBody {
@@ -157,7 +167,8 @@ pub fn missing_events_request(
 }
 
 /// Request type for the `get_missing_events` endpoint.
-#[derive(ToSchema, Deserialize, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Debug)]
 pub struct MissingEventsReqBody {
     /// The room ID to search in.
     // #[salvo(parameter(parameter_in = Path))]
@@ -187,10 +198,11 @@ pub struct MissingEventsReqBody {
 crate::json_body_modifier!(MissingEventsReqBody);
 
 /// Response type for the `get_missing_events` endpoint.
-#[derive(ToSchema, Serialize, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Deserialize, Debug)]
 pub struct MissingEventsResBody {
     /// The missing PDUs.
-    #[salvo(schema(value_type = Vec<Object>))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Vec<Object>)))]
     pub events: Vec<Box<RawJsonValue>>,
 }
 impl MissingEventsResBody {
@@ -237,19 +249,27 @@ pub fn room_state_ids_request(
 }
 
 /// Request type for the `get_state_ids` endpoint.
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct RoomStateAtEventReqArgs {
     /// The room ID to get state for.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub room_id: OwnedRoomId,
 
     /// An event ID in the room to retrieve the state at.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub event_id: OwnedEventId,
 }
 
 /// Response type for the `get_state_ids` endpoint.
-#[derive(ToSchema, Deserialize, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Debug)]
 pub struct RoomStateIdsResBody {
     /// The full set of authorization events that make up the state of the
     /// room, and their authorization events, recursively.
@@ -296,27 +316,35 @@ pub fn room_state_request(origin: &str, args: RoomStateReqArgs) -> SendResult<Se
     Ok(crate::sending::get(url))
 }
 /// Request type for the `get_state` endpoint.
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct RoomStateReqArgs {
     /// The room ID to get state for.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub room_id: OwnedRoomId,
 
     /// An event ID in the room to retrieve the state at.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub event_id: OwnedEventId,
 }
 
 /// Response type for the `get_state` endpoint.
-#[derive(ToSchema, Serialize, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Deserialize, Debug)]
 pub struct RoomStateResBody {
     /// The full set of authorization events that make up the state of the
     /// room, and their authorization events, recursively.
-    #[salvo(schema(value_type = Object))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object)))]
     pub auth_chain: Vec<Box<RawJsonValue>>,
 
     /// The fully resolved state of the room at the given event.
-    #[salvo(schema(value_type = Vec<Object>))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Vec<Object>)))]
     pub pdus: Vec<Box<RawJsonValue>>,
 }
 
@@ -338,7 +366,8 @@ pub struct RoomStateResBody {
 // };
 
 /// Request type for the `send_ping` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct PingReqBody {
     /// A transaction ID for the ping, copied directly from the `POST
     /// /_matrix/client/v1/appservice/{appserviceId}/ping` call.

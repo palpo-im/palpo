@@ -4,7 +4,8 @@ use crate::core::client::room::{ThreadsReqArgs, ThreadsResBody};
 use crate::{AuthArgs, DepotExt, JsonResult, MatrixError, json_ok};
 
 /// #GET /_matrix/client/r0/rooms/{room_id}/threads
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn list_threads(
     _aa: AuthArgs,
     args: ThreadsReqArgs,

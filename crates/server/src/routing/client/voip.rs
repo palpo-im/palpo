@@ -19,7 +19,8 @@ pub fn authed_router() -> Router {
 
 /// #GET /_matrix/client/r0/voip/turnServer
 /// TODO: Returns information about the recommended turn server.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn turn_server(_aa: AuthArgs, depot: &mut Depot) -> JsonResult<TurnServerResBody> {
     let authed = depot.authed_info()?;
 

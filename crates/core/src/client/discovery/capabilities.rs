@@ -14,6 +14,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use maplit::btreemap;
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as JsonValue, from_value as from_json_value, to_value as to_json_value};
@@ -37,7 +38,8 @@ use crate::{PrivOwnedStr, RoomVersionId};
 
 /// Response type for the `get_capabilities` endpoint.
 
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct CapabilitiesResBody {
     /// The capabilities the server supports
     pub capabilities: Capabilities,
@@ -51,7 +53,8 @@ impl CapabilitiesResBody {
 }
 
 /// Contains information about all the capabilities that the server supports.
-#[derive(ToSchema, Clone, Debug, Default, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct Capabilities {
     /// Capability to indicate if the user can change their password.
     #[serde(rename = "m.change_password", default)]
@@ -113,8 +116,8 @@ pub struct Capabilities {
     /// specification, labeled using the Java package naming convention and
     /// stored as arbitrary JSON values.
     #[serde(flatten)]
-    #[salvo(schema(skip))]
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(skip)))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub custom_capabilities: BTreeMap<String, JsonValue>,
 }
 
@@ -288,7 +291,8 @@ impl Capabilities {
 }
 
 /// Information about the m.change_password capability
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ChangePasswordCapability {
     /// `true` if the user can change their password, `false` otherwise.
     pub enabled: bool,
@@ -313,7 +317,8 @@ impl Default for ChangePasswordCapability {
 }
 
 /// Information about the m.room_versions capability
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RoomVersionsCapability {
     /// The default room version the server is using for new rooms.
     pub default: RoomVersionId,
@@ -355,7 +360,8 @@ impl Default for RoomVersionsCapability {
 
 /// The stability of a room version.
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doc/string_enum.md"))]
-#[derive(ToSchema, Clone, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, StringEnum)]
 #[palpo_enum(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum RoomVersionStability {
@@ -366,12 +372,13 @@ pub enum RoomVersionStability {
     Unstable,
 
     #[doc(hidden)]
-    #[salvo(schema(skip))]
+    #[cfg_attr(feature = "openapi", salvo(schema(skip)))]
     _Custom(PrivOwnedStr),
 }
 
 /// Information about the `m.set_display_name` capability
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[deprecated = "Since Matrix 1.16, prefer ProfileFieldsCapability instead."]
 pub struct SetDisplayNameCapability {
     /// `true` if the user can change their display name, `false` otherwise.
@@ -397,7 +404,8 @@ impl Default for SetDisplayNameCapability {
 }
 
 /// Information about the `m.set_avatar_url` capability
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[deprecated = "Since Matrix 1.16, prefer ProfileFieldsCapability instead."]
 pub struct SetAvatarUrlCapability {
     /// `true` if the user can change their avatar, `false` otherwise.
@@ -423,7 +431,8 @@ impl Default for SetAvatarUrlCapability {
 }
 
 /// Information about the `m.3pid_changes` capability
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ThirdPartyIdChangesCapability {
     /// `true` if the user can change the third-party identifiers associated
     /// with their account, `false` otherwise.
@@ -468,7 +477,8 @@ impl GetLoginTokenCapability {
 }
 
 /// Information about the `m.profile_fields` capability.
-#[derive(ToSchema, Clone, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ProfileFieldsCapability {
     /// Whether the user can set extended profile fields.
     pub enabled: bool,
@@ -512,7 +522,8 @@ impl ProfileFieldsCapability {
 }
 
 /// Information about the `m.forget_forced_upon_leave` capability.
-#[derive(ToSchema, Clone, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ForgetForcedUponLeaveCapability {
     /// Whether the server will automatically forget any room that the user leaves.
@@ -524,7 +535,8 @@ pub struct ForgetForcedUponLeaveCapability {
 
 /// Experimental MSC4540 administration discovery. This capability does not grant privileges.
 #[cfg(feature = "unstable-msc4540")]
-#[derive(ToSchema, Clone, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct AdminCapability {
     /// Implemented administrative scopes the user is eligible to request via OAuth step-up.
     /// Legacy clients already have access to the corresponding functionality.
@@ -532,7 +544,8 @@ pub struct AdminCapability {
 }
 
 /// Information about the `m.account_moderation` capability.
-#[derive(ToSchema, Clone, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct AccountModerationCapability {
     /// Whether the user can suspend accounts via `PUT /admin/suspend/{userId}`.
     #[serde(default, skip_serializing_if = "crate::serde::is_default")]

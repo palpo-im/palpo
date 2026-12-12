@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -22,7 +23,8 @@ use crate::SupportedVersions;
 // };
 
 /// Response type for the `api_versions` endpoint.
-#[derive(ToSchema, Deserialize, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Debug)]
 pub struct VersionsResBody {
     /// A list of Matrix client API protocol versions supported by the
     /// homeserver.
@@ -47,7 +49,8 @@ pub struct VersionsResBody {
 
 /// Identifying information about the homeserver implementation.
 #[cfg(feature = "unstable-msc4383")]
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Server {
     /// Name identifying this implementation.
     pub name: String,

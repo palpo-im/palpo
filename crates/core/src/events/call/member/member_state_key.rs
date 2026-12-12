@@ -1,5 +1,6 @@
 use std::str::FromStr;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::de::{self, Deserialize, Deserializer, Unexpected};
 use serde::{Serialize, Serializer};
@@ -8,7 +9,8 @@ use crate::{OwnedUserId, UserId};
 
 /// A type that can be used as the `state_key` for call member state events.
 /// Those state keys can be a combination of UserId and DeviceId.
-#[derive(ToSchema, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[allow(clippy::exhaustive_structs)]
 pub struct CallMemberStateKey {
     key: CallMemberStateKeyEnum,
@@ -92,7 +94,8 @@ impl Serialize for CallMemberStateKey {
 }
 
 /// This enum represents all possible formats for a call member event state key.
-#[derive(ToSchema, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum CallMemberStateKeyEnum {
     UnderscoreMemberId(OwnedUserId, String),
     MemberId(OwnedUserId, String),

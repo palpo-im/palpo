@@ -4,6 +4,7 @@
 
 use std::fmt;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -17,7 +18,8 @@ use crate::macros::EventContent;
 ///
 /// It must be encrypted as an `m.room.encrypted` event, then sent as a
 /// to-device event.
-#[derive(ToSchema, Clone, Deserialize, Serialize, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Deserialize, Serialize, EventContent)]
 #[palpo_event(type = "m.secret.send", kind = ToDevice)]
 pub struct ToDeviceSecretSendEventContent {
     /// The ID of the request that this is a response to.

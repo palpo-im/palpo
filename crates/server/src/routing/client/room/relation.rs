@@ -7,7 +7,8 @@ use crate::core::client::relation::{
 use crate::{AuthArgs, DepotExt, JsonResult, json_ok};
 
 /// #GET /_matrix/client/r0/rooms/{room_id}/relations/{event_id}
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn get_relation(
     _aa: AuthArgs,
     args: RelatingEventsReqArgs,
@@ -33,7 +34,8 @@ pub(super) async fn get_relation(
 }
 
 /// #GET /_matrix/client/r0/rooms/{room_id}/relations/{event_id}/{rel_type}
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn get_relation_by_rel_type(
     _aa: AuthArgs,
     args: RelatingEventsWithRelTypeReqArgs,
@@ -60,7 +62,8 @@ pub(super) async fn get_relation_by_rel_type(
 }
 
 /// #GET /_matrix/client/r0/rooms/{room_id}/relations/{event_id}/{rel_type}/{event_type}
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn get_relation_by_rel_type_and_event_type(
     _aa: AuthArgs,
     args: RelatingEventsWithRelTypeAndEventTypeReqArgs,

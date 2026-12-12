@@ -1,4 +1,4 @@
-use salvo::oapi::extract::*;
+use salvo::extract::*;
 use salvo::prelude::*;
 use serde::Deserialize;
 
@@ -18,7 +18,8 @@ struct ExtractGlobalEventContent {
 
 /// #GET /_matrix/client/r0/user/{user_id}/account_data/{event_type}
 /// Gets some account data for the sender user.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn get_global_data(
     _aa: AuthArgs,
     args: UserEventTypeReqArgs,
@@ -46,7 +47,8 @@ pub(super) async fn get_global_data(
 
 /// #PUT /_matrix/client/r0/user/{user_id}/account_data/{event_type}
 /// Sets some account data for the sender user.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn set_global_data(
     _aa: AuthArgs,
     args: UserEventTypeReqArgs,
@@ -99,7 +101,8 @@ pub(super) async fn set_global_data(
 
 /// #GET /_matrix/client/r0/user/{user_id}/rooms/{roomId}/account_data/{event_type}
 /// Gets some account data for the sender user.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn get_room_data(
     _aa: AuthArgs,
     args: UserRoomEventTypeReqArgs,
@@ -120,7 +123,8 @@ pub(super) async fn get_room_data(
 
 /// #PUT /_matrix/client/r0/user/{user_id}/account_data/{event_type}
 /// Sets some room account data for the sender user.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn set_room_data(
     _aa: AuthArgs,
     args: UserRoomEventTypeReqArgs,

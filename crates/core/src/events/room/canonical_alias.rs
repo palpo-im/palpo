@@ -2,6 +2,7 @@
 //!
 //! [`m.room.canonical_alias`]: https://spec.matrix.org/latest/client-server-api/#mroomcanonical_alias
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -12,7 +13,8 @@ use crate::macros::EventContent;
 /// The content of an `m.room.canonical_alias` event.
 ///
 /// Informs the room as to which alias is the canonical one.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, EventContent)]
 #[palpo_event(type = "m.room.canonical_alias", kind = State, state_key_type = EmptyStateKey)]
 pub struct RoomCanonicalAliasEventContent {
     /// The canonical alias.

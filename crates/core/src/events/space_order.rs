@@ -2,6 +2,7 @@
 //!
 //! [`m.space_order`]: https://github.com/matrix-org/matrix-spec-proposals/pull/3230
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -14,7 +15,8 @@ use crate::macros::EventContent;
 ///
 /// This event appears in the user's room account data for the space room in
 /// question.
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize, EventContent)]
 #[palpo_event(type = "org.matrix.msc3230.space_order", alias = "m.space_order", kind = RoomAccountData)]
 pub struct SpaceOrderEventContent {
     /// The current space order.

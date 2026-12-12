@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 
 use indexmap::IndexSet;
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 use tracing::instrument;
@@ -23,19 +24,20 @@ use crate::{OwnedRoomId, OwnedUserId};
 /// For example, some rules may only be applied for messages from a particular
 /// sender, a particular room, or by default. The push ruleset contains the
 /// entire set of scopes and rules.
-#[derive(ToSchema, Deserialize, Serialize, Default, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Default, Clone, Debug)]
 pub struct Ruleset {
     /// These rules configure behavior for (unencrypted) messages that match
     /// certain patterns.
     #[serde(default, skip_serializing_if = "IndexSet::is_empty")]
-    #[salvo(schema(value_type = HashSet<PatternedPushRule>))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = HashSet<PatternedPushRule>)))]
     pub content: IndexSet<PatternedPushRule>,
 
     /// These rules are identical to override rules, but have a lower priority than `room` and
     /// `sender` rules.
     #[cfg(feature = "unstable-msc4306")]
     #[serde(default, skip_serializing_if = "IndexSet::is_empty")]
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub postcontent: IndexSet<ConditionalPushRule>,
 
     /// These user-configured rules are given the highest priority.
@@ -47,29 +49,29 @@ pub struct Ruleset {
         default,
         skip_serializing_if = "IndexSet::is_empty"
     )]
-    #[salvo(schema(value_type = HashSet<ConditionalPushRule>))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = HashSet<ConditionalPushRule>)))]
     pub override_: IndexSet<ConditionalPushRule>,
 
     /// These rules change the behavior of all messages for a given room.
     #[serde(default, skip_serializing_if = "IndexSet::is_empty")]
-    #[salvo(schema(value_type = HashSet<SimplePushRule<OwnedRoomId>>))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = HashSet<SimplePushRule<OwnedRoomId>>)))]
     pub room: IndexSet<SimplePushRule<OwnedRoomId>>,
 
     /// These rules configure notification behavior for messages from a specific
     /// Matrix user ID.
     #[serde(default, skip_serializing_if = "IndexSet::is_empty")]
-    #[salvo(schema(value_type = HashSet<SimplePushRule<OwnedUserId>>))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = HashSet<SimplePushRule<OwnedUserId>>)))]
     pub sender: IndexSet<SimplePushRule<OwnedUserId>>,
 
     /// These rules are identical to override rules, but have a lower priority
     /// than `content`, `room` and `sender` rules.
     #[serde(default, skip_serializing_if = "IndexSet::is_empty")]
-    #[salvo(schema(value_type = HashSet<ConditionalPushRule>))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = HashSet<ConditionalPushRule>)))]
     pub underride: IndexSet<ConditionalPushRule>,
 
     /// Fields added by newer Matrix versions or custom extensions.
     #[serde(flatten)]
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub extra: BTreeMap<String, JsonValue>,
 }
 impl Ruleset {

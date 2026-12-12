@@ -2,6 +2,7 @@
 //!
 //! Ask the Policy Server to sign an event.
 
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -20,8 +21,9 @@ pub fn sign_event_request(origin: &str, body: PolicySignEventReqBody) -> SendRes
 }
 
 /// Request body for the `sign_event` endpoint.
-#[derive(ToSchema, Serialize, Deserialize, Debug)]
-#[salvo(schema(value_type = Object))]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", salvo(schema(value_type = Object)))]
 pub struct PolicySignEventReqBody(pub Box<RawJsonValue>);
 
 impl PolicySignEventReqBody {
@@ -34,11 +36,12 @@ impl PolicySignEventReqBody {
 crate::json_body_modifier!(PolicySignEventReqBody);
 
 /// Response body for the `sign_event` endpoint.
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(transparent)]
 pub struct PolicySignEventResBody {
     /// A map containing the Policy Server's signature of the event.
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub signatures: ServerSignatures,
 }
 

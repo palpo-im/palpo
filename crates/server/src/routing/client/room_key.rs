@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use salvo::oapi::extract::*;
+use salvo::extract::*;
 use salvo::prelude::*;
 
 use crate::core::client::backup::*;
@@ -44,7 +44,8 @@ pub fn authed_router() -> Router {
 
 /// #GET /_matrix/client/r0/room_keys/keys
 /// Retrieves all keys from the backup.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn get_keys(
     _aa: AuthArgs,
     version: QueryParam<i64, true>,
@@ -72,7 +73,8 @@ async fn get_keys(
 
 /// #GET /_matrix/client/r0/room_keys/keys/{room_id}
 /// Retrieves all keys from the backup for a given room.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn get_keys_for_room(
     _aa: AuthArgs,
     args: KeysForRoomReqArgs,
@@ -93,7 +95,8 @@ async fn get_keys_for_room(
 }
 /// #GET /_matrix/client/r0/room_keys/keys/{room_id}/{session_id}
 /// Retrieves a key from the backup.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn get_session_keys(
     _aa: AuthArgs,
     args: KeysForSessionReqArgs,
@@ -121,7 +124,8 @@ async fn get_session_keys(
 /// - Only manipulating the most recently created version of the backup is allowed
 /// - Adds the keys to the backup
 /// - Returns the new number of keys in this backup and the etag
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn add_keys(
     _aa: AuthArgs,
     version: QueryParam<i64, true>,
@@ -149,7 +153,8 @@ async fn add_keys(
 /// - Only manipulating the most recently created version of the backup is allowed
 /// - Adds the keys to the backup
 /// - Returns the new number of keys in this backup and the etag
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn add_keys_for_room(
     _aa: AuthArgs,
     args: KeysForRoomReqArgs,
@@ -171,7 +176,8 @@ async fn add_keys_for_room(
 /// - Only manipulating the most recently created version of the backup is allowed
 /// - Adds the keys to the backup
 /// - Returns the new number of keys in this backup and the etag
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn add_keys_for_session(
     _aa: AuthArgs,
     args: KeysForSessionReqArgs,
@@ -192,7 +198,8 @@ async fn add_keys_for_session(
 
 /// #GET /_matrix/client/r0/room_keys/version/{version}
 /// Get information about an existing backup.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn get_version(
     _aa: AuthArgs,
     version: PathParam<i64>,
@@ -219,7 +226,8 @@ async fn get_version(
 
 /// #POST /_matrix/client/r0/room_keys/version
 /// Creates a new backup.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn create_version(
     _aa: AuthArgs,
     body: JsonBody<CreateVersionReqBody>,
@@ -242,7 +250,8 @@ async fn create_version(
 /// this must not mint a new version, otherwise clients that just signed the
 /// backup find their signature on a now-superseded version and never settle on
 /// a trusted backup.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn update_version(
     _aa: AuthArgs,
     version: PathParam<i64>,
@@ -262,7 +271,8 @@ async fn update_version(
 
 /// #GET /_matrix/client/r0/room_keys/version
 /// Get information about the latest backup version.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn latest_version(_aa: AuthArgs, depot: &mut Depot) -> JsonResult<VersionResBody> {
     let authed = depot.authed_info()?;
 
@@ -286,7 +296,8 @@ async fn latest_version(_aa: AuthArgs, depot: &mut Depot) -> JsonResult<VersionR
 /// Delete an existing key backup.
 ///
 /// - Deletes both information about the backup, as well as all key data related to the backup
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn delete_version(_aa: AuthArgs, version: PathParam<i64>, depot: &mut Depot) -> EmptyResult {
     let authed = depot.authed_info()?;
     let version = version.into_inner();
@@ -298,7 +309,8 @@ async fn delete_version(_aa: AuthArgs, version: PathParam<i64>, depot: &mut Depo
 
 /// #DELETE /_matrix/client/r0/room_keys/keys
 /// Delete the keys from the backup.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn delete_keys(
     _aa: AuthArgs,
     version: QueryParam<i64, true>,
@@ -310,7 +322,8 @@ async fn delete_keys(
 }
 /// #DELETE /_matrix/client/r0/room_keys/keys/{room_id}
 /// Delete the keys from the backup for a given room.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn delete_room_keys(
     _aa: AuthArgs,
     args: KeysForRoomReqArgs,
@@ -324,7 +337,8 @@ async fn delete_room_keys(
 }
 /// #DELETE /_matrix/client/r0/room_keys/keys/{room_id}/{session_id}
 /// Delete a key from the backup.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn delete_session_keys(
     _aa: AuthArgs,
     args: KeysForSessionReqArgs,

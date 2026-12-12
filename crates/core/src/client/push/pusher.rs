@@ -3,6 +3,7 @@
 //! Gets all currently active pushers for the authenticated user.
 
 use js_option::JsOption;
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize, de};
@@ -23,7 +24,8 @@ use crate::serde::{RawJsonValue, from_raw_json_value};
 //     }
 // };
 /// Response type for the `get_pushers` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct PushersResBody {
     /// An array containing the current pushers for the user.
     pub pushers: Vec<Pusher>,
@@ -54,7 +56,8 @@ impl PushersResBody {
 // };
 
 /// Request type for the `set_pusher` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct SetPusherReqBody(pub PusherAction);
 
 // impl Request {
@@ -75,7 +78,8 @@ pub struct SetPusherReqBody(pub PusherAction);
 // }
 
 /// The action to take for the pusher.
-#[derive(ToSchema, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug)]
 pub enum PusherAction {
     /// Create or update the given pusher.
     Post(PusherPostData),
@@ -123,7 +127,8 @@ impl<'de> Deserialize<'de> for PusherAction {
 }
 
 /// Data necessary to create or update a pusher.
-#[derive(ToSchema, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Clone, Debug)]
 pub struct PusherPostData {
     /// The pusher to configure.
     #[serde(flatten)]

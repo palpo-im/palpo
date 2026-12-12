@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -31,7 +32,8 @@ use crate::{OwnedUserId, UnixMillis};
 // }
 
 /// Response type for the `get_user_info` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct UserInfoResBody {
     /// The Matrix user ID of the user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -43,7 +45,8 @@ pub struct UserInfoResBody {
 }
 
 /// Information about a user's device.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct DeviceInfo {
     /// A list of user sessions on this device.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -58,7 +61,8 @@ impl DeviceInfo {
 }
 
 /// Information about a user session.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct SessionInfo {
     /// A list of connections in this session.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -73,7 +77,8 @@ impl SessionInfo {
 }
 
 /// Information about a connection in a user session.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct ConnectionInfo {
     /// Most recently seen IP address of the session.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -96,7 +101,8 @@ impl ConnectionInfo {
 }
 
 /// Request body for the `lock_user` endpoint.
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct LockUserReqBody {
     /// Whether to lock the target account.
     pub locked: bool,
@@ -110,7 +116,8 @@ impl LockUserReqBody {
 }
 
 /// Response body for the `lock_user` endpoint.
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct LockUserResBody {
     /// Whether the target account is locked.
     pub locked: bool,
@@ -124,7 +131,8 @@ impl LockUserResBody {
 }
 
 /// Response body for the `is_user_locked` endpoint.
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct IsUserLockedResBody {
     /// Whether the target account is locked.
     pub locked: bool,
@@ -138,7 +146,8 @@ impl IsUserLockedResBody {
 }
 
 /// Request body for the `suspend_user` endpoint.
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SuspendUserReqBody {
     /// Whether to suspend the target account.
     pub suspended: bool,
@@ -152,7 +161,8 @@ impl SuspendUserReqBody {
 }
 
 /// Response body for the `suspend_user` endpoint.
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SuspendUserResBody {
     /// Whether the target account is suspended.
     pub suspended: bool,
@@ -166,7 +176,8 @@ impl SuspendUserResBody {
 }
 
 /// Response body for the `is_user_suspended` endpoint.
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct IsUserSuspendedResBody {
     /// Whether the target account is suspended.
     pub suspended: bool,

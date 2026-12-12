@@ -5,7 +5,7 @@
 //! - GET /_synapse/admin/v1/federation/destinations/{destination}/rooms
 //! - POST /_synapse/admin/v1/federation/destinations/{destination}/reset_connection
 
-use salvo::oapi::extract::*;
+use salvo::extract::*;
 use salvo::prelude::*;
 use serde::Serialize;
 
@@ -25,7 +25,8 @@ pub fn router() -> Router {
     )
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct DestinationInfo {
     pub destination: String,
     pub retry_last_ts: i64,
@@ -36,7 +37,8 @@ pub struct DestinationInfo {
     pub last_successful_stream_ordering: Option<i64>,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct DestinationsListResponse {
     pub destinations: Vec<DestinationInfo>,
     pub total: i64,
@@ -44,7 +46,8 @@ pub struct DestinationsListResponse {
     pub next_token: Option<String>,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct DestinationRoomsResponse {
     pub rooms: Vec<DestinationRoom>,
     pub total: i64,
@@ -52,7 +55,8 @@ pub struct DestinationRoomsResponse {
     pub next_token: Option<String>,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct DestinationRoom {
     pub room_id: String,
     pub stream_ordering: i64,
@@ -61,7 +65,8 @@ pub struct DestinationRoom {
 /// GET /_synapse/admin/v1/federation/destinations
 ///
 /// List all federation destinations
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn list_destinations(
     from: QueryParam<i64, false>,
     limit: QueryParam<i64, false>,
@@ -136,7 +141,8 @@ pub async fn list_destinations(
 /// GET /_synapse/admin/v1/federation/destinations/{destination}
 ///
 /// Get details of a specific destination
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn get_destination(
     destination: PathParam<OwnedServerName>,
 ) -> JsonResult<DestinationInfo> {
@@ -159,7 +165,8 @@ pub async fn get_destination(
 /// GET /_synapse/admin/v1/federation/destinations/{destination}/rooms
 ///
 /// Get rooms shared with a destination
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn destination_rooms(
     destination: PathParam<OwnedServerName>,
     from: QueryParam<i64, false>,
@@ -203,7 +210,8 @@ pub async fn destination_rooms(
 /// POST /_synapse/admin/v1/federation/destinations/{destination}/reset_connection
 ///
 /// Reset connection to a destination
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn reset_connection(
     destination: PathParam<OwnedServerName>,
 ) -> JsonResult<serde_json::Value> {

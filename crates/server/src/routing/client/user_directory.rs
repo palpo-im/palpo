@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use horme::RunQueryDsl;
-use salvo::oapi::extract::*;
+use salvo::extract::*;
 use salvo::prelude::*;
 
 use crate::core::client::user_directory::{
@@ -25,7 +25,8 @@ pub fn authed_router() -> Router {
 /// - Hides any local users that aren't in any public rooms (i.e. those that have the join rule set
 ///   to public)
 /// and don't share a room with the sender
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn search(
     _aa: AuthArgs,
     _args: SearchUsersReqArgs,

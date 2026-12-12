@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -9,10 +10,11 @@ use crate::serde::Base64;
 use crate::{OwnedServerName, OwnedServerSigningKeyId, UnixMillis};
 
 /// Public key of the homeserver for verifying digital signatures.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct VerifyKey {
     /// The unpadded base64-encoded key.
-    #[salvo(schema(value_type = String))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = String)))]
     pub key: Base64,
 }
 
@@ -30,7 +32,8 @@ impl VerifyKey {
 }
 
 /// A key the server used to use, but stopped using.
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct OldVerifyKey {
     /// Timestamp when this key expired.
     pub expired_ts: UnixMillis,
@@ -48,7 +51,8 @@ impl OldVerifyKey {
 
 // Spec is wrong, all fields are required (see https://github.com/matrix-org/matrix-spec/issues/613)
 /// Queried server key, signed by the notary server.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct ServerSigningKeys {
     /// DNS name of the homeserver.
     pub server_name: OwnedServerName,
@@ -96,7 +100,8 @@ impl ServerSigningKeys {
 //     }
 // };
 /// Response type for the `discover_homeserver` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct ServerResBody {
     /// The server name to delegate server-server communications to, with
     /// optional port.

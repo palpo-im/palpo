@@ -3,6 +3,7 @@
 //! [spec]: https://spec.matrix.org/latest/application-service-api/#post_matrixappv1ping
 use std::time::Duration;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -20,7 +21,8 @@ pub fn send_ping_request(dest: &str, body: SendPingReqBody) -> SendResult<SendRe
 }
 
 /// Request type for the `send_ping` endpoint.
-#[derive(ToSchema, Deserialize, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Debug)]
 pub struct SendPingReqBody {
     /// A transaction ID for the ping, copied directly from the `POST
     /// /_matrix/client/v1/appservice/{appserviceId}/ping` call.
@@ -30,10 +32,11 @@ pub struct SendPingReqBody {
 crate::json_body_modifier!(SendPingReqBody);
 
 /// Response type for the `request_ping` endpoint.
-#[derive(ToSchema, Serialize, Default, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Default, Debug)]
 pub struct SendPingResBody {
     #[serde(with = "crate::serde::duration::ms", rename = "duration_ms")]
-    #[salvo(schema(value_type = u64))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = u64)))]
     pub duration: Duration,
 }
 

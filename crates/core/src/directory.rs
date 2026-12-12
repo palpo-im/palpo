@@ -2,6 +2,7 @@
 use serde::{Deserialize, Serialize};
 mod filter_room_type_serde;
 mod room_network_serde;
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 
 use crate::room::RoomType;
@@ -11,7 +12,8 @@ use crate::{OwnedMxcUri, OwnedRoomAliasId, OwnedRoomId, PrivOwnedStr, UnixMillis
 /// A chunk of a room list response, describing one room.
 ///
 /// To create an instance of this type.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct PublicRoomsChunk {
     /// The canonical alias of the room, if any.
     #[serde(
@@ -62,7 +64,8 @@ pub struct PublicRoomsChunk {
 }
 
 /// A filter for public rooms lists.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct PublicRoomFilter {
     /// A string to search for in the room e.g. name, topic, canonical alias
     /// etc.
@@ -94,7 +97,8 @@ impl PublicRoomFilter {
 
 /// Information about which networks/protocols from application services on the
 /// homeserver from which to request rooms.
-#[derive(ToSchema, Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum RoomNetwork {
     /// Return rooms from the Matrix network.
     #[default]
@@ -109,7 +113,8 @@ pub enum RoomNetwork {
 
 /// The rule used for users wishing to join a public room.
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doc/string_enum.md"))]
-#[derive(ToSchema, Clone, Default, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Default, StringEnum)]
 #[palpo_enum(rename_all = "snake_case")]
 pub enum PublicRoomJoinRule {
     /// Users can request an invite to the room.
@@ -122,7 +127,7 @@ pub enum PublicRoomJoinRule {
     Public,
 
     #[doc(hidden)]
-    #[salvo(schema(value_type = String))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = String)))]
     _Custom(PrivOwnedStr),
 }
 
@@ -134,7 +139,8 @@ pub enum PublicRoomJoinRule {
 ///
 /// To check for values that are not available as a documented variant here, use
 /// its string representation, obtained through [`.as_str()`](Self::as_str()).
-#[derive(ToSchema, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RoomTypeFilter {
     /// The default room type, defined without a `room_type`.
@@ -151,7 +157,7 @@ pub enum RoomTypeFilter {
 
     /// A custom room type.
     #[doc(hidden)]
-    #[salvo(schema(value_type = String))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = String)))]
     _Custom(PrivOwnedStr),
 }
 
@@ -202,7 +208,8 @@ impl From<Option<RoomType>> for RoomTypeFilter {
 }
 
 /// The query criteria.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct QueryCriteria {
     /// A millisecond POSIX timestamp in milliseconds indicating when the
     /// returned certificates will need to be valid until to be useful to the
@@ -225,7 +232,8 @@ impl QueryCriteria {
 }
 
 /// Arbitrary values that identify this implementation.
-#[derive(ToSchema, Clone, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Server {
     /// Arbitrary name that identifies this implementation.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -248,7 +256,8 @@ impl Server {
 // /// Request type for the `get_public_rooms` endpoint.
 
 /// Response type for the `get_public_rooms` endpoint.
-#[derive(ToSchema, Serialize, Deserialize, Default, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Deserialize, Default, Debug)]
 pub struct PublicRoomsResBody {
     /// A paginated chunk of public rooms.
     pub chunk: Vec<PublicRoomsChunk>,

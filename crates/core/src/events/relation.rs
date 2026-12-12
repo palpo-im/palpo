@@ -4,6 +4,7 @@
 
 use std::fmt::Debug;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -15,7 +16,8 @@ use crate::{OwnedEventId, PrivOwnedStr};
 /// Information about the event a [rich reply] is replying to.
 ///
 /// [rich reply]: https://spec.matrix.org/latest/client-server-api/#rich-replies
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct InReplyTo {
     /// The event being replied to.
     pub event_id: OwnedEventId,
@@ -31,7 +33,8 @@ impl InReplyTo {
 /// An [annotation] for an event.
 ///
 /// [annotation]: https://spec.matrix.org/latest/client-server-api/#event-annotations-and-reactions
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 #[serde(tag = "rel_type", rename = "m.annotation")]
 pub struct Annotation {
     /// The event that is being annotated.
@@ -57,7 +60,8 @@ impl Annotation {
 /// The content of a [replacement] relation.
 ///
 /// [replacement]: https://spec.matrix.org/latest/client-server-api/#event-replacements
-#[derive(ToSchema, Deserialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Clone, Debug)]
 pub struct Replacement<C> {
     /// The ID of the event being replaced.
     pub event_id: OwnedEventId,
@@ -66,10 +70,7 @@ pub struct Replacement<C> {
     pub new_content: C,
 }
 
-impl<C> Replacement<C>
-where
-    C: ToSchema,
-{
+impl<C> Replacement<C> {
     /// Creates a new `Replacement` with the given event ID and new content.
     pub fn new(event_id: OwnedEventId, new_content: C) -> Self {
         Self {
@@ -82,7 +83,8 @@ where
 /// The content of a [thread] relation.
 ///
 /// [thread]: https://spec.matrix.org/latest/client-server-api/#threading
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "rel_type", rename = "m.thread")]
 pub struct Thread {
     /// The ID of the root message in the thread.
@@ -140,7 +142,8 @@ impl Thread {
 }
 
 /// A bundled thread.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct BundledThread {
     /// The latest event in the thread.
     pub latest_event: RawJson<AnyMessageLikeEvent>,
@@ -171,7 +174,8 @@ impl BundledThread {
 /// A [reference] to another event.
 ///
 /// [reference]: https://spec.matrix.org/latest/client-server-api/#reference-relations
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 #[serde(tag = "rel_type", rename = "m.reference")]
 pub struct Reference {
     /// The ID of the event being referenced.
@@ -186,7 +190,8 @@ impl Reference {
 }
 
 /// A bundled reference.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct BundledReference {
     /// The ID of the event referencing this event.
     pub event_id: OwnedEventId,
@@ -200,7 +205,8 @@ impl BundledReference {
 }
 
 /// A chunk of references.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct ReferenceChunk {
     /// A batch of bundled references.
     pub chunk: Vec<BundledReference>,
@@ -216,7 +222,8 @@ impl ReferenceChunk {
 /// [Bundled aggregations] of related child events of a message-like event.
 ///
 /// [Bundled aggregations]: https://spec.matrix.org/latest/client-server-api/#aggregations-of-child-events
-#[derive(ToSchema, Clone, Debug, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize)]
 pub struct BundledMessageLikeRelations<E> {
     /// Replacement relation.
     #[serde(rename = "m.replace", skip_serializing_if = "Option::is_none")]
@@ -294,7 +301,8 @@ impl<E> Default for BundledMessageLikeRelations<E> {
 /// [Bundled aggregations] of related child events of a state event.
 ///
 /// [Bundled aggregations]: https://spec.matrix.org/latest/client-server-api/#aggregations-of-child-events
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct BundledStateRelations {
     /// Thread relation.
     #[serde(rename = "m.thread", skip_serializing_if = "Option::is_none")]
@@ -322,7 +330,8 @@ impl BundledStateRelations {
 
 /// Relation types as defined in `rel_type` of an `m.relates_to` field.
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doc/string_enum.md"))]
-#[derive(ToSchema, Clone, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, StringEnum)]
 #[palpo_enum(rename_all(prefix = "m.", rule = "snake_case"))]
 #[non_exhaustive]
 pub enum RelationType {
@@ -339,13 +348,14 @@ pub enum RelationType {
     Reference,
 
     #[doc(hidden)]
-    #[salvo(schema(skip))]
+    #[cfg_attr(feature = "openapi", salvo(schema(skip)))]
     _Custom(PrivOwnedStr),
 }
 
 /// The payload for a custom relation.
 #[doc(hidden)]
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(transparent)]
 pub struct CustomRelation(pub(super) JsonObject);
 

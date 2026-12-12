@@ -1,6 +1,7 @@
 //! A presence event is represented by a struct with a set content field.
 //!
 //! The only content valid for this event is `PresenceEventContent`.
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -15,7 +16,8 @@ pub mod prompted;
 pub mod sharing;
 
 /// Presence event.
-#[derive(ToSchema, Serialize, Deserialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 #[allow(clippy::exhaustive_structs)]
 #[serde(tag = "type", rename = "m.presence")]
 pub struct PresenceEvent {
@@ -29,7 +31,8 @@ pub struct PresenceEvent {
 /// Informs the room of members presence.
 ///
 /// This is the only type a `PresenceEvent` can contain as its `content` field.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct PresenceEventContent {
     /// Extensible revised-presence status.
     #[cfg(feature = "unstable-msc4532")]

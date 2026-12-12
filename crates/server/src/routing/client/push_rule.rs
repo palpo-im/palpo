@@ -1,4 +1,4 @@
-use salvo::oapi::extract::JsonBody;
+use salvo::extract::JsonBody;
 use salvo::prelude::*;
 
 use crate::core::client::push::{
@@ -44,7 +44,8 @@ pub fn authed_router() -> Router {
 
 /// #GET /_matrix/client/r0/pushrules/global
 /// Retrieves the global push rules for this user.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn global(depot: &mut Depot) -> JsonResult<RulesResBody> {
     let authed = depot.authed_info()?;
 
@@ -57,7 +58,8 @@ async fn global(depot: &mut Depot) -> JsonResult<RulesResBody> {
 
 /// #GET /_matrix/client/r0/pushrules/{scope}/{kind}/{rule_id}
 /// Retrieves a single specified push rule for this user.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn get_rule(args: ScopeKindRuleReqArgs, depot: &mut Depot) -> JsonResult<RuleResBody> {
     let authed = depot.authed_info()?;
 
@@ -77,7 +79,8 @@ async fn get_rule(args: ScopeKindRuleReqArgs, depot: &mut Depot) -> JsonResult<R
 
 /// #PUT /_matrix/client/r0/pushrules/{scope}/{kind}/{rule_id}
 /// Creates a single specified push rule for this user.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn set_rule(args: SetRuleReqArgs, req: &mut Request, depot: &mut Depot) -> EmptyResult {
     let authed = depot.authed_info()?;
     let payload = req.payload().await?;
@@ -178,7 +181,8 @@ async fn set_rule(args: SetRuleReqArgs, req: &mut Request, depot: &mut Depot) ->
 
 /// #DELETE /_matrix/client/r0/pushrules/{scope}/{kind}/{rule_id}
 /// Deletes a single specified push rule for this user.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn delete_rule(args: ScopeKindRuleReqArgs, depot: &mut Depot) -> EmptyResult {
     let authed = depot.authed_info()?;
 
@@ -220,7 +224,8 @@ async fn delete_rule(args: ScopeKindRuleReqArgs, depot: &mut Depot) -> EmptyResu
 
 /// #GET /_matrix/client/r0/pushrules
 /// Retrieves the push rules event for this user.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn list_rules(depot: &mut Depot) -> JsonResult<RulesResBody> {
     let authed = depot.authed_info()?;
 
@@ -233,7 +238,8 @@ async fn list_rules(depot: &mut Depot) -> JsonResult<RulesResBody> {
 
 /// #GET /_matrix/client/r0/pushrules/{scope}/{kind}/{rule_id}/actions
 /// Gets the actions of a single specified push rule for this user.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn get_actions(
     args: ScopeKindRuleReqArgs,
     depot: &mut Depot,
@@ -259,7 +265,8 @@ async fn get_actions(
 
 /// #PUT /_matrix/client/r0/pushrules/{scope}/{kind}/{rule_id}/actions
 /// Sets the actions of a single specified push rule for this user.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn set_actions(
     args: ScopeKindRuleReqArgs,
     body: JsonBody<SetRuleActionsReqBody>,
@@ -299,7 +306,8 @@ async fn set_actions(
 
 /// #GET /_matrix/client/r0/pushrules/{scope}/{kind}/{rule_id}/enabled
 /// Gets the enabled status of a single specified push rule for this user.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn get_enabled(
     args: ScopeKindRuleReqArgs,
     depot: &mut Depot,
@@ -325,7 +333,8 @@ async fn get_enabled(
 
 /// #PUT /_matrix/client/r0/pushrules/{scope}/{kind}/{rule_id}/enabled
 /// Sets the enabled status of a single specified push rule for this user.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn set_enabled(
     args: ScopeKindRuleReqArgs,
     body: JsonBody<SetRuleEnabledReqBody>,

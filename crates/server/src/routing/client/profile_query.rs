@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use salvo::oapi::extract::JsonBody;
+use salvo::extract::JsonBody;
 use salvo::prelude::*;
 use serde_json::Value;
 
@@ -12,7 +12,8 @@ pub(super) fn router() -> Router {
 }
 
 /// Query known local profiles without scheduling federation requests (MSC4536).
-#[endpoint(request_body = QueryProfilesReqBody)]
+#[cfg_attr(feature = "openapi", endpoint(request_body = QueryProfilesReqBody))]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn query_profiles(_aa: AuthArgs, body: JsonBody<Value>) -> JsonResult<QueryProfilesResBody> {
     if !config::get().enable_batch_profile_queries {
         return Err(MatrixError::not_found("Batch profile queries are disabled").into());

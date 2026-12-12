@@ -3,6 +3,7 @@
 //! Get all new events from all rooms since the last sync or a given point in
 //! time.
 
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{self, Deserialize, Serialize};
 
@@ -12,7 +13,8 @@ pub mod v4;
 pub mod v5;
 
 /// Unread notifications count.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct UnreadNotificationsCount {
     /// The number of unread notifications with the highlight flag set.
     #[serde(default, skip_serializing_if = "Option::is_none")]

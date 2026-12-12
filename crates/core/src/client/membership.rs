@@ -1,6 +1,7 @@
 //! Endpoints for room membership.
 use std::collections::BTreeMap;
 
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -13,7 +14,8 @@ use crate::{
 
 /// A signature of an `m.third_party_invite` token to prove that this user owns
 /// a third party identity which has been invited to the room.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct ThirdPartySigned {
     /// The Matrix ID of the user who issued the invite.
     pub sender: OwnedUserId,
@@ -49,7 +51,8 @@ impl ThirdPartySigned {
 /// Represents third party IDs to invite to the room.
 ///
 /// To create an instance of this type.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct InviteThreepid {
     /// Hostname and port of identity server to be used for account lookups.
     pub id_server: String,
@@ -75,7 +78,8 @@ pub struct InviteThreepid {
 // };
 
 /// Request type for the `ban_user` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct BanUserReqBody {
     // /// The room to kick the user from.
     // #[salvo(parameter(parameter_in = Path))]
@@ -119,7 +123,8 @@ pub struct BanUserReqBody {
 // };
 
 /// Request type for the `unban_user` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct UnbanUserReqBody {
     // /// The room to unban the user from.
     // #[salvo(parameter(parameter_in = Path))]
@@ -133,7 +138,8 @@ pub struct UnbanUserReqBody {
 }
 
 /// Distinguishes between invitations by Matrix or third party identifiers.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 #[serde(untagged)]
 pub enum InvitationRecipient {
     /// Used to invite user by their Matrix identifier.
@@ -156,7 +162,8 @@ impl From<InviteThreepid> for InvitationRecipient {
 }
 
 /// Data to invite a user by Matrix identifier.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 #[non_exhaustive]
 pub struct InviteUserId {
     /// The Matrix identifier of the user to invite.
@@ -187,7 +194,8 @@ impl InviteUserId {
 // };
 
 /// Request type for the `kick_user` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct KickUserReqBody {
     // /// The room to kick the user from.
     // #[salvo(parameter(parameter_in = Path))]
@@ -236,7 +244,8 @@ pub struct KickUserReqBody {
 // };
 
 /// Request type for the `invite_user` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct InviteUserReqBody {
     /// Optional reason for inviting the user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -264,7 +273,8 @@ pub struct InviteUserReqBody {
 // };
 
 /// Request type for the `leave_room` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct LeaveRoomReqBody {
     /// Optional reason to be included as the `reason` on the subsequent
     /// membership event.
@@ -289,21 +299,29 @@ pub struct LeaveRoomReqBody {
 // };
 
 /// Request type for the legacy path-based `mutual_rooms` endpoint.
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct MutualRoomsReqArgs {
     /// The user to search mutual rooms for.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub user_id: OwnedUserId,
 
     /// The `next_batch_token` returned from a previous response, to get the
     /// next batch of rooms.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub batch_token: Option<String>,
 }
 
 /// Response type for the `mutual_rooms` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct MutualRoomsResBody {
     /// A list of rooms the user is in together with the authenticated user.
     pub joined: Vec<OwnedRoomId>,
@@ -333,20 +351,27 @@ impl MutualRoomsResBody {
 }
 
 /// Request parameters for the stable Matrix v1.19 `mutual_rooms` endpoint.
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct MutualRoomsV1ReqArgs {
     /// The user to search mutual rooms for.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub user_id: OwnedUserId,
 
     /// The `next_batch` value returned by a previous response.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub from: Option<String>,
 }
 
 /// Response body for the stable Matrix v1.19 `mutual_rooms` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct MutualRoomsV1ResBody {
     /// The total number of rooms shared by both users.
     pub count: u64,
@@ -383,7 +408,8 @@ impl MutualRoomsV1ResBody {
 pub type MutualRoomsUnstableReqArgs = MutualRoomsV1ReqArgs;
 
 /// Response body for MSC2666, which does not include the stable endpoint's count.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct MutualRoomsUnstableResBody {
     /// The current page of rooms shared by both users.
     pub joined: Vec<OwnedRoomId>,
@@ -496,7 +522,8 @@ mod mutual_rooms_tests {
 // };
 
 /// Response type for the `joined_rooms` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct JoinedRoomsResBody {
     /// A list of the rooms the user is in, i.e. the ID of each room in
     /// which the user has joined membership.
@@ -551,7 +578,8 @@ impl JoinedRoomsResBody {
 // };
 
 /// Request type for the `join_room_by_id` endpoint.
-#[derive(ToSchema, Deserialize, Default, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Default, Debug)]
 pub struct JoinRoomReqBody {
     /// The signature of a `m.third_party_invite` token to prove that this user
     /// owns a third party identity which has been invited to the room.
@@ -564,7 +592,7 @@ pub struct JoinRoomReqBody {
 
     /// Optional extra parameters to be sent to the server.
     #[serde(default, flatten, skip_serializing_if = "BTreeMap::is_empty")]
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub extra_data: BTreeMap<String, JsonValue>,
 }
 
@@ -591,7 +619,8 @@ pub struct JoinRoomReqBody {
 // }
 
 /// Response type for the `join_room_by_id` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct JoinRoomResBody {
     /// The room that the user joined.
     pub room_id: OwnedRoomId,
@@ -621,10 +650,17 @@ impl JoinRoomResBody {
 
 /// Request type for the `get_member_events` endpoint.
 
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct MembersReqArgs {
     /// The room to get the member events for.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub room_id: OwnedRoomId,
 
     /// The point in time (pagination token) to return members for in the room.
@@ -632,7 +668,7 @@ pub struct MembersReqArgs {
     /// This token can be obtained from a prev_batch token returned for each
     /// room by the sync API.
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub at: Option<String>,
 
     /// The kind of memberships to filter for.
@@ -642,22 +678,23 @@ pub struct MembersReqArgs {
     /// the membership is the same as membership or is not the same as
     /// not_membership.
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub membership: Option<MembershipEventFilter>,
 
     /// The kind of memberships to *exclude* from the results.
     ///
     /// Defaults to no filtering if unspecified.
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub not_membership: Option<MembershipEventFilter>,
 }
 
 /// Response type for the `get_member_events` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct MembersResBody {
     /// A list of member events.
-    #[salvo(schema(value_type = Vec<Object>))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Vec<Object>)))]
     pub chunk: Vec<RawJson<RoomMemberEvent>>,
 }
 impl MembersResBody {
@@ -669,7 +706,8 @@ impl MembersResBody {
 
 /// The kind of membership events to filter for.
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doc/string_enum.md"))]
-#[derive(ToSchema, Clone, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, StringEnum)]
 #[palpo_enum(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum MembershipEventFilter {
@@ -718,7 +756,8 @@ pub enum MembershipEventFilter {
 // }
 
 /// Response type for the `joined_members` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct JoinedMembersResBody {
     /// A list of the rooms the user is in, i.e.
     /// the ID of each room in which the user has joined membership.
@@ -732,7 +771,8 @@ impl JoinedMembersResBody {
 }
 
 /// Information about a room member.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct RoomMember {
     /// The display name of the user.
     // #[serde(default, skip_serializing_if = "Option::is_none")]

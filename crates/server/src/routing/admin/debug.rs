@@ -8,7 +8,7 @@ use std::time::{Instant, SystemTime};
 use diesel::prelude::*;
 use horme::{OptionalExtension as _, RunQueryDsl};
 use reqwest::Url;
-use salvo::oapi::extract::*;
+use salvo::extract::*;
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -58,13 +58,15 @@ pub fn router() -> Router {
         )
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct TimeResponse {
     pub time: String,
     pub unix_millis: u64,
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub fn time() -> JsonResult<TimeResponse> {
     json_ok(TimeResponse {
         time: utils::time::format(SystemTime::now(), "%+"),
@@ -72,21 +74,24 @@ pub fn time() -> JsonResult<TimeResponse> {
     })
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct DependencyInfo {
     pub name: String,
     pub version: String,
     pub features: Vec<String>,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct DependenciesResponse {
     pub names: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dependencies: Option<Vec<DependencyInfo>>,
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub fn list_dependencies(names_only: QueryParam<bool, false>) -> JsonResult<DependenciesResponse> {
     let names_only = names_only.into_inner().unwrap_or(false);
     let names = info::cargo::dependencies_names()
@@ -118,14 +123,16 @@ pub fn list_dependencies(names_only: QueryParam<bool, false>) -> JsonResult<Depe
     })
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct PduResponse {
     pub event_id: String,
     pub outlier: bool,
     pub event: serde_json::Value,
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn get_pdu(event_id: PathParam<OwnedEventId>) -> JsonResult<PduResponse> {
     let event_id = event_id.into_inner();
 
@@ -148,7 +155,8 @@ pub async fn get_pdu(event_id: PathParam<OwnedEventId>) -> JsonResult<PduRespons
     })
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct AuthChainResponse {
     pub event_id: String,
     pub room_id: String,
@@ -156,7 +164,8 @@ pub struct AuthChainResponse {
     pub elapsed_ms: u128,
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn get_auth_chain(event_id: PathParam<OwnedEventId>) -> JsonResult<AuthChainResponse> {
     let event_id = event_id.into_inner();
     let Some(event) = timeline::get_pdu_json(&event_id).await? else {
@@ -184,21 +193,24 @@ pub async fn get_auth_chain(event_id: PathParam<OwnedEventId>) -> JsonResult<Aut
     })
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Deserialize)]
 pub struct ParsePduReqBody {
     pub event: serde_json::Value,
     #[serde(default)]
     pub room_version: Option<RoomVersionId>,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct ParsePduResponse {
     pub event_id: String,
     pub room_version: String,
     pub parsed: serde_json::Value,
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn parse_pdu(body: JsonBody<ParsePduReqBody>) -> JsonResult<ParsePduResponse> {
     let body = body.into_inner();
     let room_version = body.room_version.unwrap_or(RoomVersionId::V6);
@@ -219,14 +231,16 @@ pub async fn parse_pdu(body: JsonBody<ParsePduReqBody>) -> JsonResult<ParsePduRe
     })
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct RoomStateResponse {
     pub room_id: String,
     pub events: Vec<serde_json::Value>,
     pub total: usize,
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn get_room_state(room_id: PathParam<OwnedRoomId>) -> JsonResult<RoomStateResponse> {
     let room_id = room_id.into_inner();
     let frame_id = crate::room::get_frame_id(&room_id, None)
@@ -247,7 +261,8 @@ pub async fn get_room_state(room_id: PathParam<OwnedRoomId>) -> JsonResult<RoomS
     })
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn first_pdu_in_room(room_id: PathParam<OwnedRoomId>) -> JsonResult<PduResponse> {
     let room_id = room_id.into_inner();
     let pdu = timeline::first_pdu_in_room(&room_id)
@@ -256,7 +271,8 @@ pub async fn first_pdu_in_room(room_id: PathParam<OwnedRoomId>) -> JsonResult<Pd
     json_ok(pdu_response(pdu, false)?)
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn latest_pdu_in_room(room_id: PathParam<OwnedRoomId>) -> JsonResult<PduResponse> {
     let room_id = room_id.into_inner();
     let pdu = latest_pdu(&room_id)
@@ -287,30 +303,35 @@ fn pdu_response(pdu: PduEvent, outlier: bool) -> AppResult<PduResponse> {
     })
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Deserialize)]
 pub struct JsonDebugReqBody {
     pub json: serde_json::Value,
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Deserialize)]
 pub struct VerifyJsonReqBody {
     pub json: serde_json::Value,
     #[serde(default)]
     pub room_version: Option<RoomVersionId>,
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Deserialize)]
 pub struct VerifyPduReqBody {
     #[serde(default)]
     pub room_version: Option<RoomVersionId>,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct JsonDebugResponse {
     pub json: serde_json::Value,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct VerifyResponse {
     pub valid: bool,
     pub room_version: String,
@@ -318,7 +339,8 @@ pub struct VerifyResponse {
     pub detail: Option<String>,
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn sign_json(body: JsonBody<JsonDebugReqBody>) -> JsonResult<JsonDebugResponse> {
     let mut value = serde_json::from_value::<CanonicalJsonObject>(body.into_inner().json)
         .map_err(|e| AppError::public(format!("invalid canonical json object: {e}")))?;
@@ -329,7 +351,8 @@ pub async fn sign_json(body: JsonBody<JsonDebugReqBody>) -> JsonResult<JsonDebug
     })
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn verify_json(body: JsonBody<VerifyJsonReqBody>) -> JsonResult<VerifyResponse> {
     let body = body.into_inner();
     let room_version = body.room_version.unwrap_or(RoomVersionId::V6);
@@ -345,7 +368,8 @@ pub async fn verify_json(body: JsonBody<VerifyJsonReqBody>) -> JsonResult<Verify
     })
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn verify_pdu(
     event_id: PathParam<OwnedEventId>,
     body: JsonBody<VerifyPduReqBody>,
@@ -371,7 +395,8 @@ pub async fn verify_pdu(
     })
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct PingResponse {
     pub server_name: String,
     pub elapsed_ms: u128,
@@ -379,7 +404,8 @@ pub struct PingResponse {
     pub response: serde_json::Value,
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn ping(server_name: PathParam<OwnedServerName>) -> JsonResult<PingResponse> {
     let server_name = server_name.into_inner();
     if config::get().enabled_federation().is_none() {
@@ -412,14 +438,16 @@ pub async fn ping(server_name: PathParam<OwnedServerName>) -> JsonResult<PingRes
     })
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct SigningKeysResponse {
     pub server_name: String,
     pub source: String,
     pub keys: serde_json::Value,
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn get_signing_keys(
     server_name: PathParam<OwnedServerName>,
     notary: QueryParam<OwnedServerName, false>,
@@ -471,19 +499,22 @@ fn reject_ip_literal(server_name: &ServerName) -> AppResult<()> {
     Ok(())
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct VerifyKeyInfo {
     pub key_id: String,
     pub key: String,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct VerifyKeysResponse {
     pub server_name: String,
     pub keys: Vec<VerifyKeyInfo>,
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn get_verify_keys(
     server_name: PathParam<OwnedServerName>,
 ) -> JsonResult<VerifyKeysResponse> {
@@ -503,13 +534,15 @@ pub async fn get_verify_keys(
     })
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct DeviceListUpdateFailure {
     pub user_id: String,
     pub error: String,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct ForceDeviceListUpdatesResponse {
     pub users_seen: usize,
     pub users_marked: usize,
@@ -517,7 +550,8 @@ pub struct ForceDeviceListUpdatesResponse {
     pub failures: Vec<DeviceListUpdateFailure>,
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn force_device_list_updates() -> JsonResult<ForceDeviceListUpdatesResponse> {
     let users = crate::data::user::list_local_users().await?;
     let mut users_marked = 0usize;

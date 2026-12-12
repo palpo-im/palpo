@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -23,7 +24,8 @@ use crate::{Direction, OwnedEventId, OwnedRoomId};
 // };
 
 /// Request type for the `get_thread_subscriptions_changes` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct ThreadSubscriptionsChangesReqArgs {
     /// The direction to use for pagination.
     ///
@@ -74,7 +76,8 @@ impl ThreadSubscriptionsChangesReqArgs {
 }
 
 /// A thread has been subscribed to at some point.
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ThreadSubscription {
     /// Whether the subscription was made automatically by a client, not by manual user choice.
     pub automatic: bool,
@@ -95,7 +98,8 @@ impl ThreadSubscription {
 }
 
 /// A thread has been unsubscribed to at some point.
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ThreadUnsubscription {
     /// The bump stamp of the thread subscription, to be used to compare with other changes
     /// related to the same thread.
@@ -110,7 +114,8 @@ impl ThreadUnsubscription {
 }
 
 /// Response type for the `get_thread_subscriptions_changes` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct ThreadSubscriptionsChangesResBody {
     /// New thread subscriptions.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]

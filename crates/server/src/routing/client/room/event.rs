@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use diesel::prelude::*;
 use horme::{OptionalExtension as _, RunQueryDsl};
 use palpo_core::Direction;
-use salvo::oapi::extract::*;
+use salvo::extract::*;
 use salvo::prelude::*;
 use serde_json::json;
 use serde_json::value::to_raw_value;
@@ -35,7 +35,8 @@ use crate::{
 /// Gets a single event.
 ///
 /// - The event must be visible to the user under the room's history visibility
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn get_room_event(
     _aa: AuthArgs,
     args: RoomEventReqArgs,
@@ -84,7 +85,8 @@ pub(super) async fn get_room_event(
 
 /// #POST /_matrix/client/r0/rooms/{room_id}/report/{event_id}
 /// Reports an inappropriate event to homeserver admins
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn report(
     _aa: AuthArgs,
     args: RoomEventReqArgs,
@@ -170,7 +172,8 @@ pub(super) async fn report(
 ///
 /// - Only works if the user is joined (TODO: always allow, but only show events if the user was
 /// joined, depending on history_visibility)
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn get_context(
     _aa: AuthArgs,
     args: ContextReqArgs,
@@ -363,7 +366,8 @@ pub(super) async fn get_context(
 
 /// #PUT /_matrix/client/r0/rooms/{room_id}/redact/{event_id}/{txn_id}
 /// Tries to send a redaction event into the room.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn send_redact(
     _aa: AuthArgs,
     args: RedactEventReqArgs,
@@ -517,7 +521,8 @@ async fn find_visible_local_event_for_timestamp(
 }
 
 /// #GET /_matrix/client/r0/rooms/{room_id}/timestamp_to_event
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn timestamp_to_event(
     _aa: AuthArgs,
     args: TimestampToEventReqArgs,

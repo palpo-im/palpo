@@ -1,6 +1,6 @@
 use std::collections::{HashSet, VecDeque};
 
-use salvo::oapi::extract::*;
+use salvo::extract::*;
 use salvo::prelude::*;
 
 use crate::core::UnixMillis;
@@ -47,7 +47,8 @@ pub(super) async fn check_room_event_access(
 /// Retrieves a single event from the server.
 ///
 /// - Only works if a user of this server is currently invited or joined the room
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn get_event(
     _aa: AuthArgs,
     args: EventReqArgs,
@@ -83,7 +84,8 @@ async fn get_event(
 /// Retrieves the auth chain for a given event.
 ///
 /// - This does not include the event itself
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn auth_chain(
     _aa: AuthArgs,
     args: EventAuthReqArgs,
@@ -109,7 +111,8 @@ async fn auth_chain(
     })
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn timestamp_to_event(
     _aa: AuthArgs,
     args: TimestampToEventReqArgs,
@@ -128,7 +131,8 @@ async fn timestamp_to_event(
 
 /// #POST /_matrix/federation/v1/get_missing_events/{room_id}
 /// Retrieves events that the sender is missing.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn missing_events(
     _aa: AuthArgs,
     room_id: PathParam<OwnedRoomId>,
@@ -205,7 +209,8 @@ async fn missing_events(
     json_ok(MissingEventsResBody { events })
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn exchange_third_party_invite(_aa: AuthArgs) -> EmptyResult {
     Err(MatrixError::unrecognized("Third-party invite exchange is not implemented.").into())
 }

@@ -1,6 +1,7 @@
 pub mod data;
 pub mod threepid;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -9,7 +10,8 @@ use crate::macros::StringEnum;
 use crate::{OwnedClientSecret, OwnedDeviceId, OwnedSessionId, OwnedUserId, PrivOwnedStr};
 
 /// Additional authentication information for requestToken endpoints.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct IdentityServerInfo {
     /// The ID server to send the onward request to as a hostname with an
     /// appended colon and port number if the port is not the default.
@@ -32,7 +34,8 @@ impl IdentityServerInfo {
 
 /// Possible values for deleting or unbinding 3PIDs.
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doc/string_enum.md"))]
-#[derive(ToSchema, Clone, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, StringEnum)]
 #[palpo_enum(rename_all = "kebab-case")]
 #[non_exhaustive]
 pub enum ThirdPartyIdRemovalStatus {
@@ -44,13 +47,14 @@ pub enum ThirdPartyIdRemovalStatus {
     Success,
 
     #[doc(hidden)]
-    #[salvo(schema(value_type = String))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = String)))]
     _Custom(PrivOwnedStr),
 }
 
 /// The kind of account being registered.
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doc/string_enum.md"))]
-#[derive(ToSchema, Clone, Default, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Default, StringEnum)]
 #[palpo_enum(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum RegistrationKind {
@@ -65,13 +69,14 @@ pub enum RegistrationKind {
     User,
 
     #[doc(hidden)]
-    #[salvo(schema(value_type = String))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = String)))]
     _Custom(PrivOwnedStr),
 }
 
 /// The login type.
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doc/string_enum.md"))]
-#[derive(ToSchema, Clone, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, StringEnum)]
 #[non_exhaustive]
 pub enum LoginType {
     /// An appservice-specific login type.
@@ -79,12 +84,13 @@ pub enum LoginType {
     ApplicationService,
 
     #[doc(hidden)]
-    #[salvo(schema(value_type = String))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = String)))]
     _Custom(PrivOwnedStr),
 }
 
 /// WhoamiResBody type for the `whoami` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct WhoamiResBody {
     /// The id of the user that owns the access token.
     pub user_id: OwnedUserId,
@@ -127,7 +133,8 @@ impl WhoamiResBody {
 // };
 
 /// Request type for the `deactivate` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct DeactivateReqBody {
     /// Additional authentication information for the user-interactive
     /// authentication API.
@@ -148,7 +155,8 @@ pub struct DeactivateReqBody {
 }
 
 /// Response type for the `deactivate` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct DeactivateResBody {
     /// Result of unbind operation.
     pub id_server_unbind_result: ThirdPartyIdRemovalStatus,
@@ -163,7 +171,8 @@ impl DeactivateResBody {
 }
 
 /// Request type for the `change_password` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct ChangePasswordReqBody {
     /// The new password for the account.
     pub new_password: String,
@@ -197,7 +206,8 @@ pub struct ChangePasswordReqBody {
 //         1.0 => "/_matrix/client/r0/account/password/email/requestToken",
 //         1.1 => "/_matrix/client/v3/account/password/email/requestToken",
 /// Request type for the `request_password_change_token_via_email` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct TokenViaEmailReqBody {
     /// Client-generated secret string used to protect this session.
     pub client_secret: OwnedClientSecret,
@@ -215,7 +225,8 @@ pub struct TokenViaEmailReqBody {
 }
 
 /// Response type for the `request_password_change_token_via_email` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct TokenViaEmailResBody {
     /// The session identifier given by the identity server.
     pub sid: OwnedSessionId,
@@ -242,7 +253,8 @@ pub struct TokenViaEmailResBody {
 //         1.1 => "/_matrix/client/v3/account/password/msisdn/requestToken",
 
 /// Request type for the `request_password_change_token_via_msisdn` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct TokenViaMsisdnReqBody {
     /// Client-generated secret string used to protect this session.
     pub client_secret: OwnedClientSecret,
@@ -263,7 +275,8 @@ pub struct TokenViaMsisdnReqBody {
 }
 
 /// Response type for the `request_password_change_token_via_msisdn` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct TokenViaMsisdnResBody {
     /// The session identifier given by the identity server.
     pub sid: OwnedSessionId,

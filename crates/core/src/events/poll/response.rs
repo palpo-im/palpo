@@ -3,6 +3,7 @@
 use std::ops::Deref;
 use std::vec;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -22,7 +23,8 @@ use crate::macros::EventContent;
 /// extensible events, use [`UnstablePollResponseEventContent`].
 ///
 /// [`UnstablePollResponseEventContent`]: super::unstable_response::UnstablePollResponseEventContent
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize, EventContent)]
 #[palpo_event(type = "m.poll.response", kind = MessageLike)]
 pub struct PollResponseEventContent {
     /// The user's selection.
@@ -79,7 +81,8 @@ impl OriginalPollResponseEvent {
 }
 
 /// A block for selections content.
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SelectionsContentBlock(Vec<String>);
 
 impl SelectionsContentBlock {

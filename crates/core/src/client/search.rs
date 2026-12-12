@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::{ToParameters, ToSchema};
 use serde::{Deserialize, Serialize};
 
@@ -25,17 +26,24 @@ use crate::{OwnedEventId, OwnedMxcUri, OwnedRoomId, OwnedUserId, PrivOwnedStr};
 //     }
 // };
 
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct SearchReqArgs {
     /// The point to return events from.
     ///
     /// If given, this should be a `next_batch` result from a previous call to
     /// this endpoint.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub next_batch: Option<String>,
 }
 /// Request type for the `search` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct SearchReqBody {
     // /// The point to return events from.
     // ///
@@ -45,7 +53,8 @@ pub struct SearchReqBody {
     /// Describes which categories to search in and their criteria.
     pub search_categories: Categories,
 }
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct SearchResBody {
     /// Describes which categories to search in and their criteria.
     pub search_categories: ResultCategories,
@@ -58,7 +67,8 @@ impl SearchResBody {
 }
 
 /// Categories of events that can be searched for.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Categories {
     /// Criteria for searching room events.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -73,7 +83,8 @@ impl Categories {
 }
 
 /// Criteria for searching a category of events.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct Criteria {
     /// The string to search events for.
     pub search_term: String,
@@ -124,7 +135,8 @@ impl Criteria {
 
 /// Configures whether any context for the events returned are included in the
 /// response.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct EventContext {
     /// How many events before the result are returned.
     #[serde(
@@ -180,7 +192,8 @@ impl Default for EventContext {
 }
 
 /// Context for search results, if requested.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct EventContextResult {
     /// Pagination token for the end of the chunk.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -221,7 +234,8 @@ impl EventContextResult {
 }
 
 /// A grouping for partitioning the result set.
-#[derive(ToSchema, Clone, Default, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Default, Debug, Deserialize, Serialize)]
 pub struct Grouping {
     /// The key within events to use for this grouping.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -242,7 +256,8 @@ impl Grouping {
 
 /// The key within events to use for this grouping.
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doc/string_enum.md"))]
-#[derive(ToSchema, Clone, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, StringEnum)]
 #[palpo_enum(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum GroupingKey {
@@ -253,13 +268,14 @@ pub enum GroupingKey {
     Sender,
 
     #[doc(hidden)]
-    #[salvo(schema(skip))]
+    #[cfg_attr(feature = "openapi", salvo(schema(skip)))]
     _Custom(PrivOwnedStr),
 }
 
 /// Requests that the server partitions the result set based on the provided
 /// list of keys.
-#[derive(ToSchema, Clone, Default, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Default, Debug, Deserialize, Serialize)]
 pub struct Groupings {
     /// List of groups to request.
     #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
@@ -280,7 +296,8 @@ impl Groupings {
 
 /// The keys to search for.
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doc/string_enum.md"))]
-#[derive(ToSchema, Clone, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, StringEnum)]
 #[non_exhaustive]
 pub enum SearchKeys {
     /// content.body
@@ -296,13 +313,14 @@ pub enum SearchKeys {
     ContentTopic,
 
     #[doc(hidden)]
-    #[salvo(schema(skip))]
+    #[cfg_attr(feature = "openapi", salvo(schema(skip)))]
     _Custom(PrivOwnedStr),
 }
 
 /// The order in which to search for results.
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doc/string_enum.md"))]
-#[derive(ToSchema, Clone, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, StringEnum)]
 #[palpo_enum(rename_all = "snake_case")]
 pub enum OrderBy {
     /// Prioritize recent events.
@@ -313,12 +331,13 @@ pub enum OrderBy {
     Rank,
 
     #[doc(hidden)]
-    #[salvo(schema(skip))]
+    #[cfg_attr(feature = "openapi", salvo(schema(skip)))]
     _Custom(PrivOwnedStr),
 }
 
 /// Categories of events that can be searched for.
-#[derive(ToSchema, Clone, Default, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Default, Debug, Deserialize, Serialize)]
 pub struct ResultCategories {
     /// Room event results.
     #[serde(default, skip_serializing_if = "ResultRoomEvents::is_empty")]
@@ -333,7 +352,8 @@ impl ResultCategories {
 }
 
 /// Categories of events that can be searched for.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct ResultRoomEvents {
     /// An approximate count of the total number of results found.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -386,7 +406,8 @@ impl ResultRoomEvents {
 }
 
 /// A grouping of results, if requested.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct ResultGroup {
     /// Token that can be used to get the next batch of results in the group, by
     /// passing as the `next_batch` parameter to the next call.
@@ -417,7 +438,8 @@ impl ResultGroup {
 }
 
 /// A search result.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct SearchResult {
     /// Context for result, if requested.
     #[serde(default, skip_serializing_if = "EventContextResult::is_empty")]
@@ -447,7 +469,8 @@ impl SearchResult {
 }
 
 /// A user profile.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct UserProfile {
     /// The user's avatar URL, if set.
     #[serde(
@@ -475,7 +498,8 @@ impl UserProfile {
 }
 
 /// Represents either a room or user ID for returning grouped search results.
-#[derive(ToSchema, Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[allow(clippy::exhaustive_enums)]
 pub enum OwnedRoomIdOrUserId {
     /// Represents a room ID.

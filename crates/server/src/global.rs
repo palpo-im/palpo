@@ -12,6 +12,7 @@ use hickory_resolver::Resolver as HickoryResolver;
 use hickory_resolver::config::*;
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use horme::RunQueryDsl;
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::Serialize;
 use tokio::sync::{Semaphore, broadcast};
@@ -184,7 +185,8 @@ pub static SEQNUM_QUEUE: LazyLock<SeqnumQueue> = LazyLock::new(Default::default)
 /// This is utilized to have sync workers return early and release read locks on the database.
 pub struct RotationHandler(broadcast::Sender<()>, broadcast::Receiver<()>);
 
-#[derive(Serialize, ToSchema, Clone, Copy, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Clone, Copy, Debug)]
 pub struct EmptyObject {}
 
 impl RotationHandler {

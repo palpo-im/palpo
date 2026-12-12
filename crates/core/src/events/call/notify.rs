@@ -2,6 +2,7 @@
 //!
 //! [MSC4075]: https://github.com/matrix-org/matrix-spec-proposals/pull/4075
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -10,7 +11,8 @@ use crate::events::Mentions;
 use crate::macros::EventContent;
 
 /// The content of an `m.call.notify` event.
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize, EventContent)]
 #[palpo_event(type = "m.call.notify", kind = MessageLike)]
 pub struct CallNotifyEventContent {
     /// A unique identifier for the call.
@@ -48,7 +50,8 @@ impl CallNotifyEventContent {
 }
 
 /// How this notify event should notify the receiver.
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum NotifyType {
     /// The receiving client should ring with an audible sound.
     #[serde(rename = "ring")]
@@ -65,7 +68,8 @@ pub enum NotifyType {
 /// information from the `m.call.member` event.
 ///
 /// An `Application` can be converted into an `ApplicationType` using `.into()`.
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum ApplicationType {
     /// A VoIP call.
     #[serde(rename = "m.call")]

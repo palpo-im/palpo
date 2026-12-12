@@ -3,6 +3,7 @@
 //! [spec]: https://spec.matrix.org/latest/client-server-api/#getwell-knownmatrixsupport
 //!
 //! Get server admin contact and support page of a homeserver's domain.
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -19,7 +20,8 @@ use crate::{OwnedUserId, PrivOwnedStr};
 // };
 
 /// Response type for the `discover_support` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct SupportResBody {
     /// Ways to contact the server administrator.
     ///
@@ -55,7 +57,8 @@ impl SupportResBody {
 }
 
 /// A way to contact the server administrator.
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Contact {
     /// An informal description of what the contact methods are used for.
     pub role: ContactRole,
@@ -112,7 +115,8 @@ impl Contact {
 
 /// An informal description of what the contact methods are used for.
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doc/string_enum.md"))]
-#[derive(ToSchema, Clone, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, StringEnum)]
 #[palpo_enum(rename_all(prefix = "m.role.", rule = "snake_case"))]
 #[non_exhaustive]
 pub enum ContactRole {

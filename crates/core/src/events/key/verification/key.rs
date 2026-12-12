@@ -2,6 +2,7 @@
 //!
 //! [`m.key.verification.key`]: https://spec.matrix.org/latest/client-server-api/#mkeyverificationkey
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -13,7 +14,8 @@ use crate::serde::Base64;
 /// The content of a to-device `m.key.verification.key` event.
 ///
 /// Sends the ephemeral public key for a device to the partner device.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug, EventContent)]
 #[palpo_event(type = "m.key.verification.key", kind = ToDevice)]
 pub struct ToDeviceKeyVerificationKeyEventContent {
     /// An opaque identifier for the verification process.
@@ -40,7 +42,8 @@ impl ToDeviceKeyVerificationKeyEventContent {
 /// The content of an in-room `m.key.verification.key` event.
 ///
 /// Sends the ephemeral public key for a device to the partner device.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug, EventContent)]
 #[palpo_event(type = "m.key.verification.key", kind = MessageLike)]
 pub struct KeyVerificationKeyEventContent {
     /// The device's ephemeral public key, encoded as unpadded base64.

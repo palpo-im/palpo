@@ -2,6 +2,7 @@
 //!
 //! [`m.secret.request`]: https://spec.matrix.org/latest/client-server-api/#msecretrequest
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -16,7 +17,8 @@ use crate::{OwnedDeviceId, OwnedTransactionId, PrivOwnedStr};
 /// a previous request.
 ///
 /// It is sent as an unencrypted to-device event.
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize, EventContent)]
 #[palpo_event(type = "m.secret.request", kind = ToDevice)]
 pub struct ToDeviceSecretRequestEventContent {
     /// The action for the request.
@@ -52,7 +54,8 @@ impl ToDeviceSecretRequestEventContent {
 }
 
 /// Action for an `m.secret.request` event.
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[non_exhaustive]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum RequestAction {
@@ -85,7 +88,8 @@ impl From<SecretRequestAction> for RequestAction {
 }
 
 /// Details about a secret to request in a [`RequestAction`].
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct SecretRequestAction {
     /// The name of the requested secret.
@@ -101,7 +105,8 @@ impl SecretRequestAction {
 
 /// A custom [`RequestAction`].
 #[doc(hidden)]
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CustomRequestAction {
     /// The action of the request.
     pub action: String,
@@ -109,7 +114,8 @@ pub struct CustomRequestAction {
 
 /// The name of a secret.
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doc/string_enum.md"))]
-#[derive(ToSchema, Clone, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, StringEnum)]
 pub enum SecretName {
     /// Cross-signing master key (m.cross_signing.master).
     #[palpo_enum(rename = "m.cross_signing.master")]
@@ -135,7 +141,7 @@ pub enum SecretName {
     DehydrationKey,
 
     #[doc(hidden)]
-    #[salvo(schema(skip))]
+    #[cfg_attr(feature = "openapi", salvo(schema(skip)))]
     _Custom(PrivOwnedStr),
 }
 

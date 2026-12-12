@@ -15,6 +15,7 @@ pub mod reject;
 pub mod sdp_stream_metadata_changed;
 pub mod select_answer;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -26,7 +27,8 @@ use crate::serde::StringEnum;
 /// This is the same type as WebRTC's [`RTCSessionDescriptionInit`].
 ///
 /// [`RTCSessionDescriptionInit`]: (https://www.w3.org/TR/webrtc/#dom-rtcsessiondescriptioninit):
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct SessionDescription {
     /// The type of session description.
     ///
@@ -49,7 +51,8 @@ impl SessionDescription {
     }
 }
 /// Metadata about a VoIP stream.
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StreamMetadata {
     /// The purpose of the stream.
     pub purpose: StreamPurpose,
@@ -80,7 +83,8 @@ impl StreamMetadata {
 
 /// The purpose of a VoIP stream.
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doc/string_enum.md"))]
-#[derive(ToSchema, Clone, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, StringEnum)]
 #[palpo_enum(rename_all(prefix = "m.", rule = "lowercase"))]
 #[non_exhaustive]
 pub enum StreamPurpose {
@@ -100,7 +104,8 @@ pub enum StreamPurpose {
 
 /// The capabilities of a client in a VoIP call.
 #[cfg(feature = "unstable-msc2747")]
-#[derive(ToSchema, Clone, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CallCapabilities {
     /// Whether this client supports [DTMF].
     /// 0

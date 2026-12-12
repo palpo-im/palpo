@@ -18,6 +18,7 @@
 use std::hash::{Hash, Hasher};
 
 use indexmap::Equivalent;
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -33,7 +34,8 @@ use crate::push::push_rule::PushRule;
 /// API.
 ///
 /// To create an instance of this type.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct SimplePushRule<T>
 where
     T: 'static,
@@ -86,10 +88,11 @@ where
 }
 
 /// A simple push rule to update or create.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct NewSimplePushRule<T>
 where
-    T: ToSchema + 'static,
+    T: 'static,
 {
     /// The ID of this rule.
     ///
@@ -101,10 +104,7 @@ where
     pub actions: Vec<Action>,
 }
 
-impl<T> NewSimplePushRule<T>
-where
-    T: ToSchema,
-{
+impl<T> NewSimplePushRule<T> {
     /// Creates a `NewSimplePushRule` with the given ID and actions.
     pub fn new(rule_id: T, actions: Vec<Action>) -> Self {
         Self { rule_id, actions }
@@ -134,10 +134,7 @@ where
         }
     }
 }
-impl<T> From<NewSimplePushRule<T>> for SimplePushRule<T>
-where
-    T: ToSchema,
-{
+impl<T> From<NewSimplePushRule<T>> for SimplePushRule<T> {
     fn from(new_rule: NewSimplePushRule<T>) -> Self {
         let NewSimplePushRule { rule_id, actions } = new_rule;
         Self {

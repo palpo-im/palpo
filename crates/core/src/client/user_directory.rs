@@ -5,6 +5,7 @@
 //!
 //! [spec]: https://spec.matrix.org/latest/client-server-api/#post_matrixclientv3user_directorysearch
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::{ToParameters, ToSchema};
 use serde::{Deserialize, Serialize};
 
@@ -20,7 +21,13 @@ use crate::{OwnedMxcUri, OwnedUserId};
 //     }
 // };
 
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct SearchUsersReqArgs {
     /// Language tag to determine the collation to use for the
     /// (case-insensitive) search.
@@ -28,12 +35,14 @@ pub struct SearchUsersReqArgs {
     /// See [MDN] for the syntax.
     ///
     /// [MDN]: https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Accept-Language#Syntax
-    #[salvo(parameter(parameter_in = Header))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Header)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "header"))))]
     pub accept_language: Option<String>,
 }
 
 /// Request type for the `search_users` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct SearchUsersReqBody {
     /// The term to search for.
     pub search_term: String,
@@ -53,7 +62,8 @@ pub struct SearchUsersReqBody {
 }
 
 /// Response type for the `search_users` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct SearchUsersResBody {
     /// Ordered by rank and then whether or not profile info is available.
     pub results: Vec<SearchedUser>,
@@ -77,7 +87,8 @@ fn is_default_limit(limit: &usize) -> bool {
 }
 
 /// User data as result of a search.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct SearchedUser {
     /// The user's matrix user ID.
     pub user_id: OwnedUserId,

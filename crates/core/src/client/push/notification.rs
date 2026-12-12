@@ -4,6 +4,7 @@
 //! been notified about. `/v3/` ([spec])
 //!
 //! [spec]: https://spec.matrix.org/latest/client-server-api/#get_matrixclientv3notifications
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -22,15 +23,16 @@ use crate::{OwnedRoomId, UnixMillis};
 //     }
 // };
 
-#[derive(ToSchema, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Default, Serialize, Deserialize)]
 pub struct NotificationsReqBody {
     /// Pagination token given to retrieve the next set of events.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
 
     /// Limit on the number of events to return in this request.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
 
@@ -38,7 +40,7 @@ pub struct NotificationsReqBody {
     ///
     /// Supply "highlight" to return only events where the notification had the
     /// 'highlight' tweak set.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub only: Option<String>,
 }
@@ -67,7 +69,8 @@ pub struct NotificationsReqBody {
 // }
 
 /// Response type for the `get_notifications` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct NotificationsResBody {
     /// The token to supply in the from param of the next /notifications request
     /// in order to request more events.
@@ -90,7 +93,8 @@ impl NotificationsResBody {
 }
 
 /// Represents a notification.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct Notification {
     /// The actions to perform when the conditions for this rule are met.
     pub actions: Vec<Action>,

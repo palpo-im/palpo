@@ -4,6 +4,7 @@
 
 use std::borrow::Cow;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -18,7 +19,8 @@ use crate::{OwnedRtcSlotId, PrivOwnedStr, RtcSlotId};
 ///
 /// A slot that is not [`RtcSlotStatus::Open`], or that is open but lacks a valid `application`
 /// (or, in an encrypted room, a valid `encryption`) object, must be treated as closed.
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize, EventContent)]
 #[cfg_attr(not(feature = "unstable-exhaustive-types"), non_exhaustive)]
 #[palpo_event(type = "m.rtc.slot", kind = State, state_key_type = OwnedRtcSlotId)]
 pub struct RtcSlotEventContent {
@@ -61,7 +63,8 @@ impl RtcSlotEventContent {
 
 /// The status of an `m.rtc.slot`.
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doc/string_enum.md"))]
-#[derive(ToSchema, Clone, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, StringEnum)]
 #[palpo_enum(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum RtcSlotStatus {
@@ -72,12 +75,13 @@ pub enum RtcSlotStatus {
     Closed,
 
     #[doc(hidden)]
-    #[salvo(schema(skip))]
+    #[cfg_attr(feature = "openapi", salvo(schema(skip)))]
     _Custom(PrivOwnedStr),
 }
 
 /// The application that can run in an `m.rtc.slot`.
-#[derive(ToSchema, Clone, Debug, Serialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[cfg_attr(not(feature = "unstable-exhaustive-types"), non_exhaustive)]
 #[serde(tag = "type")]
 pub enum RtcSlotApplication {
@@ -160,7 +164,8 @@ impl RtcSlotApplication {
 /// The application currently doesn't define any properties.
 ///
 /// [MSC4196]: https://github.com/matrix-org/matrix-spec-proposals/pull/4196
-#[derive(ToSchema, Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(not(feature = "unstable-exhaustive-types"), non_exhaustive)]
 pub struct CallApplication {}
 
@@ -182,7 +187,8 @@ impl CallApplication {
 /// variant of [`RtcSlotApplication`] for a known `type`. Deserialize through
 /// [`RtcSlotApplication`] instead.
 #[doc(hidden)]
-#[derive(ToSchema, Clone, Debug, Serialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct CustomRtcSlotApplication {
     /// The type of application.
     #[serde(rename = "type")]
@@ -194,7 +200,8 @@ pub struct CustomRtcSlotApplication {
 }
 
 /// The encryption mechanism used in an `m.rtc.slot`.
-#[derive(ToSchema, Clone, Debug, Serialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[cfg_attr(not(feature = "unstable-exhaustive-types"), non_exhaustive)]
 #[serde(tag = "type")]
 pub enum RtcSlotEncryption {
@@ -280,7 +287,8 @@ impl RtcSlotEncryption {
 /// The properties of the `m.per_member` encryption mechanism.
 ///
 /// The mechanism currently doesn't define any properties.
-#[derive(ToSchema, Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(not(feature = "unstable-exhaustive-types"), non_exhaustive)]
 pub struct PerMemberEncryption {}
 
@@ -297,7 +305,8 @@ impl PerMemberEncryption {
 /// variant of [`RtcSlotEncryption`] for a known `type`. Deserialize through
 /// [`RtcSlotEncryption`] instead.
 #[doc(hidden)]
-#[derive(ToSchema, Clone, Debug, Serialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct CustomRtcSlotEncryption {
     /// The type of encryption mechanism.
     #[serde(rename = "type")]

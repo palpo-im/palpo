@@ -6,6 +6,7 @@
 mod lazy_load;
 mod url;
 
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -16,7 +17,8 @@ use crate::{OwnedRoomId, OwnedUserId, PrivOwnedStr};
 
 /// Format to use for returned events.
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doc/string_enum.md"))]
-#[derive(ToSchema, Clone, Default, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Default, StringEnum)]
 #[palpo_enum(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum EventFormat {
@@ -28,12 +30,13 @@ pub enum EventFormat {
     Federation,
 
     #[doc(hidden)]
-    #[salvo(schema(value_type = String))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = String)))]
     _Custom(PrivOwnedStr),
 }
 
 /// Filters to be applied to room events.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct RoomEventFilter {
     /// A list of event types to exclude.
     ///
@@ -162,7 +165,8 @@ impl RoomEventFilter {
 }
 
 /// Filters to be applied to room data.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct RoomDataFilter {
     /// Include rooms that the user has left in the sync.
     ///
@@ -247,7 +251,8 @@ impl RoomDataFilter {
 }
 
 /// Filter for non-room data.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct NonRoomDataFilter {
     /// A list of event types to exclude.
     ///
@@ -309,7 +314,8 @@ impl NonRoomDataFilter {
 }
 
 /// A filter definition
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct FilterDefinition {
     /// List of event fields to include.
     ///
@@ -399,7 +405,8 @@ impl FilterDefinition {
 // };
 
 /// Request type for the `create_filter` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct CreateFilterReqBody {
     // /// The ID of the user uploading the filter.
     // ///
@@ -412,7 +419,8 @@ pub struct CreateFilterReqBody {
 }
 
 /// Response type for the `create_filter` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct CreateFilterResBody {
     /// The ID of the filter that was created.
     pub filter_id: String,
@@ -441,7 +449,8 @@ impl CreateFilterResBody {
 // };
 
 /// Response type for the `get_filter` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct FilterResBody(
     /// The filter definition.
     pub FilterDefinition,

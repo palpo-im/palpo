@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -10,7 +11,8 @@ use crate::serde::StringEnum;
 use crate::{OwnedRoomId, OwnedServerName, OwnedUserId, PrivOwnedStr};
 
 /// Whether a user may receive presence updates.
-#[derive(ToSchema, Clone, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, StringEnum)]
 #[non_exhaustive]
 #[palpo_enum(rename_all = "snake_case")]
 pub enum UserPresenceSharingState {
@@ -25,7 +27,8 @@ pub enum UserPresenceSharingState {
 }
 
 /// Whether a room may contribute presence recipients.
-#[derive(ToSchema, Clone, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, StringEnum)]
 #[non_exhaustive]
 #[palpo_enum(rename_all = "snake_case")]
 pub enum RoomPresenceSharingState {
@@ -37,7 +40,8 @@ pub enum RoomPresenceSharingState {
 }
 
 /// Whether a server may receive presence updates.
-#[derive(ToSchema, Clone, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, StringEnum)]
 #[non_exhaustive]
 #[palpo_enum(rename_all = "snake_case")]
 pub enum ServerPresenceSharingState {
@@ -49,7 +53,8 @@ pub enum ServerPresenceSharingState {
 }
 
 /// A user's selective-presence sharing configuration.
-#[derive(ToSchema, Clone, Default, Debug, Deserialize, Serialize, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Default, Debug, Deserialize, Serialize, EventContent)]
 #[non_exhaustive]
 #[palpo_event(
     type = "org.continuwuity.presence_v2.msc4495.presence.sharing",

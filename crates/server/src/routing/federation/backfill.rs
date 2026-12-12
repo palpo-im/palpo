@@ -18,7 +18,8 @@ pub fn router() -> Router {
 /// #GET /_matrix/federation/v1/backfill/{room_id}
 /// Retrieves events from before the sender joined the room, if the room's
 /// history visibility allows.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn get_backfill(
     _aa: AuthArgs,
     args: BackfillReqArgs,

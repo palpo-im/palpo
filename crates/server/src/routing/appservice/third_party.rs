@@ -1,4 +1,4 @@
-use salvo::oapi::extract::*;
+use salvo::extract::*;
 use salvo::prelude::*;
 use subtle::ConstantTimeEq;
 
@@ -39,7 +39,8 @@ async fn verify_hs_token(aa: &AuthArgs) -> Result<(), crate::AppError> {
 /// # `GET /_matrix/app/v1/thirdparty/protocol/{protocol}`
 ///
 /// Retrieve metadata about a specific third party protocol.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn get_protocol(aa: AuthArgs, protocol: PathParam<String>) -> JsonResult<ProtocolResBody> {
     verify_hs_token(&aa).await?;
 
@@ -69,7 +70,8 @@ async fn get_protocol(aa: AuthArgs, protocol: PathParam<String>) -> JsonResult<P
 /// # `GET /_matrix/app/v1/thirdparty/location`
 ///
 /// Retrieve third party locations from a Matrix room alias.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn locations(aa: AuthArgs) -> JsonResult<LocationsResBody> {
     verify_hs_token(&aa).await?;
     json_ok(LocationsResBody::new(vec![]))
@@ -78,7 +80,8 @@ async fn locations(aa: AuthArgs) -> JsonResult<LocationsResBody> {
 /// # `GET /_matrix/app/v1/thirdparty/location/{protocol}`
 ///
 /// Retrieve Matrix portal rooms that lead to the matched third party location.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn protocol_locations(
     aa: AuthArgs,
     _args: ForProtocolReqArgs,
@@ -90,7 +93,8 @@ async fn protocol_locations(
 /// # `GET /_matrix/app/v1/thirdparty/user`
 ///
 /// Retrieve third party users from a Matrix User ID.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn users(aa: AuthArgs) -> JsonResult<UsersResBody> {
     verify_hs_token(&aa).await?;
     json_ok(UsersResBody::new(vec![]))
@@ -99,7 +103,8 @@ async fn users(aa: AuthArgs) -> JsonResult<UsersResBody> {
 /// # `GET /_matrix/app/v1/thirdparty/user/{protocol}`
 ///
 /// Retrieve Matrix users bridged to the matched third party users.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn protocol_users(aa: AuthArgs, _args: ForProtocolReqArgs) -> JsonResult<UsersResBody> {
     verify_hs_token(&aa).await?;
     json_ok(UsersResBody::new(vec![]))

@@ -3,7 +3,7 @@ mod signature;
 
 use std::collections::HashSet;
 
-use salvo::oapi::extract::*;
+use salvo::extract::*;
 use salvo::prelude::*;
 
 use crate::core::DeviceKeyAlgorithm;
@@ -32,7 +32,8 @@ pub fn authed_router() -> Router {
 
 /// #POST /_matrix/client/r0/keys/claim
 /// Claims one-time keys
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn claim_keys(
     _aa: AuthArgs,
     body: JsonBody<ClaimKeysReqBody>,
@@ -46,7 +47,8 @@ async fn claim_keys(
 /// - Always fetches users from other servers over federation
 /// - Gets master keys, self-signing keys, user signing keys and device keys.
 /// - The master and self-signing keys contain signatures that the user is allowed to see
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn query_keys(
     _aa: AuthArgs,
     body: JsonBody<KeysReqBody>,
@@ -69,7 +71,8 @@ async fn query_keys(
 ///
 /// - Adds one time keys
 /// - Validates ownership and signatures of uploaded device keys before mutating state
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn upload_keys(
     _aa: AuthArgs,
     body: JsonBody<UploadKeysReqBody>,
@@ -318,7 +321,8 @@ fn verify_single_device_key_signature(
 
 /// #GET /_matrix/client/v3/keys/changes
 /// Gets a list of users who have updated their device identity keys since the previous sync token.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn get_key_changes(
     _aa: AuthArgs,
     args: KeyChangesReqArgs,

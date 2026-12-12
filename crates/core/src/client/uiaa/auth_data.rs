@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::fmt;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -16,7 +17,8 @@ use crate::third_party::Medium;
 use crate::{OwnedClientSecret, OwnedSessionId, OwnedUserId, PrivOwnedStr};
 
 /// Information for one authentication stage.
-#[derive(ToSchema, Clone, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Serialize)]
 #[non_exhaustive]
 #[serde(untagged)]
 pub enum AuthData {
@@ -54,7 +56,7 @@ pub enum AuthData {
 
     /// Unsupported authentication type.
     #[doc(hidden)]
-    #[salvo(schema(value_type = Object))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object)))]
     _Custom(CustomAuthData),
 }
 
@@ -209,7 +211,8 @@ impl fmt::Debug for AuthData {
 /// See [the spec] for how to use this.
 ///
 /// [the spec]: https://spec.matrix.org/latest/client-server-api/#password-based
-#[derive(ToSchema, Clone, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename = "m.login.password")]
 pub struct Password {
     /// One of the user's identifiers.
@@ -253,7 +256,8 @@ impl fmt::Debug for Password {
 /// See [the spec] for how to use this.
 ///
 /// [the spec]: https://spec.matrix.org/latest/client-server-api/#google-recaptcha
-#[derive(ToSchema, Clone, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename = "m.login.recaptcha")]
 pub struct ReCaptcha {
     /// The captcha response.
@@ -291,7 +295,8 @@ impl fmt::Debug for ReCaptcha {
 /// See [the spec] for how to use this.
 ///
 /// [the spec]: https://spec.matrix.org/latest/client-server-api/#email-based-identity--homeserver
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename = "m.login.email.identity")]
 pub struct EmailIdentity {
     /// Thirdparty identifier credentials.
@@ -308,7 +313,8 @@ pub struct EmailIdentity {
 /// See [the spec] for how to use this.
 ///
 /// [the spec]: https://spec.matrix.org/latest/client-server-api/#phone-numbermsisdn-based-identity--homeserver
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename = "m.login.msisdn")]
 pub struct Msisdn {
     /// Thirdparty identifier credentials.
@@ -325,7 +331,8 @@ pub struct Msisdn {
 /// See [the spec] for how to use this.
 ///
 /// [the spec]: https://spec.matrix.org/latest/client-server-api/#dummy-auth
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(tag = "type", rename = "m.login.dummy")]
 pub struct Dummy {
     /// The value of the session key given by the homeserver, if any.
@@ -345,7 +352,8 @@ impl Dummy {
 /// See [the spec] for how to use this.
 ///
 /// [the spec]: https://spec.matrix.org/latest/client-server-api/#token-authenticated-registration
-#[derive(ToSchema, Clone, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename = "m.login.registration_token")]
 pub struct RegistrationToken {
     /// The registration token.
@@ -380,7 +388,8 @@ impl fmt::Debug for RegistrationToken {
 /// See [the spec] for how to use this.
 ///
 /// [the spec]: https://spec.matrix.org/latest/client-server-api/#fallback
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct FallbackAcknowledgement {
     /// The value of the session key given by the homeserver.
     pub session: String,
@@ -400,7 +409,8 @@ impl FallbackAcknowledgement {
 /// See [the spec] for how to use this.
 ///
 /// [the spec]: https://spec.matrix.org/latest/client-server-api/#terms-of-service-at-registration
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(tag = "type", rename = "m.login.terms")]
 pub struct Terms {
     /// The value of the session key given by the homeserver, if any.
@@ -418,7 +428,8 @@ impl Terms {
 /// Data for an [OAuth 2.0-based] UIAA flow.
 ///
 /// [OAuth 2.0-based]: https://spec.matrix.org/latest/client-server-api/#oauth-authentication
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(tag = "type", rename = "m.oauth")]
 pub struct OAuth {
     /// The value of the session key given by the homeserver, if any.
@@ -466,7 +477,8 @@ impl fmt::Debug for CustomAuthData {
 }
 
 /// Identification information for the user.
-#[derive(ToSchema, Clone, Debug, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 #[non_exhaustive]
 pub enum UserIdentifier {
@@ -545,7 +557,8 @@ impl From<&OwnedUserId> for UserIdentifier {
 }
 
 /// Data for a Matrix user identifier.
-#[derive(ToSchema, Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "type", rename = "m.id.user")]
 pub struct MatrixUserIdentifier {
     /// Either a fully qualified Matrix user ID, or just the localpart.
@@ -580,7 +593,8 @@ impl From<MatrixUserIdentifier> for UserIdentifier {
 }
 
 /// Data for an email user identifier.
-#[derive(ToSchema, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EmailUserIdentifier {
     /// The email address.
     pub address: String,
@@ -600,7 +614,8 @@ impl From<EmailUserIdentifier> for UserIdentifier {
 }
 
 /// Data for an MSISDN user identifier.
-#[derive(ToSchema, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MsisdnUserIdentifier {
     /// The phone number according to the [E.164] numbering plan.
     ///
@@ -622,7 +637,8 @@ impl From<MsisdnUserIdentifier> for UserIdentifier {
 }
 
 /// Data for a phone number user identifier.
-#[derive(ToSchema, Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "type", rename = "m.id.phone")]
 pub struct PhoneNumberUserIdentifier {
     /// The country that the phone number is from.
@@ -651,7 +667,8 @@ impl From<PhoneNumberUserIdentifier> for UserIdentifier {
 
 /// Data for an unsupported third-party ID.
 #[doc(hidden)]
-#[derive(ToSchema, Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "type", rename = "m.id.thirdparty")]
 pub struct CustomThirdPartyUserIdentifier {
     /// The kind of the third-party ID.
@@ -663,7 +680,8 @@ pub struct CustomThirdPartyUserIdentifier {
 
 /// Data for an unsupported user identifier.
 #[doc(hidden)]
-#[derive(ToSchema, Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct CustomUserIdentifier {
     /// The type of the identifier.
     #[serde(rename = "type")]
@@ -671,12 +689,13 @@ pub struct CustomUserIdentifier {
 
     /// Extra data.
     #[serde(flatten)]
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     data: JsonObject,
 }
 
 /// Credentials for third-party authentication (e.g. email / phone number).
-#[derive(ToSchema, Clone, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct ThirdpartyIdCredentials {
     /// Identity server (or homeserver) session ID.
     pub sid: OwnedSessionId,

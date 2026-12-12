@@ -86,6 +86,7 @@
 //! [MSC3381]: https://github.com/matrix-org/matrix-spec-proposals/pull/3381
 use std::ops::Deref;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -109,7 +110,8 @@ pub use historical_serde::MessageContentBlock;
 ///
 /// [MSC1767]: https://github.com/matrix-org/matrix-spec-proposals/pull/1767
 /// [`message`]: super::message
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize, EventContent)]
 #[palpo_event(type = "org.matrix.msc1767.message", kind = MessageLike, without_relation)]
 pub struct MessageEventContent {
     /// The message's text content.
@@ -206,7 +208,8 @@ impl From<TextContentBlock> for MessageEventContent {
 /// To construct a `TextContentBlock` with custom MIME types, construct a
 /// `Vec<TextRepresentation>` first and use its `::from()` / `.into()`
 /// implementation.
-#[derive(ToSchema, Clone, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TextContentBlock(Vec<TextRepresentation>);
 
 impl TextContentBlock {
@@ -279,7 +282,8 @@ impl Deref for TextContentBlock {
 }
 
 /// Text content with optional markup.
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TextRepresentation {
     /// The MIME type of the `body`.
     ///

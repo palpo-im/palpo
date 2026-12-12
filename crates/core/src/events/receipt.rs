@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, btree_map};
 use std::ops::{Deref, DerefMut};
 
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -22,7 +23,8 @@ use crate::{
 /// A mapping of event ID to a collection of receipts for this event ID. The
 /// event ID is the ID of the event being acknowledged and *not* an ID for the
 /// receipt itself.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug, EventContent)]
 #[allow(clippy::exhaustive_structs)]
 #[palpo_event(type = "m.receipt", kind = EphemeralRoom)]
 pub struct ReceiptEventContent(pub BTreeMap<OwnedEventId, Receipts>);
@@ -83,11 +85,12 @@ pub type Receipts = BTreeMap<ReceiptType, UserReceipts>;
 pub type UserReceipts = BTreeMap<OwnedUserId, Receipt>;
 
 /// An acknowledgement of an event.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Receipt {
     /// The time when the receipt was sent.
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[salvo(schema(value_type = Option<u64>))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Option<u64>)))]
     pub ts: Option<UnixMillis>,
 
     /// The thread this receipt applies to.
@@ -120,7 +123,8 @@ impl Receipt {
 /// its string representation, obtained through [`.as_str()`](Self::as_str()).
 ///
 /// [thread a receipt applies to]: https://spec.matrix.org/latest/client-server-api/#threaded-read-receipts
-#[derive(ToSchema, Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ReceiptThread {
     /// The receipt applies to the timeline, regardless of threads.
@@ -142,7 +146,7 @@ pub enum ReceiptThread {
     Thread(OwnedEventId),
 
     #[doc(hidden)]
-    #[salvo(schema(skip))]
+    #[cfg_attr(feature = "openapi", salvo(schema(skip)))]
     _Custom(PrivOwnedStr),
 }
 
@@ -200,7 +204,8 @@ impl<'de> Deserialize<'de> for ReceiptThread {
 
 /// The content for "m.receipt" Edu.
 
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 #[serde(transparent)]
 pub struct ReceiptContent(pub BTreeMap<OwnedRoomId, ReceiptMap>);
 
@@ -244,7 +249,8 @@ impl FromIterator<(OwnedRoomId, ReceiptMap)> for ReceiptContent {
 }
 
 /// Mapping between user and `ReceiptData`.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct ReceiptMap {
     /// Read receipts for users in the room.
     #[serde(rename = "m.read")]
@@ -259,7 +265,8 @@ impl ReceiptMap {
 }
 
 /// Metadata about the event that was last read and when.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct ReceiptData {
     /// Metadata for the read receipt.
     pub data: Receipt,
@@ -357,23 +364,33 @@ impl ReceiptData {
 // "/_matrix/client/v3/rooms/:room_id/receipt/:receipt_type/:event_id",     }
 // };
 
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct SendReceiptReqArgs {
     /// The room in which to send the event.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub room_id: OwnedRoomId,
 
     /// The type of receipt to send.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub receipt_type: ReceiptType,
 
     /// The event ID to acknowledge up to.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub event_id: OwnedEventId,
 }
 
 /// Request type for the `create_receipt` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct CreateReceiptReqBody {
     /// The thread this receipt applies to.
     ///
@@ -391,7 +408,8 @@ pub struct CreateReceiptReqBody {
 
 /// The type of receipt.
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doc/string_enum.md"))]
-#[derive(ToSchema, Clone, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, StringEnum)]
 #[non_exhaustive]
 pub enum ReceiptType {
     /// A [public read receipt].
@@ -427,7 +445,7 @@ pub enum ReceiptType {
     FullyRead,
 
     #[doc(hidden)]
-    #[salvo(schema(value_type = String))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = String)))]
     _Custom(PrivOwnedStr),
 }
 

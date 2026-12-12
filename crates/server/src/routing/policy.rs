@@ -1,4 +1,4 @@
-use salvo::oapi::extract::*;
+use salvo::extract::*;
 use salvo::prelude::*;
 
 use crate::core::federation::policy::sign_event::{PolicySignEventReqBody, PolicySignEventResBody};
@@ -8,10 +8,9 @@ use crate::core::serde::CanonicalJsonObject;
 use crate::{AppError, AppResult, AuthArgs, JsonResult, MatrixError, config, hoops, json_ok};
 
 pub fn router() -> Router {
-    Router::with_path("policy")
+    crate::routing::tagged(Router::with_path("policy"), "policy")
         .hoop(check_policy_server_enabled)
         .hoop(hoops::auth_by_signatures)
-        .oapi_tag("policy")
         .push(Router::with_path("v1/sign").post(sign_event))
 }
 
@@ -24,7 +23,8 @@ async fn check_policy_server_enabled() -> AppResult<()> {
     }
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn sign_event(
     _aa: AuthArgs,
     body: JsonBody<PolicySignEventReqBody>,

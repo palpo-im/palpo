@@ -1,5 +1,6 @@
 //! Types for the MSC4495 presence-prompt account data.
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -7,7 +8,8 @@ use crate::macros::EventContent;
 use crate::{OwnedRoomId, OwnedUserId};
 
 /// Users and rooms for which the presence-sharing prompt was already shown.
-#[derive(ToSchema, Clone, Default, Debug, Deserialize, Serialize, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Default, Debug, Deserialize, Serialize, EventContent)]
 #[non_exhaustive]
 #[palpo_event(
     type = "org.continuwuity.presence_v2.msc4495.presence.prompted",

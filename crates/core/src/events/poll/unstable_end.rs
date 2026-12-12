@@ -1,6 +1,7 @@
 //! Types for the `org.matrix.msc3381.poll.end` event, the unstable version of
 //! `m.poll.end`.
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -22,7 +23,8 @@ use crate::macros::EventContent;
 ///
 /// [`OriginalSyncUnstablePollStartEvent::compile_results()`]: super::unstable_start::OriginalSyncUnstablePollStartEvent::compile_results
 /// [`PollEndEventContent`]: super::end::PollEndEventContent
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize, EventContent)]
 #[palpo_event(type = "org.matrix.msc3381.poll.end", kind = MessageLike)]
 pub struct UnstablePollEndEventContent {
     /// The text representation of the results.
@@ -53,5 +55,6 @@ impl UnstablePollEndEventContent {
 /// A block for the results of a poll.
 ///
 /// This is currently an empty struct.
-#[derive(ToSchema, Clone, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct UnstablePollEndContentBlock {}

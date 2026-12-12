@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -10,7 +11,8 @@ use crate::profile::ProfileFieldName;
 use crate::serde::JsonObject;
 
 /// Request for `POST /_matrix/client/unstable/org.matrix.msc4536/profile/query`.
-#[derive(Debug, ToSchema, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct QueryProfilesReqBody {
     /// Between 1 and 100 user IDs, before deduplication.
     pub users: Vec<OwnedUserId>,

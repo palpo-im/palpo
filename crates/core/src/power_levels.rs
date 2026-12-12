@@ -1,11 +1,13 @@
 //! Common types for the [`m.room.power_levels` event][power_levels].
 //!
 //! [power_levels]: https://spec.matrix.org/latest/client-server-api/#mroompower_levels
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
 /// The power level requirements for specific notification types.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct NotificationPowerLevels {
     /// The level required to trigger an `@room` notification.
     #[serde(

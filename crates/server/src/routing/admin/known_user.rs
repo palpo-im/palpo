@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 
-use salvo::oapi::extract::*;
+use salvo::extract::*;
 use salvo::prelude::*;
 use serde::Serialize;
 
@@ -28,7 +28,8 @@ pub fn router() -> Router {
 /// Largest page `list_known_users` returns.
 const MAX_LIMIT: i64 = 500;
 
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct KnownUserInfo {
     pub user_id: String,
     pub server_name: String,
@@ -47,7 +48,8 @@ pub struct KnownUserInfo {
     pub last_membership_ts: i64,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct KnownUsersResponse {
     pub users: Vec<KnownUserInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -55,7 +57,8 @@ pub struct KnownUsersResponse {
     pub total: i64,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct KnownUserRoomInfo {
     pub room_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -68,7 +71,8 @@ pub struct KnownUserRoomInfo {
     pub updated_ts: i64,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct KnownUserDetail {
     pub user_id: String,
     pub server_name: String,
@@ -116,7 +120,8 @@ async fn resolve_profiles(
 ///
 /// List every user, local or remote, with a membership in a room this server
 /// participates in.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn list_known_users(
     from: QueryParam<i64, false>,
     limit: QueryParam<i64, false>,
@@ -176,7 +181,8 @@ pub async fn list_known_users(
 /// GET /_palpo/admin/v1/known_users/{user_id}
 ///
 /// Show a known user and every room they have a membership in.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn get_known_user(user_id: PathParam<OwnedUserId>) -> JsonResult<KnownUserDetail> {
     let user_id = user_id.into_inner();
     let memberships = known::known_user_rooms(&user_id).await?;

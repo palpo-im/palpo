@@ -1,3 +1,4 @@
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -34,7 +35,8 @@ use crate::OwnedEventId;
 // }
 
 /// Response type for the `get_thread_subscription` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct ThreadSubscriptionResBody {
     /// Whether the subscription was made automatically by a client, not by manual user choice.
     pub automatic: bool,
@@ -65,7 +67,8 @@ impl ThreadSubscriptionResBody {
 // };
 
 /// Request type for the `subscribe_thread` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct SetThreadSubscriptionReqBody {
     // /// The room ID where the thread is located.
     // #[palpo_api(path)]

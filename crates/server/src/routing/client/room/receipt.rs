@@ -1,4 +1,4 @@
-use salvo::oapi::extract::JsonBody;
+use salvo::extract::JsonBody;
 use salvo::prelude::*;
 
 use crate::core::UnixMillis;
@@ -12,7 +12,8 @@ use crate::{AuthArgs, DepotExt, EmptyResult, MatrixError, empty_ok, room};
 
 /// #POST /_matrix/client/r0/rooms/{room_id}/receipt/{receipt_type}/{event_id}
 /// Sets private read marker and public read receipt EDU.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn send_receipt(
     _aa: AuthArgs,
     args: SendReceiptReqArgs,

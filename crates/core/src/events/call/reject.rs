@@ -2,6 +2,7 @@
 //!
 //! [`m.call.reject`]: https://spec.matrix.org/latest/client-server-api/#mcallreject
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -12,7 +13,8 @@ use crate::{OwnedVoipId, VoipVersionId};
 ///
 /// Starting from VoIP version 1, this event is sent by the callee to reject an
 /// invite.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug, EventContent)]
 #[palpo_event(type = "m.call.reject", kind = MessageLike)]
 pub struct CallRejectEventContent {
     /// The ID of the call this event relates to.

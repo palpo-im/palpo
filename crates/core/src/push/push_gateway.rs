@@ -4,6 +4,7 @@
 //! been notified about. `/v3/` ([spec])
 //!
 //! [spec]: https://spec.matrix.org/latest/client-server-api/#get_matrixclientv3notifications
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -22,7 +23,8 @@ use crate::{PrivOwnedStr, UnixSeconds};
 //     }
 // };
 
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct SendEventNotificationReqBody {
     /// Information about the push notification
     pub notification: Notification,
@@ -35,7 +37,8 @@ impl SendEventNotificationReqBody {
 }
 
 /// Response type for the `send_event_notification` endpoint.
-#[derive(ToSchema, Deserialize, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Debug)]
 pub struct SendEventNotificationResBody {
     /// A list of all pushkeys given in the notification request that are not
     /// valid.
@@ -56,7 +59,8 @@ impl SendEventNotificationResBody {
 }
 
 /// Represents a notification.
-#[derive(ToSchema, Default, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Default, Deserialize, Serialize, Clone, Debug)]
 pub struct Notification {
     /// The Matrix event ID of the event being notified about.
     ///
@@ -113,7 +117,7 @@ pub struct Notification {
     /// The pusher may omit this if the event had no content or for any other
     /// reason.
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[salvo(schema(value_type = Object))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object)))]
     pub content: Option<Box<RawJsonValue>>,
 
     /// Current number of unacknowledged communications for the recipient user.
@@ -144,7 +148,8 @@ impl Notification {
 /// convert it from a string with `::from()` / `.into()`. To check for values
 /// that are not available as a documented variant here, use its string
 /// representation, obtained through `.as_str()`.
-#[derive(ToSchema, Clone, Default, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Default, StringEnum)]
 #[palpo_enum(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum NotificationPriority {
@@ -156,12 +161,13 @@ pub enum NotificationPriority {
     Low,
 
     #[doc(hidden)]
-    #[salvo(schema(skip))]
+    #[cfg_attr(feature = "openapi", salvo(schema(skip)))]
     _Custom(PrivOwnedStr),
 }
 
 /// Type for passing information about notification counts.
-#[derive(ToSchema, Deserialize, Serialize, Default, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Default, Clone, Debug)]
 pub struct NotificationCounts {
     /// The number of unread messages a user has across all of the rooms they
     /// are a member of.
@@ -190,7 +196,8 @@ impl NotificationCounts {
 }
 
 /// Type for passing information about devices.
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Device {
     /// The `app_id` given when the pusher was created.
     ///

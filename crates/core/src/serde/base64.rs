@@ -5,6 +5,7 @@ use std::marker::PhantomData;
 
 use base64::Engine;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig, general_purpose};
+#[cfg(feature = "openapi")]
 use salvo::oapi::{Components, RefOr, Schema, ToSchema};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
@@ -19,6 +20,7 @@ pub struct Base64<C = Standard, B = Vec<u8>> {
     // Invariant PhantomData, Send + Sync
     _phantom_conf: PhantomData<fn(C) -> C>,
 }
+#[cfg(feature = "openapi")]
 impl<C, B> ToSchema for Base64<C, B> {
     fn to_schema(components: &mut Components) -> RefOr<Schema> {
         <String>::to_schema(components)

@@ -2,6 +2,7 @@
 //!
 //! [`m.typing`]: https://spec.matrix.org/latest/client-server-api/#mtyping
 
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -11,7 +12,8 @@ use crate::{OwnedRoomId, OwnedUserId};
 /// The content of an `m.typing` event.
 ///
 /// Informs the client who is currently typing in a given room.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, EventContent)]
 #[palpo_event(type = "m.typing", kind = EphemeralRoom)]
 pub struct TypingEventContent {
     /// The list of user IDs typing in this room, if any.
@@ -26,7 +28,8 @@ impl TypingEventContent {
 }
 
 /// The content for "m.typing" Edu.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct TypingContent {
     /// The room where the user's typing status has been updated.
     pub room_id: OwnedRoomId,

@@ -106,7 +106,8 @@ pub(super) fn router() -> Router {
 /// `GET /_matrix/client/unstable/io.element.msc4388/rendezvous`
 ///
 /// Discover whether rendezvous sessions can be created on this server.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn discover_rendezvous() -> JsonResult<DiscoverRendezvousResBody> {
     json_ok(DiscoverRendezvousResBody::new(false))
 }
@@ -114,7 +115,8 @@ async fn discover_rendezvous() -> JsonResult<DiscoverRendezvousResBody> {
 /// `GET /_matrix/client/unstable/org.matrix.msc2965/auth_issuer`
 ///
 /// Returns the OIDC issuer that clients should use for authentication (MSC2965).
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn auth_issuer(res: &mut Response) -> JsonResult<serde_json::Value> {
     res.headers_mut().insert(
         "Cache-Control",
@@ -147,7 +149,8 @@ async fn auth_issuer(res: &mut Response) -> JsonResult<serde_json::Value> {
 ///
 /// Returns the OAuth 2.0 authorization server metadata (MSC2965/MSC3861).
 /// Fetches the metadata from the issuer's `/.well-known/openid-configuration` endpoint.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn auth_metadata(res: &mut Response) -> JsonResult<serde_json::Value> {
     res.headers_mut().insert(
         "Cache-Control",

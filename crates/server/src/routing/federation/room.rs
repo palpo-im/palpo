@@ -1,4 +1,4 @@
-use salvo::oapi::extract::*;
+use salvo::extract::*;
 use salvo::prelude::*;
 use serde_json::value::to_raw_value;
 
@@ -49,7 +49,8 @@ pub fn router() -> Router {
 /// Returns a snapshot (current state + auth chain + recent messages) of a
 /// world-readable room so a remote server can render a preview for a user who
 /// has not joined it. Lightweight federated peek in the spirit of MSC2444.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn peek(_aa: AuthArgs, args: PeekReqArgs, depot: &mut Depot) -> JsonResult<PeekResBody> {
     // Authenticated as a federating server by the auth hoop.
     let origin = depot.origin()?;
@@ -118,7 +119,8 @@ async fn peek(_aa: AuthArgs, args: PeekReqArgs, depot: &mut Depot) -> JsonResult
 /// Start or renew an ongoing peek subscription (MSC2444). Records the requesting
 /// server so it receives new room events, and returns the full current state +
 /// auth chain + recent messages so the peer can build a local copy of the room.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn peek_start(
     _aa: AuthArgs,
     args: PeekSubReqArgs,
@@ -200,7 +202,8 @@ async fn peek_start(
 
 /// #DELETE /_matrix/federation/v1/peek/{room_id}/{peek_id}
 /// Cancel an ongoing peek subscription (MSC2444).
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn peek_cancel(_aa: AuthArgs, args: PeekSubReqArgs, depot: &mut Depot) -> EmptyResult {
     let origin = depot.origin()?.clone();
     fed_peek::unregister_peeking_server(&args.room_id, &origin, &args.peek_id).await?;
@@ -304,7 +307,8 @@ const PEEK_STATE_TYPES: &[StateEventType] = &[
 
 /// #GET /_matrix/federation/v1/state/{room_id}
 /// Retrieves the current state of the room.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn get_state(
     _aa: AuthArgs,
     args: RoomStateReqArgs,
@@ -351,7 +355,8 @@ async fn get_state(
 
 /// #GET /_matrix/federation/v1/publicRooms
 /// Lists the public rooms on this server.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn get_public_rooms(
     _aa: AuthArgs,
     args: PublicRoomsReqArgs,
@@ -380,7 +385,8 @@ async fn get_public_rooms(
 
 /// #POST /_matrix/federation/v1/publicRooms
 /// Lists the public rooms on this server.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn get_filtered_public_rooms(
     _aa: AuthArgs,
     args: JsonBody<PublicRoomsReqBody>,
@@ -399,7 +405,8 @@ async fn get_filtered_public_rooms(
 /// # `PUT /_matrix/federation/v1/send_knock/{roomId}/{eventId}`
 ///
 /// Submits a signed knock event.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn send_knock(
     _aa: AuthArgs,
     args: SendKnockReqArgs,
@@ -560,7 +567,8 @@ async fn send_knock(
 /// # `GET /_matrix/federation/v1/make_knock/{room_id}/{user_id}`
 ///
 /// Creates a knock template.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn make_knock(
     _aa: AuthArgs,
     args: MakeKnockReqArgs,
@@ -630,7 +638,8 @@ async fn make_knock(
 
 /// #GET /_matrix/federation/v1/state_ids/{room_id}
 /// Retrieves the current state of the room.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn get_state_at_event(
     depot: &mut Depot,
     args: RoomStateAtEventReqArgs,

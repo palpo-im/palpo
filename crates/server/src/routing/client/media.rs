@@ -37,8 +37,7 @@ use crate::{
 };
 
 pub fn self_auth_router() -> Router {
-    Router::with_path("media")
-        .oapi_tag("client")
+    crate::routing::tagged(Router::with_path("media"), "client")
         .push(
             Router::with_path("download/{server_name}/{media_id}")
                 .hoop(hoops::auth_by_access_token_or_signatures)
@@ -107,7 +106,8 @@ async fn stream_stored_media(
 
 /// #GET /_matrix/client/v1/media/download/{server_name}/{media_id}
 /// Load media from our server or over federation (authenticated).
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn get_content(
     args: ContentReqArgs,
     req: &mut Request,
@@ -127,7 +127,8 @@ pub async fn get_content(
 
 /// #GET /_matrix/media/r0/download/{server_name}/{media_id}
 /// Load media from our server or over federation (legacy unauthenticated).
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn get_legacy_content(
     args: ContentReqArgs,
     req: &mut Request,
@@ -147,7 +148,8 @@ pub async fn get_legacy_content(
 
 /// #GET /_matrix/client/v1/media/download/{server_name}/{media_id}/{file_name}
 /// Load media from our server or over federation, permitting desired filename (authenticated).
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn get_content_with_filename(
     args: ContentWithFileNameReqArgs,
     req: &mut Request,
@@ -168,7 +170,8 @@ pub async fn get_content_with_filename(
 /// #GET /_matrix/media/r0/download/{server_name}/{media_id}/{file_name}
 /// Load media from our server or over federation, permitting desired filename (legacy
 /// unauthenticated).
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn get_legacy_content_with_filename(
     args: ContentWithFileNameReqArgs,
     req: &mut Request,
@@ -246,7 +249,8 @@ async fn get_content_inner(
         Err(MatrixError::not_yet_uploaded("Media has not been uploaded yet").into())
     }
 }
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn create_mxc_uri(_aa: AuthArgs, depot: &mut Depot) -> JsonResult<CreateMxcUriResBody> {
     let owner = depot.authed_info()?.user_id();
     let media_id = utils::random_string(crate::MXC_LENGTH);
@@ -265,7 +269,8 @@ pub async fn create_mxc_uri(_aa: AuthArgs, depot: &mut Depot) -> JsonResult<Crea
 ///
 /// - Some metadata will be saved in the database
 /// - Media will be saved via the configured storage backend
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn create_content(
     _aa: AuthArgs,
     args: CreateContentReqArgs,
@@ -322,7 +327,8 @@ pub async fn create_content(
 
 /// #PUT /_matrix/media/*/upload/{server_name}/{media_id}
 /// Upload media to an MXC URI that was created with create_mxc_uri.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn upload_content(
     _aa: AuthArgs,
     args: UploadContentReqArgs,
@@ -366,7 +372,8 @@ pub async fn upload_content(
 
 /// #GET /_matrix/media/r0/config
 /// Returns max upload size.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn get_config(_aa: AuthArgs) -> JsonResult<ConfigResBody> {
     json_ok(ConfigResBody {
         upload_size: config::get().max_upload_size.into(),
@@ -376,7 +383,8 @@ pub async fn get_config(_aa: AuthArgs) -> JsonResult<ConfigResBody> {
 /// # `GET /_matrix/client/v1/media/preview_url`
 ///
 /// Returns URL preview.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn preview_url(
     _aa: AuthArgs,
     args: MediaPreviewReqArgs,
@@ -415,7 +423,8 @@ pub async fn preview_url(
 /// afterwards.
 /// #GET /_matrix/client/v1/media/thumbnail/{server_name}/{media_id}
 /// Load media thumbnail from our server or over federation (authenticated).
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn get_thumbnail(
     _aa: AuthArgs,
     args: ThumbnailReqArgs,
@@ -427,7 +436,8 @@ pub async fn get_thumbnail(
 
 /// #GET /_matrix/media/r0/thumbnail/{server_name}/{media_id}
 /// Load media thumbnail from our server or over federation (legacy unauthenticated).
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn get_legacy_thumbnail(
     _aa: AuthArgs,
     args: ThumbnailReqArgs,

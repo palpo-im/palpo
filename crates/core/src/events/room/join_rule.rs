@@ -1,6 +1,7 @@
 //! Types for the [`m.room.join_rules`] event.
 //!
 //! [`m.room.join_rules`]: https://spec.matrix.org/latest/client-server-api/#mroomjoin_rules
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::de::Deserializer;
 use serde::{Deserialize, Serialize};
@@ -12,14 +13,15 @@ use crate::room::{AllowRule, JoinRule, Restricted};
 /// The content of an `m.room.join_rules` event.
 ///
 /// Describes how users are allowed to join the room.
-#[derive(ToSchema, Clone, Debug, Serialize, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, EventContent)]
 #[palpo_event(type = "m.room.join_rules", kind = State, state_key_type = EmptyStateKey)]
 #[serde(transparent)]
 pub struct RoomJoinRulesEventContent {
     /// The rule used for users wishing to join this room.
     #[palpo_event(skip_redaction)]
     #[serde(flatten)]
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub join_rule: JoinRule,
 }
 

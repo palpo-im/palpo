@@ -1,4 +1,4 @@
-use salvo::oapi::extract::JsonBody;
+use salvo::extract::JsonBody;
 use salvo::prelude::*;
 use url::Url;
 
@@ -16,7 +16,8 @@ pub fn authed_router() -> Router {
 
 /// #GET /_matrix/client/r0/pushers
 /// Gets all currently active pushers for the sender user.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn pushers(depot: &mut Depot) -> JsonResult<PushersResBody> {
     let authed = depot.authed_info()?;
 
@@ -31,7 +32,8 @@ async fn pushers(depot: &mut Depot) -> JsonResult<PushersResBody> {
 
 /// #POST /_matrix/client/r0/pushers/set
 /// Adds, replaces or removes a pusher for the sender user.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn set_pusher(body: JsonBody<SetPusherReqBody>, depot: &mut Depot) -> EmptyResult {
     let authed = depot.authed_info()?;
     let action = body.into_inner().0;

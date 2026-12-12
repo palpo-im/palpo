@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -22,7 +23,8 @@ pub const POLICY_SERVER_ED25519_SIGNING_KEY_ID: &str = "ed25519:policy_server";
 /// If invalid or not set, the room does not use a Policy Server.
 ///
 /// [`m.room.policy`]: https://spec.matrix.org/v1.18/client-server-api/#mroompolicy
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize, EventContent)]
 #[palpo_event(type = "m.room.policy", kind = State, state_key_type = EmptyStateKey)]
 pub struct RoomPolicyEventContent {
     /// The server name to use as a Policy Server.

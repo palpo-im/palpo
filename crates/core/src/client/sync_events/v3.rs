@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use as_variant::as_variant;
+#[cfg(feature = "openapi")]
 use salvo::oapi::{ToParameters, ToSchema};
 use serde::{Deserialize, Serialize};
 
@@ -32,11 +33,17 @@ use crate::{DeviceKeyAlgorithm, OwnedEventId, OwnedRoomId};
 // };
 
 /// Request type for the `sync` endpoint.
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct SyncEventsReqArgs {
     /// A filter represented either as its full JSON definition or the ID of a
     /// saved filter.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter: Option<Filter>,
 
@@ -44,7 +51,7 @@ pub struct SyncEventsReqArgs {
     ///
     /// Should be a token from the `next_batch` field of a previous `/sync`
     /// request.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since: Option<String>,
 
@@ -57,12 +64,12 @@ pub struct SyncEventsReqArgs {
     /// this API.
     ///
     /// Defaults to `PresenceState::Online`.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(default, skip_serializing_if = "crate::serde::is_default")]
     pub set_presence: PresenceState,
 
     /// The maximum time to poll in milliseconds before returning this request.
-    #[salvo(parameter(parameter_in = Query, value_type = Option<u64>))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query, value_type = Option<u64>)))]
     #[serde(
         with = "crate::serde::duration::opt_ms",
         default,
@@ -71,12 +78,13 @@ pub struct SyncEventsReqArgs {
     pub timeout: Option<Duration>,
 
     #[serde(default, skip_serializing_if = "crate::serde::is_default")]
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub use_state_after: bool,
 }
 
 /// Response type for the `sync` endpoint.
-#[derive(ToSchema, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Clone, Debug)]
 pub struct SyncEventsResBody {
     /// The batch token to supply in the `since` param of the next `/sync`
     /// request.
@@ -135,7 +143,8 @@ impl SyncEventsResBody {
 
 /// A filter represented either as its full JSON definition or the ID of a saved
 /// filter.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 #[allow(clippy::large_enum_variant)]
 #[serde(untagged)]
 pub enum Filter {
@@ -170,7 +179,8 @@ impl From<String> for Filter {
 }
 
 /// Updates to rooms.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Rooms {
     /// The rooms that the user has left or been banned from.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -216,7 +226,8 @@ impl Rooms {
 }
 
 /// Historical updates to left rooms.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct LeftRoom {
     /// The timeline of messages and state changes in the room up to the point
     /// when the user left.
@@ -245,7 +256,8 @@ impl LeftRoom {
 }
 
 /// Updates to joined rooms.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct JoinedRoom {
     /// Information about the room which clients may need to correctly render it
     /// to users.
@@ -349,21 +361,24 @@ impl JoinedRoom {
 }
 
 /// Updates to knocked rooms.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct KnockedRoom {
     /// The knock state.
     pub knock_state: KnockState,
 }
 
 /// A mapping from a key `events` to a list of `StrippedStateEvent`.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct KnockState {
     /// The list of events.
     pub events: Vec<RawJson<AnyStrippedStateEvent>>,
 }
 
 /// Events in the room.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Timeline {
     /// True if the number of events returned was limited by the `limit` on the
     /// filter.
@@ -395,7 +410,8 @@ impl Timeline {
 }
 
 /// State events in the room.
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum State {
     /// The state changes between the previous sync and the **start** of the timeline.
     ///
@@ -438,7 +454,8 @@ impl Default for State {
 }
 
 /// State events in the room.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct StateEvents {
     /// A list of state events.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -464,7 +481,8 @@ impl From<Vec<RawJson<AnySyncStateEvent>>> for StateEvents {
 }
 
 /// The global private data created by this user.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct GlobalAccountData {
     /// A list of events.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -484,7 +502,8 @@ impl GlobalAccountData {
 }
 
 /// The private data that this user has attached to this room.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct RoomAccountData {
     /// A list of events.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -504,7 +523,8 @@ impl RoomAccountData {
 }
 
 /// Ephemeral events not recorded in the timeline or state of the room.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Ephemeral {
     /// A list of events.
     #[serde(default)]
@@ -531,7 +551,8 @@ impl Ephemeral {
 ///
 /// [MSC4354]: https://github.com/matrix-org/matrix-spec-proposals/pull/4354
 #[cfg(feature = "unstable-msc4354")]
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Sticky {
     /// A list of sticky events.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -552,7 +573,8 @@ impl Sticky {
 }
 
 /// Information about room for rendering to clients.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct RoomSummary {
     /// Users which can be used to generate a room name if the room does not
     /// have one.
@@ -597,7 +619,8 @@ impl RoomSummary {
 }
 
 /// Updates to the rooms that the user has been invited to.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct InvitedRoom {
     /// The state of a room that the user has been invited to.
     #[serde(default, skip_serializing_if = "InviteState::is_empty")]
@@ -623,7 +646,8 @@ impl From<InviteState> for InvitedRoom {
 }
 
 /// The state of a room that the user has been invited to.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct InviteState {
     /// A list of state events.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -649,7 +673,8 @@ impl From<Vec<RawJson<AnyStrippedStateEvent>>> for InviteState {
 }
 
 /// Updates to the presence status of other users.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Presence {
     /// A list of events.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -669,7 +694,8 @@ impl Presence {
 }
 
 /// Messages sent directly between devices.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct ToDevice {
     /// A list of to-device events.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
