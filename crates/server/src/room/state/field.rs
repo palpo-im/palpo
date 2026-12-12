@@ -126,7 +126,37 @@ pub async fn ensure_field(
     event_ty: &StateEventType,
     state_key: &str,
 ) -> AppResult<DbRoomStateField> {
-    let field = data::room::ensure_state_field(event_ty, state_key).await?;
+    // The unique key and the returned id are the entire immutable field.
+    let field = DbRoomStateField {
+        id: ensure_field_id(event_ty, state_key).await?,
+        event_ty: event_ty.clone(),
+        state_key: state_key.to_owned(),
+    };
     STATE_FIELD_CACHE.insert(field.clone());
     Ok(field)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL"]
+    async fn database_state_field_creation_shares_the_winning_id_and_warms_the_cache() {
+        crate::test_database::init();
+        let event_ty = StateEventType::RoomMember;
+        let key = "@state-field-race:example.org";
+        let (field, id) = tokio::join!(
+            ensure_field(&event_ty, key),
+            ensure_field_id(&event_ty, key)
+        );
+        let field = field.unwrap();
+        assert_eq!(field.id, id.unwrap());
+        let cached = STATE_FIELD_CACHE.get(field.id).unwrap();
+        let stored = data::room::get_state_field(field.id).await.unwrap();
+        assert_eq!(stored.event_ty, event_ty);
+        assert_eq!(stored.state_key, key);
+        assert_eq!(cached.event_ty, stored.event_ty);
+        assert_eq!(cached.state_key, stored.state_key);
+    }
 }
