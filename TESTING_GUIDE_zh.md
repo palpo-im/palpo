@@ -85,7 +85,7 @@ cargo test --no-fail-fast
 ### 运行 Complement 测试
 
 **前提条件**：
-1. 安装 Docker
+1. 安装 Docker、Go、Git、Bash 和 jq
 2. 克隆 Complement 仓库
 
 ```bash
@@ -97,8 +97,8 @@ bash ./tests/complement.sh ../complement test.log test.jsonl
 ```
 
 **测试流程**：
-1. 构建基础 Docker 镜像（`complement-palpo-base`）
-2. 构建测试 Docker 镜像（`complement-palpo-test`）
+1. 在临时仓库中检出指定版本并应用已审查的测试补丁
+2. 使用与 CI 相同的 Dockerfile 构建 `complement-palpo-test`
 3. 运行 Go 测试套件
 4. 生成测试日志（`test.log`）和结果文件（`test.jsonl`）
 
@@ -312,7 +312,7 @@ brew services start postgresql
 
 ```bash
 # 清理旧镜像
-docker rmi complement-palpo-base complement-palpo-test
+docker rmi complement-palpo-test
 
 # 重新运行测试脚本（会自动重建）
 bash ./tests/complement.sh ../complement test.log test.jsonl
