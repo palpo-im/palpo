@@ -423,9 +423,14 @@ pub(super) async fn process_state_response(
             events::is_rejected
                 .eq(true)
                 .or(events::is_outlier.eq(false))
-                .or(events::soft_failed
-                    .eq(false)
-                    .and(events::ty.ne("m.room.member"))),
+                .or(events::soft_failed.eq(false).and(
+                    events::ty.ne("m.room.member").or(diesel::dsl::exists(
+                        event_datas::table
+                            .filter(event_datas::event_id.eq(events::id))
+                            .filter(event_datas::room_id.eq(room_id))
+                            .filter(super::handler::verified_member()),
+                    )),
+                )),
         )
         .select(events::id)
         .load::<OwnedEventId>(&mut crate::data::db())

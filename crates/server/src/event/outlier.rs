@@ -137,7 +137,7 @@ impl OutlierPdu {
         if checked.rejected() || checked.soft_failed {
             return Err(AppError::internal("unauthorized snapshot event"));
         }
-        Ok(())
+        super::handler::remember_member_auth(&checked).await
     }
 
     async fn persist(

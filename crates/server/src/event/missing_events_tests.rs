@@ -692,6 +692,54 @@ async fn recovery_cases() {
         );
     }
 
+    // Successful join authorization survives redaction. A repeat import
+    // uses the local verdict even if the original content is unavailable.
+    let (_, mut profile) = PduBuilder {
+        event_type: "m.room.member".into(),
+        state_key: Some("@alice:missing.example".to_owned()),
+        content: serde_json::value::to_raw_value(
+            &json!({"membership":"join","displayname":"profile"}),
+        )
+        .unwrap(),
+        ..Default::default()
+    }
+    .hash_sign(
+        &UserId::parse("@alice:missing.example").unwrap(),
+        &room_id,
+        &RoomVersionId::V11,
+    )
+    .await
+    .unwrap();
+    profile.remove("event_id");
+    let profile_id = crate::event::gen_event_id(&profile, &RoomVersionId::V11).unwrap();
+    crate::event::handler::process_join_response_pdu(
+        REMOTE.try_into().unwrap(),
+        &profile_id,
+        &room_id,
+        &RoomVersionId::V11,
+        profile.clone(),
+    )
+    .await
+    .unwrap();
+    let marked = event_datas::table
+        .find(&profile_id)
+        .select(crate::event::handler::verified_member())
+        .first::<bool>(&mut crate::data::db())
+        .await
+        .unwrap();
+    assert!(marked);
+    let redacted =
+        crate::core::serde::canonical_json::redact(profile, &rules.redaction, None).unwrap();
+    crate::event::handler::process_join_response_pdu(
+        REMOTE.try_into().unwrap(),
+        &profile_id,
+        &room_id,
+        &RoomVersionId::V11,
+        redacted,
+    )
+    .await
+    .unwrap();
+
     // A signed pre-join membership outlier has no room-auth verdict yet.
     // Replaying its ID cannot legitimize a v11 membership lacking create.
     let mut provisional = original.clone();

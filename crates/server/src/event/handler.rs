@@ -54,6 +54,32 @@ pub(crate) async fn process_incoming_pdu(
     .await
 }
 
+// Only local verification may set this server-side metadata. Redaction of a
+// v8 restricted join removes the authorizing user from its signed content.
+pub(super) fn verified_member() -> diesel::expression::SqlLiteral<diesel::sql_types::Bool> {
+    diesel::dsl::sql(
+        "COALESCE(event_datas.internal_metadata ->> 'member_authorized' = 'true', false)",
+    )
+}
+
+pub(super) async fn remember_member_auth(pdu: &SnPduEvent) -> AppResult<()> {
+    if pdu.event_ty == TimelineEventType::RoomMember && !pdu.soft_failed && !pdu.rejected() {
+        use diesel::sql_types::{Json, Nullable};
+        let metadata = diesel::dsl::sql::<Nullable<Json>>(
+            r#"(COALESCE(internal_metadata::jsonb, '{}'::jsonb) || '{"member_authorized":true}'::jsonb)::json"#,
+        );
+        diesel::update(
+            event_datas::table
+                .filter(event_datas::event_id.eq(&pdu.event_id))
+                .filter(event_datas::room_id.eq(&pdu.room_id)),
+        )
+        .set(event_datas::internal_metadata.eq(metadata))
+        .execute(&mut crate::data::db())
+        .await?;
+    }
+    Ok(())
+}
+
 enum JoinCache {
     Missing,
     Accepted,
@@ -72,7 +98,9 @@ async fn join_cache(room_id: &RoomId, event_id: &EventId) -> AppResult<JoinCache
             events::is_rejected.or(events::rejection_reason.is_not_null()),
             events::soft_failed,
             events::is_outlier,
-            events::ty.eq("m.room.member"),
+            events::ty
+                .eq("m.room.member")
+                .and(diesel::dsl::not(verified_member())),
         ))
         .first::<(bool, bool, bool, bool)>(&mut crate::data::db())
         .await
@@ -241,6 +269,7 @@ async fn process_incoming_pdu_inner(
     // 8. if not timeline event: stop
     if !is_timeline_event {
         if joining && !incoming_pdu.soft_failed {
+            remember_member_auth(&incoming_pdu).await?;
             let rules = crate::room::get_version_rules(room_version_id)?;
             if let Some(before) = resolve_state_at_incoming(&incoming_pdu, &rules).await? {
                 let mut compressed = CompressedState::new();
