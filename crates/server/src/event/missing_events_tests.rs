@@ -590,7 +590,7 @@ async fn recovery_cases() {
         &imported_id,
         &room_id,
         &RoomVersionId::V11,
-        imported_state,
+        imported_state.clone(),
     )
     .await
     .unwrap();
@@ -603,6 +603,25 @@ async fn recovery_cases() {
     );
     assert_eq!(imported.event_ty.to_string(), "m.room.topic");
     assert_eq!(imported.state_key.as_deref(), Some(""));
+
+    // /state supplies auth ancestry, not the historical messages between state
+    // events. A pending send_join outlier can be authorized without publishing it.
+    let recovered = crate::event::fetching::process_state_response(
+        REMOTE.try_into().unwrap(),
+        &room_id,
+        &RoomVersionId::V11,
+        &OwnedEventId::try_from("$snapshot-after-import").unwrap(),
+        crate::core::federation::event::RoomStateResBody {
+            auth_chain: Vec::new(),
+            pdus: vec![serde_json::value::to_raw_value(&imported_state).unwrap()],
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(recovered.state_events.values().next(), Some(&imported_id));
+    let stored = crate::room::timeline::get_pdu(&imported_id).await.unwrap();
+    assert!(stored.is_outlier && !stored.soft_failed && !stored.rejected());
+    assert_eq!(stored.event_sn, imported.event_sn);
 
     // With the sentinel transport denied, those paths retain a recoverable
     // outlier instead of returning the new live 503 or permanently rejecting it.

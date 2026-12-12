@@ -357,11 +357,15 @@ async fn get_state(
 // A missing body is not evidence that the corresponding state key was absent.
 async fn required_state_pdus(ids: &[OwnedEventId]) -> AppResult<Vec<Box<RawJsonValue>>> {
     let mut pdus = Vec::with_capacity(ids.len());
-    for id in ids {
-        let json = timeline::get_pdu_json(id)
-            .await?
-            .ok_or_else(|| MatrixError::not_found("room state event unavailable"))?;
-        pdus.push(sending::convert_to_outgoing_federation_event(json).await);
+    for chunk in ids.chunks(512) {
+        let stored = timeline::load_pdu_json_batch(chunk).await?;
+        for id in chunk {
+            let json = stored
+                .get(id)
+                .await?
+                .ok_or_else(|| MatrixError::not_found("room state event unavailable"))?;
+            pdus.push(sending::convert_to_outgoing_federation_event(json).await);
+        }
     }
     Ok(pdus)
 }

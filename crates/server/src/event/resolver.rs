@@ -478,7 +478,7 @@ mod tests {
             .unwrap();
         assert_eq!(recovered.get(&member_field), Some(&invite.event_id));
 
-        // Only a verified invite stub may be replaced without state resolution.
+        // Pre-join membership records are not a competing state fork.
         let room_id = &create.room_id;
         let examine = async |frame: i64| {
             diesel::update(rooms::table.find(room_id))
@@ -490,6 +490,27 @@ mod tests {
         };
         let stub = snapshot(&invite, &[&invite]).await;
         assert!(examine(stub).await.unwrap().is_none());
+        let declined = store(pdu(
+            "$prejoin-declined",
+            "m.room.member",
+            Some("@alice:example.org"),
+            serde_json::json!({"membership":"leave"}),
+        ))
+        .await;
+        assert!(
+            examine(snapshot(&declined, &[&declined]).await)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let kicked = store(pdu(
+            "$prejoin-kicked",
+            "m.room.member",
+            Some("@bob:example.org"),
+            serde_json::json!({"membership":"leave"}),
+        ))
+        .await;
+        assert!(examine(snapshot(&kicked, &[&kicked]).await).await.is_err());
         let full = snapshot(&invite, &[&create, &invite]).await;
         assert_eq!(
             examine(full).await.unwrap().unwrap().get(&create_field),

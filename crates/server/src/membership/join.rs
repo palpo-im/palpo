@@ -45,7 +45,7 @@ const MAX_SEND_JOIN_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const MAKE_JOIN_INVITE_RACE_RETRY_LIMIT: usize = 3;
 const MAKE_JOIN_INVITE_RACE_RETRY_MESSAGE: &str = "cannot join a room that is not `public`";
 
-// A local invite or knock can precede the first full room snapshot. Never
+// Invites, knocks and their withdrawals can precede the first full snapshot. Never
 // treat an unreadable frame or a partial room with other state as a placeholder.
 pub(crate) async fn competing_join_state(
     room_id: &RoomId,
@@ -66,11 +66,15 @@ pub(crate) async fn competing_join_state(
     for member in members {
         if member.room_id != room_id
             || member.event_ty != TimelineEventType::RoomMember
-            || member.rejection_reason.is_some()
-            || !matches!(
-                member.get_content::<RoomMemberEventContent>()?.membership,
-                MembershipState::Invite | MembershipState::Knock
-            )
+            || member.rejected()
+            || !match member.get_content::<RoomMemberEventContent>()?.membership {
+                MembershipState::Invite | MembershipState::Knock => true,
+                // Declining a remote invite replaces it with a self-leave.
+                MembershipState::Leave => {
+                    member.state_key.as_deref() == Some(member.sender.as_str())
+                }
+                _ => false,
+            }
         {
             return Err(AppError::internal("room state lacks its create event"));
         }

@@ -1,4 +1,5 @@
 //! Signed HTTP regressions for room-bound federation reads and auth-chain caches.
+use diesel::{ExpressionMethods, QueryDsl};
 use horme::RunQueryDsl;
 use salvo::prelude::*;
 use salvo::test::{RequestBuilder, ResponseExt, TestClient};
@@ -8,6 +9,7 @@ use crate::core::federation::discovery::{ServerSigningKeys, VerifyKey};
 use crate::core::serde::CanonicalJsonObject;
 use crate::core::signatures::{Ed25519KeyPair, sign_json};
 use crate::core::{EventId, OwnedEventId, OwnedRoomId, ServerName, UnixMillis, UserId};
+use crate::data::schema::event_datas;
 use crate::{config, data};
 
 const LOCAL: &str = "federation-room-access.example";
@@ -208,12 +210,6 @@ async fn federation_event_reads() {
     for version in ["11", "12"] {
         let (allowed_room, allowed_event) = create_room(&service, version, "world_readable").await;
         let (private_room, private_event) = create_room(&service, version, "joined").await;
-        // The real local creator is in both rooms. The remote peer is represented
-        // only in A; world-readable event history makes A a valid positive control.
-        data::room::add_joined_server(&allowed_room, &remote)
-            .await
-            .unwrap();
-        allow_reads(&service, &remote_key, REMOTE, &allowed_room, &allowed_event).await;
         // Replace an existing key. Both APIs must expose its previous value,
         // not the event that is currently being authorized.
         let updated = ok(
@@ -225,6 +221,13 @@ async fn federation_event_reads() {
             &service,
         )
         .await;
+
+        // The real local creator is in both rooms. The remote peer is represented
+        // only in A; world-readable event history makes A a valid positive control.
+        data::room::add_joined_server(&allowed_room, &remote)
+            .await
+            .unwrap();
+        allow_reads(&service, &remote_key, REMOTE, &allowed_room, &allowed_event).await;
         let id = updated["event_id"].as_str().unwrap();
         let query = |endpoint: &str| {
             format!("/_matrix/federation/v1/{endpoint}/{allowed_room}?event_id={id}")
@@ -256,6 +259,17 @@ async fn federation_event_reads() {
             assert_eq!(expected, returned);
             assert!(returned.iter().all(|event| event.as_str() != id));
         }
+
+        // A warm auth-chain cache must not hide a missing state body.
+        let previous = serde_json::from_value(previous.clone()).unwrap();
+        let missing = crate::event::gen_event_id(&previous, &room_version).unwrap();
+        diesel::delete(event_datas::table.filter(event_datas::event_id.eq(&missing)))
+            .execute(&mut data::db())
+            .await
+            .unwrap();
+        let (status, body) = signed_get(&service, &remote_key, REMOTE, &query("state")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert!(body.get("pdus").is_none());
         if version == "12" {
             let create = crate::room::get_create(&private_room).await.unwrap();
             assert!(
