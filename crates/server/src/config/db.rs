@@ -3,7 +3,7 @@ use serde::Deserialize;
 use crate::core::serde::default_false;
 use crate::macros::config_example;
 
-#[config_example(filename = "palpo-example.toml", section = "db")]
+#[config_example(section = "db")]
 #[derive(Clone, Debug, Deserialize)]
 pub struct DbConfig {
     /// Settings for the primary database. default reade env var PALPO_DB_URL.

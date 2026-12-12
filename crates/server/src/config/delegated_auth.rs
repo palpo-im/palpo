@@ -6,7 +6,7 @@ fn default_introspection_cache_ttl() -> u64 {
     300
 }
 
-#[config_example(filename = "palpo-example.toml", section = "delegated_auth")]
+#[config_example(section = "delegated_auth")]
 #[derive(Clone, Debug, Deserialize, Default)]
 pub struct DelegatedAuthConfig {
     /// Enable MSC3861 delegated OIDC authentication.

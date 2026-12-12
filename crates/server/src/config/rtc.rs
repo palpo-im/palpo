@@ -6,7 +6,7 @@ use crate::core::client::rtc::transports::RtcTransport;
 use crate::macros::config_example;
 
 /// Authenticated MatrixRTC transport discovery (MSC4143).
-#[config_example(filename = "palpo-example.toml", section = "rtc")]
+#[config_example(section = "rtc")]
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct RtcConfig {
     /// Enable `/v1/rtc/transports` and the unstable MSC4143 discovery endpoint.

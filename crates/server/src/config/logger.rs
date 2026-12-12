@@ -3,7 +3,7 @@ use serde::Deserialize;
 use crate::core::serde::default_true;
 use crate::macros::config_example;
 
-#[config_example(filename = "palpo-example.toml", section = "logger")]
+#[config_example(section = "logger")]
 #[derive(Clone, Debug, Deserialize)]
 pub struct LoggerConfig {
     /// Max log level for palpo. Allows debug, info, warn, or error.

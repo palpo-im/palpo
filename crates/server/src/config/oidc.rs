@@ -6,7 +6,7 @@ use serde::Deserialize;
 use crate::core::serde::default_true;
 use crate::macros::config_example;
 
-#[config_example(filename = "palpo-example.toml", section = "oidc")]
+#[config_example(section = "oidc")]
 #[derive(Clone, Debug, Deserialize, Default)]
 pub struct OidcConfig {
     /// Enable OIDC/OAuth authentication

@@ -5,7 +5,7 @@ use serde::Deserialize;
 use crate::core::serde::default_true;
 use crate::macros::config_example;
 
-#[config_example(filename = "palpo-example.toml", section = "turn")]
+#[config_example(section = "turn")]
 #[derive(Clone, Debug, Deserialize, Default)]
 pub struct TurnConfig {
     #[serde(default = "default_true")]

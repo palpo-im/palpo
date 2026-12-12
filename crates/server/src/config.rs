@@ -686,6 +686,23 @@ mod tests {
     }
 
     #[test]
+    fn documented_http_client_section_sets_the_timeout() {
+        let reference = super::HttpClientConfig::CONFIG_EXAMPLE;
+        assert!(reference.contains("# [http_client]"));
+        let file = Figment::new().merge(Toml::string(
+            "server_name = 'example.org'\n[http_client]\nwell_known_timeout = 321",
+        ));
+        assert!(unknown_config_keys(&file, &file).unwrap().is_empty());
+        assert_eq!(
+            file.extract::<ServerConfig>()
+                .unwrap()
+                .http_client
+                .well_known_timeout,
+            321
+        );
+    }
+
+    #[test]
     fn yaml_config_preserves_types_and_unknown_key_detection() {
         for extension in ["yaml", "yml"] {
             let directory = tempfile::tempdir().unwrap();
