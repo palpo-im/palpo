@@ -278,9 +278,7 @@ async fn delete_devices(
     if !authenticated {
         return Err(uiaa.into());
     }
-    for device_id in devices {
-        crate::user::remove_device(authed.user_id(), &device_id).await?;
-    }
+    crate::user::remove_required_devices(authed.user_id(), &devices).await?;
 
     empty_ok()
 }
@@ -605,6 +603,9 @@ mod device_update_ownership_tests {
     #[tokio::test]
     #[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL"]
     async fn database_device_metadata_updates_are_scoped_to_the_owner() {
+        use crate::data::schema::outgoing_requests;
+        use crate::data::user::device::{DeviceSelection, remove_devices_matching};
+
         crate::test_database::init();
         let alice = UserId::parse("@q08alice:ownership.example").unwrap();
         let bob = UserId::parse("@q08bob:ownership.example").unwrap();
@@ -660,5 +661,56 @@ mod device_update_ownership_tests {
             .await
             .unwrap();
         assert_eq!(alice_device.display_name.as_deref(), Some("alice-new"));
+
+        // A failure on the second required device must roll back the first
+        // device, its session and its device-list change marker together.
+        let initial = data::user::key::device_list_stream_id(&alice)
+            .await
+            .unwrap();
+        let targets = [shared.clone(), "ZZ_MISSING".into()];
+        let error = remove_devices_matching(&alice, DeviceSelection::Required(&targets), &[], &[])
+            .await
+            .unwrap_err();
+        assert!(error.is_not_found());
+        assert!(
+            data::user::authenticate_token("q08-q08alice-SHARED", std::time::Duration::ZERO)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            data::user::key::device_list_stream_id(&alice)
+                .await
+                .unwrap(),
+            initial
+        );
+        let remote = crate::core::ServerName::parse("q08-remote.example").unwrap();
+        let targets = [shared.clone(), shared.clone()];
+        let removed = remove_devices_matching(
+            &alice,
+            DeviceSelection::Required(&targets),
+            &[],
+            std::slice::from_ref(&remote),
+        )
+        .await
+        .unwrap();
+        assert_eq!(removed.as_slice(), std::slice::from_ref(&shared));
+        assert!(data::user::device::get_device(&bob, &shared).await.is_ok());
+        assert!(
+            data::user::key::device_list_stream_id(&alice)
+                .await
+                .unwrap()
+                > initial
+        );
+        let queued = outgoing_requests::table
+            .filter(outgoing_requests::server_id.eq(&remote))
+            .select(outgoing_requests::edu_json)
+            .load::<Option<Vec<u8>>>(&mut data::db())
+            .await
+            .unwrap();
+        assert_eq!(queued.len(), 1);
+        let edu: serde_json::Value = serde_json::from_slice(queued[0].as_ref().unwrap()).unwrap();
+        assert_eq!(edu["content"]["device_id"], shared.as_str());
+        assert_eq!(edu["content"]["deleted"], true);
     }
 }

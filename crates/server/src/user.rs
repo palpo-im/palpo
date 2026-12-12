@@ -31,6 +31,7 @@ use crate::core::identifiers::*;
 use crate::core::push::{ConditionalPushRule, PushCondition, Ruleset};
 use crate::core::serde::JsonValue;
 use crate::data::DataResult;
+use crate::data::user::device::DeviceSelection;
 use crate::data::user::{DbUser, DbUserData, NewDbUser};
 use crate::room::timeline;
 use crate::{AppError, AppResult, IsRemoteOrLocal, MatrixError, PduBuilder, config, data, room};
@@ -692,13 +693,22 @@ async fn finalize_erased_auth_records(user_id: &UserId) -> AppResult<()> {
 }
 
 pub async fn remove_device(user_id: &UserId, device_id: &DeviceId) -> AppResult<()> {
-    data::user::device::remove_device(user_id, device_id).await?;
-    crate::user::key::mark_device_key_update(user_id, device_id).await?;
-    crate::user::key::send_device_key_update(user_id, device_id).await
+    remove_required_devices(user_id, &[device_id.to_owned()]).await
 }
 
-/// Atomically revoke selected devices and persist their device-list notifications.
+pub(crate) async fn remove_required_devices(
+    user_id: &UserId,
+    devices: &[OwnedDeviceId],
+) -> AppResult<()> {
+    revoke_devices(user_id, DeviceSelection::Required(devices)).await
+}
+
+/// Admin batch reconciliation accepts already-removed devices.
 pub async fn remove_devices(user_id: &UserId, devices: &[OwnedDeviceId]) -> AppResult<()> {
+    revoke_devices(user_id, DeviceSelection::Existing(devices)).await
+}
+
+async fn revoke_devices(user_id: &UserId, selection: DeviceSelection<'_>) -> AppResult<()> {
     let rooms = data::user::joined_rooms(user_id).await?;
     let servers: Vec<_> = data::room::joined_servers_for_rooms(&rooms)
         .await?
@@ -709,7 +719,7 @@ pub async fn remove_devices(user_id: &UserId, devices: &[OwnedDeviceId]) -> AppR
         })
         .collect();
     let removed =
-        data::user::device::remove_selected_devices(user_id, devices, &rooms, &servers).await?;
+        data::user::device::remove_devices_matching(user_id, selection, &rooms, &servers).await?;
     if !removed.is_empty() {
         // A failed wakeup is safe: the durable scanner retries committed deletion EDUs.
         crate::sending::wake_servers(servers.into_iter(), None).await?;
