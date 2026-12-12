@@ -35,8 +35,6 @@ impl IdentifierConstructor {
     ///   of the `src_crate` and may be preceded with a `&` if the output is a borrowed type.
     /// * `error_message`: The message to present if the compile-time validation fails.
     /// * `validate_fn`: The function to use to validate the string value.
-    ///
-    /// Panics with the given error message if the validation fails.
     pub(crate) fn validate_and_expand_str_conversion<F, T, E>(
         &self,
         id_type: &str,
@@ -44,6 +42,7 @@ impl IdentifierConstructor {
     ) -> TokenStream
     where
         F: FnOnce(&str) -> Result<T, E>,
+        E: std::fmt::Display,
     {
         let (id_type, is_ref) = if let Some(id_type) = id_type.strip_prefix('&') {
             (id_type, true)
@@ -51,7 +50,10 @@ impl IdentifierConstructor {
             (id_type, false)
         };
 
-        assert!(validate_fn(&self.str.value()).is_ok(), "Invalid {id_type}");
+        if let Err(error) = validate_fn(&self.str.value()) {
+            return syn::Error::new(self.str.span(), format!("invalid {id_type}: {error}"))
+                .into_compile_error();
+        }
 
         let src_crate = &self.src_crate;
         let str = &self.str;
@@ -71,5 +73,20 @@ impl Parse for IdentifierConstructor {
         let str = input.parse()?;
 
         Ok(Self { src_crate, str })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_literals_report_the_validator_error() {
+        let ctor: IdentifierConstructor = syn::parse_str(r#"crate, "bad""#).unwrap();
+        let output = ctor
+            .validate_and_expand_str_conversion("&UserId", |_| Err::<(), _>("missing @"))
+            .to_string();
+        assert!(output.contains("compile_error"));
+        assert!(output.contains("invalid UserId: missing @"));
     }
 }
