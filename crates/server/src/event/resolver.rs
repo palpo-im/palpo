@@ -288,6 +288,13 @@ fn resolve_state_at_incoming_impl<'a>(
             extremity_states.push(leaf_state);
         }
 
+        if extremity_states.is_empty() {
+            return Ok(Some(IndexMap::new()));
+        }
+        if extremity_states.len() == 1 {
+            return Ok(extremity_states.into_iter().next());
+        }
+
         let mut fork_states = Vec::with_capacity(extremity_states.len());
         let mut auth_chain_sets = Vec::with_capacity(extremity_states.len());
 

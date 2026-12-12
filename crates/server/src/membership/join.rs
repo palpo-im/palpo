@@ -80,6 +80,25 @@ pub(crate) async fn competing_join_state(
     Ok(None)
 }
 
+fn is_room_create_event(event_value: &CanonicalJsonObject) -> bool {
+    event_value.get("type").and_then(|ty| ty.as_str()) == Some("m.room.create")
+        && event_value.get("state_key").and_then(|key| key.as_str()) == Some("")
+}
+
+fn can_discard_unverifiable_join_event(
+    event_id: &EventId,
+    is_create: bool,
+    join_auth_events: &[OwnedEventId],
+    error: &AppError,
+) -> bool {
+    !is_create
+        && !join_auth_events.iter().any(|id| id == event_id)
+        && matches!(
+            error,
+            AppError::Matrix(err) if err.kind == crate::core::error::ErrorKind::InvalidParam
+        )
+}
+
 pub async fn join_room(
     sender: &DbUser,
     device_id: Option<&DeviceId>,
@@ -391,12 +410,9 @@ pub async fn join_room(
     let mut ordered_pdus: Vec<_> = parsed_pdus.into_iter().collect();
     ordered_pdus
         .sort_by_key(|(_, value)| value.get("depth").and_then(|v| v.as_integer()).unwrap_or(0));
-    let mut invalid_metadata = HashSet::new();
+    let mut dropped_events = HashSet::new();
     for (event_id, event_value) in ordered_pdus {
-        let display_metadata = matches!(
-            event_value.get("type").and_then(|ty| ty.as_str()),
-            Some("m.room.topic" | "m.room.name" | "m.room.avatar")
-        );
+        let is_create = is_room_create_event(&event_value);
         if let Err(e) = process_join_response_pdu(
             &remote_server,
             &event_id,
@@ -406,15 +422,19 @@ pub async fn join_room(
         )
         .await
         {
-            // Invalid display metadata is not a dependency of the join.
-            // Drop it before the batch read, never fall back to a cached copy.
-            if display_metadata
-                && !parsed_join_pdu.auth_events.contains(&event_id)
-                && !parsed_join_pdu.prev_events.contains(&event_id)
-                && matches!(&e, AppError::Matrix(err) if err.kind == crate::core::error::ErrorKind::InvalidParam)
-            {
-                warn!("discarding invalid send_join metadata {event_id}: {e}");
-                invalid_metadata.insert(event_id);
+            // Unverifiable historical events (missing/bad signatures or
+            // unobtainable keys) in /send_join must not block joining unless
+            // the join event itself directly depends on them for authorization.
+            // Drop them before the batch read so we never fall back to a cached
+            // copy or include an unverified event in room state.
+            if can_discard_unverifiable_join_event(
+                &event_id,
+                is_create,
+                &parsed_join_pdu.auth_events,
+                &e,
+            ) {
+                warn!("discarding unverifiable send_join event {event_id}: {e}");
+                dropped_events.insert(event_id);
             } else {
                 return Err(e);
             }
@@ -422,7 +442,7 @@ pub async fn join_room(
     }
 
     info!("collecting validated send_join response room_state");
-    state_event_ids.retain(|id| !invalid_metadata.contains(id));
+    state_event_ids.retain(|id| !dropped_events.contains(id));
     let pdus = timeline::get_pdus(&state_event_ids).await?;
     if pdus.len() != state_event_ids.len() {
         return Err(AppError::internal("missing send_join state event"));
@@ -1066,6 +1086,61 @@ mod device_list_producer_tests {
             "the actual join producer swallowed a durable queue failure"
         );
         assert_eq!(data::curr_sn().await.unwrap(), before);
+    }
+
+    #[test]
+    fn unverifiable_send_join_event_discard_policy() {
+        let create_id: OwnedEventId = "$create".try_into().unwrap();
+        let join_rules_id: OwnedEventId = "$join_rules".try_into().unwrap();
+        let name_id: OwnedEventId = "$name".try_into().unwrap();
+        let member_id: OwnedEventId = "$member".try_into().unwrap();
+        let join_auth_events = vec![create_id.clone(), join_rules_id.clone()];
+        let sig_err: AppError = MatrixError::invalid_param("signature verification failed").into();
+        let internal_err = AppError::internal("database failure");
+
+        let make_obj = |ty: &str, state_key: &str| {
+            let mut obj = CanonicalJsonObject::new();
+            obj.insert("type".into(), CanonicalJsonValue::String(ty.into()));
+            obj.insert(
+                "state_key".into(),
+                CanonicalJsonValue::String(state_key.into()),
+            );
+            obj
+        };
+
+        // Unverifiable room metadata and historical non-auth member events are discarded.
+        assert!(can_discard_unverifiable_join_event(
+            &name_id,
+            is_room_create_event(&make_obj("m.room.name", "")),
+            &join_auth_events,
+            &sig_err,
+        ));
+        assert!(can_discard_unverifiable_join_event(
+            &member_id,
+            is_room_create_event(&make_obj("m.room.member", "@charlie:example.org")),
+            &join_auth_events,
+            &sig_err,
+        ));
+
+        // Direct join authorization dependencies, m.room.create, and storage errors fail the join.
+        assert!(!can_discard_unverifiable_join_event(
+            &create_id,
+            is_room_create_event(&make_obj("m.room.create", "")),
+            &join_auth_events,
+            &sig_err,
+        ));
+        assert!(!can_discard_unverifiable_join_event(
+            &join_rules_id,
+            is_room_create_event(&make_obj("m.room.join_rules", "")),
+            &join_auth_events,
+            &sig_err,
+        ));
+        assert!(!can_discard_unverifiable_join_event(
+            &name_id,
+            is_room_create_event(&make_obj("m.room.name", "")),
+            &join_auth_events,
+            &internal_err,
+        ));
     }
 
     #[test]
