@@ -153,6 +153,16 @@ pub async fn load_frame_info(frame_id: i64) -> AppResult<Vec<FrameInfo>> {
     Ok(load_frame_info_arc(frame_id).await?.to_vec())
 }
 
+/// Initial state and remote membership stubs can legitimately have no local
+/// parent frame. A failed lookup, however, must never start a new state chain.
+pub(super) fn frame_if_present(result: AppResult<i64>) -> AppResult<Option<i64>> {
+    match result {
+        Ok(id) => Ok(Some(id)),
+        Err(error) if error.is_not_found() => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 pub async fn get_room_frame_id(room_id: &RoomId, until_sn: Option<i64>) -> AppResult<i64> {
     data::room::get_room_frame_id(room_id, until_sn)
         .await?
@@ -177,4 +187,24 @@ pub async fn ensure_frame(room_id: &RoomId, hash_data: Vec<u8>) -> AppResult<i64
 
 pub async fn get_frame_id(room_id: &RoomId, hash_data: &[u8]) -> AppResult<i64> {
     Ok(data::room::get_state_frame_id(room_id, hash_data).await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::AppError;
+
+    #[test]
+    fn only_missing_frames_can_start_a_new_state_chain() {
+        assert_eq!(frame_if_present(Ok(17)).unwrap(), Some(17));
+        let absent = MatrixError::not_found("room frame is not found").into();
+        assert_eq!(frame_if_present(Err(absent)).unwrap(), None);
+        let missing_hash = data::DataError::Diesel(diesel::result::Error::NotFound);
+        assert_eq!(frame_if_present(Err(missing_hash.into())).unwrap(), None);
+        let failure = data::DataError::internal("frame read failed");
+        assert!(matches!(
+            frame_if_present(Err(failure.into())),
+            Err(AppError::Data(data::DataError::Internal(_)))
+        ));
+    }
 }

@@ -236,12 +236,12 @@ pub async fn set_event_state_before(
     room_id: &RoomId,
     state_ids_compressed: Arc<CompressedState>,
 ) -> AppResult<i64> {
-    let prev_frame_id = get_room_frame_id(room_id, None).await.ok();
     let hash_data = utils::hash_keys(state_ids_compressed.iter().map(|s| &s[..]));
-    if let Ok(frame_id) = get_frame_id(room_id, &hash_data).await {
+    if let Some(frame_id) = frame_if_present(get_frame_id(room_id, &hash_data).await)? {
         update_before_frame_id(event_id, frame_id).await?;
         Ok(frame_id)
     } else {
+        let prev_frame_id = frame_if_present(get_room_frame_id(room_id, None).await)?;
         let frame_id = ensure_frame(room_id, hash_data).await?;
         let states_parents = if let Some(prev_frame_id) = prev_frame_id {
             load_frame_info(prev_frame_id).await?
@@ -285,7 +285,7 @@ pub async fn set_event_state_before(
 /// This adds all current state events (not including the incoming event).
 #[tracing::instrument(skip(new_pdu))]
 pub async fn append_to_state(new_pdu: &SnPduEvent) -> AppResult<i64> {
-    let prev_frame_id = get_room_frame_id(&new_pdu.room_id, None).await.ok();
+    let prev_frame_id = frame_if_present(get_room_frame_id(&new_pdu.room_id, None).await)?;
     let states_parents = if let Some(prev_frame_id) = prev_frame_id {
         load_frame_info(prev_frame_id).await?
     } else {
@@ -299,12 +299,8 @@ pub async fn append_to_state(new_pdu: &SnPduEvent) -> AppResult<i64> {
     // Inbound federation records its exact resolved state before making the event
     // queryable. Local events and older callers reach this fallback with no snapshot,
     // in which case the locked current room state is the state before the event.
-    match get_pdu_before_frame_id(&new_pdu.event_id).await {
-        Ok(_) => {}
-        Err(e) if e.is_not_found() => {
-            set_event_state_before(&new_pdu.event_id, &new_pdu.room_id, state_before).await?;
-        }
-        Err(e) => return Err(e),
+    if frame_if_present(get_pdu_before_frame_id(&new_pdu.event_id).await)?.is_none() {
+        set_event_state_before(&new_pdu.event_id, &new_pdu.room_id, state_before).await?;
     }
 
     if let Some(state_key) = &new_pdu.state_key {
@@ -1355,17 +1351,15 @@ pub async fn save_state(
     room_id: &RoomId,
     new_compressed_events: Arc<CompressedState>,
 ) -> AppResult<DeltaInfo> {
-    let prev_frame_id = get_room_frame_id(room_id, None).await.ok();
+    let prev_frame_id = frame_if_present(get_room_frame_id(room_id, None).await)?;
 
     let hash_data = utils::hash_keys(new_compressed_events.iter().map(|bytes| &bytes[..]));
 
-    let (new_frame_id, frame_existed) =
-        if let Ok(frame_id) = get_frame_id(room_id, &hash_data).await {
-            (frame_id, true)
-        } else {
-            let frame_id = ensure_frame(room_id, hash_data).await?;
-            (frame_id, false)
-        };
+    let existing = frame_if_present(get_frame_id(room_id, &hash_data).await)?;
+    let new_frame_id = match existing {
+        Some(frame_id) => frame_id,
+        None => ensure_frame(room_id, hash_data).await?,
+    };
 
     if Some(new_frame_id) == prev_frame_id {
         return Ok(DeltaInfo {
@@ -1414,7 +1408,7 @@ pub async fn save_state(
         (new_compressed_events, Arc::new(CompressedState::new()))
     };
 
-    if !frame_existed {
+    if existing.is_none() {
         calc_and_save_state_delta(
             room_id,
             new_frame_id,
