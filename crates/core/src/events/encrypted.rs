@@ -2,6 +2,7 @@
 //!
 //! [MSC3956]: https://github.com/matrix-org/matrix-spec-proposals/pull/3956
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -16,7 +17,8 @@ use crate::macros::EventContent;
 ///
 /// [MSC3956]: https://github.com/matrix-org/matrix-spec-proposals/pull/3956
 /// [`message`]: super::message
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize, EventContent)]
 #[palpo_event(type = "org.matrix.msc1767.encrypted", kind = MessageLike)]
 pub struct EncryptedEventContent {
     /// The encrypted content.
@@ -49,7 +51,8 @@ impl From<EncryptedEventScheme> for EncryptedEventContent {
 }
 
 /// A block for encrypted content.
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct EncryptedContentBlock {
     /// Algorithm-specific fields.
     #[serde(flatten)]

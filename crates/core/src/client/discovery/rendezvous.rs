@@ -2,11 +2,13 @@
 //!
 //! Discover if the rendezvous API is available.
 
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
 /// Request type for the `discover_rendezvous` endpoint.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct DiscoverRendezvousReqBody {}
 
 impl DiscoverRendezvousReqBody {
@@ -17,7 +19,8 @@ impl DiscoverRendezvousReqBody {
 }
 
 /// Response type for the `discover_rendezvous` endpoint.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct DiscoverRendezvousResBody {
     /// Whether the requester is able to use the create session endpoint.
     #[serde(default, skip_serializing_if = "crate::serde::is_default")]

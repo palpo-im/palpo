@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -15,7 +16,8 @@ use crate::{OwnedVoipId, VoipVersionId};
 ///
 /// This event is sent by any party when a stream metadata changes but no
 /// negotiation is required.
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize, EventContent)]
 #[palpo_event(type = "m.call.sdp_stream_metadata_changed", alias = "org.matrix.call.sdp_stream_metadata_changed", kind = MessageLike)]
 pub struct CallSdpStreamMetadataChangedEventContent {
     /// A unique identifier for the call.

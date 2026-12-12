@@ -5,7 +5,8 @@ use crate::{AuthArgs, DepotExt, JsonResult, json_ok, room};
 
 /// `#GET /_matrix/client/v1/rooms/{room_id}/hierarchy`
 /// Paginates over the space tree in a depth-first manner to locate child rooms of a given space.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn get_hierarchy(
     _aa: AuthArgs,
     args: HierarchyReqArgs,

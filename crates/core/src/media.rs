@@ -4,6 +4,7 @@ use std::time::Duration;
 
 pub use content::*;
 use reqwest::Url;
+#[cfg(feature = "openapi")]
 use salvo::oapi::{ToParameters, ToSchema};
 use serde::{Deserialize, Serialize};
 
@@ -13,7 +14,8 @@ use crate::{OwnedMxcUri, OwnedServerName, PrivOwnedStr, ServerName, UnixMillis};
 
 /// The desired resizing method.
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doc/string_enum.md"))]
-#[derive(ToSchema, Default, StringEnum, Clone)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Default, StringEnum, Clone)]
 #[palpo_enum(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ResizeMethod {
@@ -25,7 +27,7 @@ pub enum ResizeMethod {
     Scale,
 
     #[doc(hidden)]
-    #[salvo(schema(value_type = String))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = String)))]
     _Custom(PrivOwnedStr),
 }
 
@@ -58,7 +60,8 @@ pub(crate) fn is_default_download_timeout(timeout: &Duration) -> bool {
 //     }
 // };
 /// Response type for the `create_mxc_uri` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct CreateMxcUriResBody {
     /// The MXC URI for the about to be uploaded content.
     pub content_uri: OwnedMxcUri,
@@ -96,7 +99,8 @@ pub struct CreateMxcUriResBody {
 // };
 
 /// Response type for the `get_media_config` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct ConfigResBody {
     /// Maximum size of upload in bytes.
     #[serde(rename = "m.upload.size")]
@@ -188,37 +192,45 @@ pub fn thumbnail_request(
 }
 
 /// Request type for the `get_content_thumbnail` endpoint.
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct ThumbnailReqArgs {
     /// The server name from the mxc:// URI (the authoritory component).
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub server_name: OwnedServerName,
 
     /// The media ID from the mxc:// URI (the path component).
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub media_id: String,
 
     /// The desired resizing method.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub method: Option<ResizeMethod>,
 
     /// The *desired* width of the thumbnail.
     ///
     /// The actual thumbnail may not match the size specified.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub width: u32,
 
     /// The *desired* height of the thumbnail.
     ///
     /// The actual thumbnail may not match the size specified.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub height: u32,
 
     /// Whether to fetch media deemed remote.
     ///
     /// Used to prevent routing loops. Defaults to `true`.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(
         default = "crate::serde::default_true",
         skip_serializing_if = "crate::serde::is_true"
@@ -230,7 +242,7 @@ pub struct ThumbnailReqArgs {
     /// uploaded.
     ///
     /// The default value is 20 seconds.
-    #[salvo(parameter(parameter_in = Query, value_type = u64))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query, value_type = u64)))]
     #[serde(
         with = "crate::serde::duration::ms",
         default = "crate::client::media::default_download_timeout",
@@ -243,7 +255,7 @@ pub struct ThumbnailReqArgs {
     ///
     /// Unless explicitly set to `true`, the server must return the media
     /// content itself.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(default, skip_serializing_if = "crate::serde::is_default")]
     pub allow_redirect: bool,
 }

@@ -1,3 +1,4 @@
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -15,7 +16,8 @@ use crate::{EventEncryptionAlgorithm, OwnedMxcUri, OwnedRoomAliasId, OwnedRoomId
 /// A chunk of a space hierarchy response, describing one room.
 ///
 /// To create an instance of this type.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct SpaceHierarchyRoomsChunk {
     /// The canonical alias of the room, if any.
     #[serde(
@@ -112,27 +114,34 @@ pub struct SpaceHierarchyRoomsChunk {
 // };
 
 /// Request type for the `hierarchy` endpoint.
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct HierarchyReqArgs {
     /// The room ID of the space to get a hierarchy for.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub room_id: OwnedRoomId,
 
     /// A pagination token from a previous result.
     ///
     /// If specified, `max_depth` and `suggested_only` cannot be changed from
     /// the first request.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub from: Option<String>,
 
     /// The maximum number of rooms to include per response.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub limit: Option<usize>,
 
     /// How far to go into the space.
     ///
     /// When reached, no further child rooms will be returned.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub max_depth: Option<usize>,
 
     /// Whether or not the server should only consider suggested rooms.
@@ -140,13 +149,14 @@ pub struct HierarchyReqArgs {
     /// Suggested rooms are annotated in their `m.space.child` event contents.
     ///
     /// Defaults to `false`.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(default, skip_serializing_if = "crate::serde::is_default")]
     pub suggested_only: bool,
 }
 
 /// Response type for the `hierarchy` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct HierarchyResBody {
     /// A token to supply to from to keep paginating the responses.
     ///

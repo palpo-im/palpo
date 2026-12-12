@@ -4,6 +4,7 @@
 
 use std::borrow::Cow;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize, de};
 use serde_json::Value as JsonValue;
@@ -13,7 +14,8 @@ use crate::macros::EventContent;
 use crate::serde::{Base64, JsonObject};
 
 /// A passphrase from which a key is to be derived.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct PassPhrase {
     /// The algorithm to use to generate the key from the passphrase.
     ///
@@ -58,7 +60,8 @@ fn is_default_bits(val: &u64) -> bool {
 /// The only algorithm currently specified is `m.secret_storage.v1.aes-hmac-sha2`, so this
 /// essentially represents `AesHmacSha2KeyDescription` in the
 /// [spec](https://spec.matrix.org/v1.17/client-server-api/#msecret_storagev1aes-hmac-sha2).
-#[derive(ToSchema, Clone, Debug, Serialize, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, EventContent)]
 #[palpo_event(type = "m.secret_storage.key.*", kind = GlobalAccountData)]
 pub struct SecretStorageKeyEventContent {
     /// The ID of the key.
@@ -94,7 +97,8 @@ impl SecretStorageKeyEventContent {
 }
 
 /// An algorithm and its properties, used to encrypt a secret.
-#[derive(ToSchema, Debug, Clone)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Clone)]
 pub enum SecretStorageEncryptionAlgorithm {
     /// Encrypted using the `m.secret_storage.v1.aes-hmac-sha2` algorithm.
     ///
@@ -140,7 +144,8 @@ impl SecretStorageEncryptionAlgorithm {
 }
 
 /// The key properties for the `m.secret_storage.v1.aes-hmac-sha2` algorithm.
-#[derive(ToSchema, Debug, Clone, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct SecretStorageV1AesHmacSha2Properties {
     /// The 16-byte initialization vector, encoded as base64.
     pub iv: Base64,
@@ -159,7 +164,8 @@ impl SecretStorageV1AesHmacSha2Properties {
 
 /// The payload for a custom secret encryption algorithm.
 #[doc(hidden)]
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct CustomSecretEncryptionAlgorithm {
     /// The encryption algorithm to be used for the key.
     algorithm: String,

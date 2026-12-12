@@ -1,3 +1,4 @@
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -5,7 +6,8 @@ use crate::PrivOwnedStr;
 use crate::serde::StringEnum;
 
 /// The payload for a server notice message.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 #[serde(tag = "msgtype", rename = "m.server_notice")]
 pub struct ServerNoticeMessageEventContent {
     /// A human-readable description of the notice.
@@ -42,7 +44,8 @@ impl ServerNoticeMessageEventContent {
 
 /// Types of server notices.
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doc/string_enum.md"))]
-#[derive(ToSchema, Clone, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, StringEnum)]
 #[non_exhaustive]
 pub enum ServerNoticeType {
     /// The server has exceeded some limit which requires the server
@@ -51,13 +54,14 @@ pub enum ServerNoticeType {
     UsageLimitReached,
 
     #[doc(hidden)]
-    #[salvo(schema(skip))]
+    #[cfg_attr(feature = "openapi", salvo(schema(skip)))]
     _Custom(PrivOwnedStr),
 }
 
 /// Types of usage limits.
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doc/string_enum.md"))]
-#[derive(ToSchema, Clone, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, StringEnum)]
 #[palpo_enum(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum LimitType {
@@ -70,6 +74,6 @@ pub enum LimitType {
     MonthlyActiveUser,
 
     #[doc(hidden)]
-    #[salvo(schema(skip))]
+    #[cfg_attr(feature = "openapi", salvo(schema(skip)))]
     _Custom(PrivOwnedStr),
 }

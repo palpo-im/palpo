@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use diesel::prelude::*;
 use horme::RunQueryDsl;
-use salvo::oapi::extract::*;
+use salvo::extract::*;
 use salvo::prelude::*;
 use serde::Deserialize;
 
@@ -34,17 +34,18 @@ pub fn router() -> Router {
 
 /// Decode ephemeral events independently so one malformed EDU cannot reject the
 /// transaction's persistent events. Keep every raw EDU until the limit is checked.
-#[derive(Deserialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize)]
 struct IncomingTransaction {
     origin: OwnedServerName,
     #[serde(rename = "origin_server_ts")]
     _origin_server_ts: UnixMillis,
     // Match the outgoing request's enabled `unstable-unspecified` compatibility.
     #[serde(default)]
-    #[salvo(schema(value_type = Vec<Object>))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Vec<Object>)))]
     pdus: Vec<Box<RawJsonValue>>,
     #[serde(default)]
-    #[salvo(schema(value_type = Vec<Object>))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Vec<Object>)))]
     edus: Vec<Box<RawJsonValue>>,
 }
 
@@ -85,7 +86,8 @@ fn parse_edus(edus: Vec<Box<RawJsonValue>>) -> impl Iterator<Item = Edu> {
 
 /// #PUT /_matrix/federation/v1/send/{txn_id}
 /// Push EDUs and PDUs to this server.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn send_message(
     depot: &mut Depot,
     _txn_id: PathParam<OwnedTransactionId>,

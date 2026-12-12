@@ -8,6 +8,7 @@
 
 use std::collections::BTreeSet;
 
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -18,7 +19,8 @@ use crate::{MatrixError, MatrixResult};
 pub const MAX_VIAS: usize = 32;
 
 /// JSON request body shared by the client and federation endpoints.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct StrippedStateMsc4560ReqBody {
     /// Types to select, across all their state keys. Defaults to no state.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]

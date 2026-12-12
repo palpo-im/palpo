@@ -23,9 +23,8 @@ use crate::core::federation::directory::ServerVersionResBody;
 use crate::{AppError, AppResult, AuthArgs, JsonResult, config, hoops, json_ok};
 
 pub fn router() -> Router {
-    let router = Router::with_path("federation")
+    let router = crate::routing::tagged(Router::with_path("federation"), "federation")
         .hoop(check_federation_enabled)
-        .oapi_tag("federation")
         // Discovery, OpenID tokens and identity-server bind callbacks do not use server
         // authentication.
         .push(Router::with_path("v1/version").get(version))
@@ -90,7 +89,8 @@ async fn check_federation_enabled() -> AppResult<()> {
     }
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn get_versions(_aa: AuthArgs) -> JsonResult<serde_json::Value> {
     json_ok(serde_json::json!({
         "versions": ["v1"]
@@ -98,7 +98,8 @@ async fn get_versions(_aa: AuthArgs) -> JsonResult<serde_json::Value> {
 }
 /// #GET /_matrix/federation/v1/version
 /// Get version information on this server.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn version() -> JsonResult<ServerVersionResBody> {
     json_ok(ServerVersionResBody {
         server: Some(Server {

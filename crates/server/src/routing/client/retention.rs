@@ -7,7 +7,8 @@ pub(super) fn router() -> Router {
     Router::with_path("org.matrix.msc1763/retention/configuration").get(configuration)
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn configuration(
     _aa: AuthArgs,
     depot: &mut Depot,

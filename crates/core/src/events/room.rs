@@ -7,6 +7,7 @@ use std::fmt;
 use std::ops::Deref;
 
 use as_variant::as_variant;
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize, de};
 
@@ -42,7 +43,8 @@ pub mod tombstone;
 pub mod topic;
 
 /// The source of a media file.
-#[derive(ToSchema, Clone, Debug, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize)]
 #[allow(clippy::exhaustive_enums)]
 pub enum MediaSource {
     /// The MXC URI to the unencrypted media file.
@@ -85,7 +87,8 @@ impl<'de> Deserialize<'de> for MediaSource {
 }
 
 /// Metadata about an image.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct ImageInfo {
     /// The height of the image in pixels.
     #[serde(rename = "h", skip_serializing_if = "Option::is_none")]
@@ -146,7 +149,8 @@ impl ImageInfo {
 }
 
 /// Metadata about a thumbnail.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct ThumbnailInfo {
     /// The height of the thumbnail in pixels.
     #[serde(rename = "h", skip_serializing_if = "Option::is_none")]
@@ -173,7 +177,8 @@ impl ThumbnailInfo {
 }
 
 /// A file sent to a room with end-to-end encryption enabled.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct EncryptedFile {
     /// The URL to the file.
     pub url: OwnedMxcUri,
@@ -196,7 +201,8 @@ impl EncryptedFile {
 }
 
 /// Information about the encryption of a file.
-#[derive(ToSchema, Debug, Clone, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Clone, Serialize)]
 #[serde(tag = "v", rename_all = "lowercase")]
 pub enum EncryptedFileInfo {
     /// Information about a file encrypted using version 2 of the attachment encryption protocol.
@@ -256,7 +262,8 @@ impl From<V2EncryptedFileInfo> for EncryptedFileInfo {
 }
 
 /// A file encrypted with the AES-CTR algorithm with a 256-bit key.
-#[derive(ToSchema, Clone)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone)]
 pub struct V2EncryptedFileInfo {
     /// The 256-bit key used to encrypt or decrypt the file.
     pub k: Base64<UrlSafe, [u8; 32]>,
@@ -287,7 +294,8 @@ impl fmt::Debug for V2EncryptedFileInfo {
 
 /// Information about a file encrypted using a custom version of the attachment encryption protocol.
 #[doc(hidden)]
-#[derive(ToSchema, Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CustomEncryptedFileInfo {
     /// The version of the protocol.
     v: String,
@@ -357,6 +365,7 @@ impl IntoIterator for EncryptedFileHashes {
     }
 }
 
+#[cfg(feature = "openapi")]
 impl ToSchema for EncryptedFileHashes {
     fn to_schema(
         components: &mut salvo::oapi::Components,
@@ -366,7 +375,8 @@ impl ToSchema for EncryptedFileHashes {
 }
 
 /// An algorithm used to generate the hash of an [`EncryptedFile`].
-#[derive(ToSchema, Clone, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, StringEnum)]
 #[palpo_enum(rename_all = "lowercase")]
 pub enum EncryptedFileHashAlgorithm {
     /// The SHA-256 algorithm.
@@ -377,7 +387,8 @@ pub enum EncryptedFileHashAlgorithm {
 }
 
 /// The hash of an encrypted file's ciphertext.
-#[derive(ToSchema, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug)]
 pub enum EncryptedFileHash {
     /// A hash computed with the SHA-256 algorithm.
     Sha256(Base64<Standard, [u8; 32]>),
@@ -414,7 +425,8 @@ impl EncryptedFileHash {
 
 /// A hash computed with a custom algorithm.
 #[doc(hidden)]
-#[derive(ToSchema, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug)]
 pub struct CustomEncryptedFileHash {
     /// The algorithm that was used to generate the hash.
     algorithm: String,

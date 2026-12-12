@@ -140,7 +140,8 @@ async fn messages_state_until_sn(user_id: &UserId, room_id: &RoomId) -> AppResul
 
 /// #GET /_matrix/client/r0/rooms/{room_id}/messages
 /// Allows paginating through room history.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn get_messages(
     _aa: AuthArgs,
     args: MessagesReqArgs,
@@ -375,7 +376,8 @@ pub(super) async fn get_messages(
 /// - Is a NOOP if the txn id was already used before and returns the same event id again
 /// - The only requirement for the content is that it has to be valid json
 /// - Tries to send the event into the room, auth rules will determine if it is allowed
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn send_message(
     _aa: AuthArgs,
     args: CreateMessageWithTxnReqArgs,
@@ -423,7 +425,8 @@ pub(super) async fn send_message(
 /// - Is a NOOP if the txn id was already used before and returns the same event id again
 /// - The only requirement for the content is that it has to be valid json
 /// - Tries to send the event into the room, auth rules will determine if it is allowed
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn post_message(
     _aa: AuthArgs,
     args: CreateMessageReqArgs,

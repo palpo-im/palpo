@@ -19,7 +19,8 @@ use crate::{authentication::TokenType, OwnedServerName, OwnedUserId};
 // };
 
 /// Response type for the `get_account_information` endpoint.
-#[derive(ToSchema,Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct AccountInfoResBody {
     /// The user ID which registered the token.
     pub user_id: OwnedUserId,
@@ -50,7 +51,8 @@ impl AccountInfoResBody {
 
 /// Request type for the `register_account` endpoint.
 
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct RegisterAccountReqBody {
     /// An access token the consumer may use to verify the identity of the person who generated
     /// the token.
@@ -72,7 +74,8 @@ pub struct RegisterAccountReqBody {
 }
 
 /// Response type for the `register_account` endpoint.
-#[derive(ToSchema,Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct RegisterAccountResBody {
     /// An opaque string representing the token to authenticate future requests to the identity
     /// server with.

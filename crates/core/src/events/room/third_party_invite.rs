@@ -1,6 +1,7 @@
 //! Types for the [`m.room.third_party_invite`] event.
 //!
 //! [`m.room.third_party_invite`]: https://spec.matrix.org/latest/client-server-api/#mroomthird_party_invite
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -17,7 +18,8 @@ use crate::third_party_invite::IdentityServerBase64PublicKey;
 /// to invite. This event contains a token and a public key whose private key
 /// must be used to sign the token. Any user who can present that signature may
 /// use this invitation to join the target room.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug, EventContent)]
 #[palpo_event(type = "m.room.third_party_invite", kind = State, state_key_type = String)]
 pub struct RoomThirdPartyInviteEventContent {
     /// A user-readable string which represents the user who has been invited.
@@ -55,7 +57,8 @@ impl RoomThirdPartyInviteEventContent {
 }
 
 /// A public key for signing a third party invite token.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct PublicKey {
     /// An optional URL which can be fetched to validate whether the key has
     /// been revoked.

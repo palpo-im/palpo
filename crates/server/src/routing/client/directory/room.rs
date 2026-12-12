@@ -1,6 +1,6 @@
 use diesel::prelude::*;
 use horme::RunQueryDsl;
-use salvo::oapi::extract::{JsonBody, PathParam};
+use salvo::extract::{JsonBody, PathParam};
 use salvo::prelude::*;
 
 use crate::core::client::directory::{SetRoomVisibilityReqBody, VisibilityResBody};
@@ -18,7 +18,8 @@ use crate::{
 
 /// #GET /_matrix/client/r0/directory/list/room/{room_id}
 /// Gets the visibility of a given room in the room directory.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn get_visibility(
     _aa: AuthArgs,
     room_id: PathParam<OwnedRoomId>,
@@ -37,7 +38,8 @@ pub(super) async fn get_visibility(
 }
 /// #PUT /_matrix/client/r0/directory/list/room/{room_id}
 /// Sets the visibility of a given room in the room directory.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn set_visibility(
     _aa: AuthArgs,
     room_id: PathParam<OwnedRoomId>,
@@ -75,7 +77,8 @@ pub(super) async fn set_visibility(
     empty_ok()
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn set_visibility_with_network_id(_aa: AuthArgs) -> EmptyResult {
     Err(MatrixError::unrecognized(
         "Appservice network room directory visibility is not implemented.",

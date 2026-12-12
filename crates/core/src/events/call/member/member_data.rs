@@ -5,6 +5,7 @@
 use std::time::Duration;
 
 use as_variant::as_variant;
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -144,7 +145,8 @@ impl MembershipData<'_> {
 /// A membership describes one of the sessions this user currently partakes.
 ///
 /// The application defines the type of the session.
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct LegacyMembershipData {
     /// The type of the MatrixRTC session the membership belongs to.
     ///
@@ -163,7 +165,7 @@ pub struct LegacyMembershipData {
     /// The time a member has joined is defined as:
     /// `MIN(content.created_ts, event.origin_server_ts)`
     #[serde(with = "crate::serde::duration::ms")]
-    #[salvo(schema(value_type = u64))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = u64)))]
     pub expires: Duration,
 
     /// Stores a copy of the `origin_server_ts` of the initial session event.
@@ -186,7 +188,8 @@ pub struct LegacyMembershipData {
 }
 
 /// Stores all the information for a MatrixRTC membership. (one for each device)
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct SessionMembershipData {
     /// The type of the MatrixRTC session the membership belongs to.
     ///
@@ -219,7 +222,7 @@ pub struct SessionMembershipData {
     /// The time a member has joined is defined as:
     /// `MIN(content.created_ts, event.origin_server_ts)`
     #[serde(with = "crate::serde::duration::ms")]
-    #[salvo(schema(value_type = u64))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = u64)))]
     pub expires: Duration,
 }
 
@@ -228,7 +231,8 @@ pub struct SessionMembershipData {
 /// This is not the application/client used by the user but the
 /// type of matrixRTC session e.g. calling (`m.call`), third-room, whiteboard
 /// could be possible applications.
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "application")]
 pub enum Application {
     /// The rtc application (session type) for VoIP call.
@@ -237,7 +241,8 @@ pub enum Application {
 }
 
 /// Call specific parameters membership parameters.
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct CallApplicationContent {
     /// An identifier for calls.
     ///
@@ -267,7 +272,8 @@ impl CallApplicationContent {
 
 /// The call scope defines different call ownership models.
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doc/string_enum.md"))]
-#[derive(ToSchema, Clone, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, StringEnum)]
 #[palpo_enum(rename_all(prefix = "m.", rule = "snake_case"))]
 pub enum CallScope {
     /// A call which every user of a room can join and create.

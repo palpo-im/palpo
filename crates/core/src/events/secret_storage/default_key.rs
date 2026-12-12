@@ -2,13 +2,15 @@
 //!
 //! [`m.secret_storage.default_key`]: https://spec.matrix.org/latest/client-server-api/#key-storage
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::macros::EventContent;
 
 /// The payload for `DefaultKeyEvent`.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug, EventContent)]
 #[palpo_event(type = "m.secret_storage.default_key", kind = GlobalAccountData)]
 pub struct SecretStorageDefaultKeyEventContent {
     /// The ID of the default key.

@@ -7,6 +7,7 @@ use std::error::Error;
 use std::fmt;
 use std::str::FromStr;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -20,7 +21,8 @@ pub type Tags = BTreeMap<TagName, TagInfo>;
 /// The content of an `m.tag` event.
 ///
 /// Informs the client of tags on a room.
-#[derive(ToSchema, Default, Deserialize, Serialize, Clone, Debug, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Default, Deserialize, Serialize, Clone, Debug, EventContent)]
 #[palpo_event(type = "m.tag", kind = RoomAccountData)]
 pub struct TagEventContent {
     /// A map of tag names to tag info.
@@ -41,7 +43,8 @@ impl From<Tags> for TagEventContent {
 }
 
 /// A user-defined tag name.
-#[derive(ToSchema, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct UserTagName {
     name: String,
 }
@@ -79,7 +82,8 @@ impl fmt::Display for InvalidUserTagName {
 impl Error for InvalidUserTagName {}
 
 /// The name of a tag.
-#[derive(ToSchema, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TagName {
     /// `m.favourite`: The user's favorite rooms.
     ///
@@ -172,7 +176,8 @@ impl Serialize for TagName {
 }
 
 /// Information about a tag.
-#[derive(ToSchema, Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct TagInfo {
     /// Value to use for lexicographically ordering rooms with this tag.
     ///

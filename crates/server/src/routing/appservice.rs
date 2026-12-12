@@ -4,7 +4,7 @@
 mod third_party;
 mod transaction;
 
-use salvo::oapi::extract::*;
+use salvo::extract::*;
 use salvo::prelude::*;
 use subtle::ConstantTimeEq;
 
@@ -12,7 +12,7 @@ use crate::core::appservice::ping::SendPingReqBody;
 use crate::{AuthArgs, EmptyResult, MatrixError, appservice, empty_ok};
 
 pub fn router() -> Router {
-    Router::with_path("app").oapi_tag("appservice").push(
+    crate::routing::tagged(Router::with_path("app"), "appservice").push(
         Router::with_path("v1")
             .push(Router::with_path("ping").post(ping))
             .push(Router::with_path("rooms/{room_alias}").get(query_rooms))
@@ -40,7 +40,8 @@ async fn verify_hs_token(aa: &AuthArgs) -> Result<(), crate::AppError> {
 /// # `POST /_matrix/app/v1/ping`
 ///
 /// Ping the application service to check it is alive.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn ping(aa: AuthArgs, body: JsonBody<SendPingReqBody>) -> EmptyResult {
     verify_hs_token(&aa).await?;
     let body = body.into_inner();
@@ -55,7 +56,8 @@ async fn ping(aa: AuthArgs, body: JsonBody<SendPingReqBody>) -> EmptyResult {
 ///
 /// Query the existence of a room alias on the application service.
 /// Returns 200 if the alias is known, 404 otherwise.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn query_rooms(aa: AuthArgs, room_alias: PathParam<String>) -> EmptyResult {
     verify_hs_token(&aa).await?;
 
@@ -79,7 +81,8 @@ async fn query_rooms(aa: AuthArgs, room_alias: PathParam<String>) -> EmptyResult
 ///
 /// Query the existence of a user ID on the application service.
 /// Returns 200 if the user is known, 404 otherwise.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn query_users(aa: AuthArgs, user_id: PathParam<String>) -> EmptyResult {
     verify_hs_token(&aa).await?;
 

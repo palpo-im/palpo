@@ -23,7 +23,8 @@ pub use self::auth_params::*;
 
 /// The type of an authentication stage.
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doc/string_enum.md"))]
-#[derive(salvo::oapi::ToSchema, Clone, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(salvo::oapi::ToSchema))]
+#[derive(Clone, StringEnum)]
 #[non_exhaustive]
 pub enum AuthType {
     /// Password-based authentication (`m.login.password`).

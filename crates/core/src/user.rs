@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::{ToParameters, ToSchema};
 use serde::{Deserialize, Serialize};
 
@@ -8,58 +9,91 @@ pub use crate::profile::ProfileFieldName as ProfileField;
 use crate::serde::JsonValue;
 use crate::{OwnedMxcUri, OwnedRoomId, OwnedUserId};
 
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct UserRoomReqArgs {
     /// The user whose tags will be retrieved.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub user_id: OwnedUserId,
 
     /// The room from which tags will be retrieved.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub room_id: OwnedRoomId,
 }
 
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct UserEventTypeReqArgs {
     /// The ID of the user to set account_data for.
     ///
     /// The access token must be authorized to make requests for this user ID.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub user_id: OwnedUserId,
 
     /// The event type of the account_data to set.
     ///
     /// Custom types should be namespaced to avoid clashes.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub event_type: GlobalAccountDataEventType,
 }
 
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct UserRoomEventTypeReqArgs {
     /// The ID of the user to set account_data for.
     ///
     /// The access token must be authorized to make requests for this user ID.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub user_id: OwnedUserId,
 
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub room_id: OwnedRoomId,
 
     /// The event type of the account_data to set.
     ///
     /// Custom types should be namespaced to avoid clashes.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub event_type: GlobalAccountDataEventType,
 }
 
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct UserFilterReqArgs {
     /// The user ID to download a filter for.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub user_id: OwnedUserId,
 
     /// The ID of the filter to download.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub filter_id: String,
 }
 
@@ -83,7 +117,8 @@ pub struct UserFilterReqArgs {
 // /// Request type for the `get_profile` endpoint.
 
 /// Response type for the `get_profile` endpoint.
-#[derive(ToSchema, Deserialize, Serialize, Default, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Default, Debug)]
 pub struct ProfileResBody {
     /// The user's avatar URL, if set.
     #[serde(
@@ -109,7 +144,7 @@ pub struct ProfileResBody {
 
     /// Additional custom profile fields.
     #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub fields: BTreeMap<String, JsonValue>,
 }
 impl ProfileResBody {

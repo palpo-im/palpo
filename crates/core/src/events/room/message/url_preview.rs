@@ -1,10 +1,12 @@
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::events::room::{EncryptedFile, OwnedMxcUri};
 
 /// The Source of the PreviewImage.
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[allow(clippy::exhaustive_enums)]
 pub enum PreviewImageSource {
     /// Source of the PreviewImage as encrypted file data
@@ -19,7 +21,8 @@ pub enum PreviewImageSource {
 /// Metadata and [`PreviewImageSource`] of an [`UrlPreview`] image.
 ///
 /// Modelled after [OpenGraph Image Properties](https://ogp.me/#structured).
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct PreviewImage {
     /// Source information for the image.
     #[serde(flatten)]
@@ -70,7 +73,8 @@ impl PreviewImage {
 
 /// Preview Information for a URL matched in the message's text, according to
 /// [MSC 4095](https://github.com/matrix-org/matrix-spec-proposals/pull/4095).
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct UrlPreview {
     /// The url this was matching on.
     #[serde(alias = "matrix:matched_url")]

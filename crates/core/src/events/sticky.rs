@@ -4,6 +4,7 @@
 
 use std::fmt::Formatter;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::de::Error;
 use serde::{Deserialize, Serialize};
@@ -11,11 +12,13 @@ use serde::{Deserialize, Serialize};
 /// Sticky duration in milliseconds.
 ///
 /// Valid values are in the integer range 0 through 3,600,000 (one hour).
-#[derive(ToSchema, Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize)]
 pub struct StickyDurationMs(u32);
 
 /// Top-level sticky configuration for an event.
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct StickyObject {
     /// The number of milliseconds for which the event should be sticky.

@@ -340,7 +340,8 @@ impl From<GoogleUserInfoResponse> for OidcUserInfo {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct OidcStatusResponse {
     /// Whether OIDC authentication is enabled
     pub enabled: bool,
@@ -350,7 +351,8 @@ pub struct OidcStatusResponse {
     pub default_provider: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct OidcProviderStatus {
     /// Human-readable display name for this provider
     pub display_name: String,
@@ -358,13 +360,15 @@ pub struct OidcProviderStatus {
     pub issuer: String,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct OidcAuthResponse {
     pub auth_url: String,
     pub state: String,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct OidcLoginResponse {
     pub user_id: String,
     pub access_token: String,
@@ -400,7 +404,8 @@ pub struct OidcLoginResponse {
 /// ## Security Note
 /// This endpoint is public and doesn't require authentication to allow
 /// clients to discover available authentication methods before login.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn oidc_status() -> JsonResult<OidcStatusResponse> {
     let config = config::get();
 
@@ -1254,7 +1259,8 @@ async fn discover_oidc_metadata_with(
 /// - OIDC not enabled in configuration
 /// - Unknown provider specified
 /// - Provider discovery/configuration failures
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn oidc_auth(req: &mut Request, res: &mut Response) -> AppResult<()> {
     // Step 1: Validate OIDC configuration
     let config = config::get();
@@ -1415,7 +1421,8 @@ pub async fn oidc_auth(req: &mut Request, res: &mut Response) -> AppResult<()> {
 /// - Session expired → 401 Unauthorized
 /// - Provider communication failures → 502 Bad Gateway
 /// - User creation failures → 500 Internal Server Error
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn oidc_callback(req: &mut Request, res: &mut Response) -> AppResult<()> {
     // Step 1: Handle OAuth error responses first
     if let Some(error) = req.query::<String>("error") {
@@ -1677,7 +1684,8 @@ fn validate_client_redirect(
 /// - Nonce validation for replay protection
 ///
 /// Currently returns "not implemented" to maintain API contract.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn oidc_login(_depot: &mut Depot) -> JsonResult<OidcLoginResponse> {
     Err(MatrixError::unknown("Direct JWT authentication not yet implemented - use authorization code flow via /oidc/auth").into())
 }

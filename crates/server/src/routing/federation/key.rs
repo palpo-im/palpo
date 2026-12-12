@@ -2,7 +2,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime};
 
-use salvo::oapi::extract::*;
+use salvo::extract::*;
 use salvo::prelude::*;
 
 use crate::core::federation::directory::{
@@ -15,7 +15,7 @@ use crate::core::{OwnedServerName, OwnedServerSigningKeyId, ServerName, UnixMill
 use crate::{AppResult, AuthArgs, JsonResult, config, json_ok};
 
 pub fn router() -> Router {
-    Router::with_path("key").oapi_tag("federation").push(
+    crate::routing::tagged(Router::with_path("key"), "federation").push(
         Router::with_path("v2")
             .push(
                 Router::with_path("query").post(query_keys_batch).push(
@@ -79,7 +79,8 @@ fn sign_server_keys_for_notary(
 ///
 /// Batch query for signing keys of multiple servers.
 /// This server acts as a notary, returning keys it has cached or fetching from origin.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn query_keys_batch(
     _aa: AuthArgs,
     body: JsonBody<RemoteServerKeysBatchReqBody>,
@@ -111,7 +112,8 @@ async fn query_keys_batch(
 ///
 /// Query signing keys for a specific server.
 /// This server acts as a notary, returning keys it has cached or fetching from origin.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn query_keys_from_server(
     _aa: AuthArgs,
     args: RemoteServerKeysReqArgs,
@@ -136,7 +138,8 @@ async fn query_keys_from_server(
 /// - Matrix does not support invalidating public keys, so the key returned by this will be valid
 /// forever.
 // Response type for this endpoint is Json because we need to calculate a signature for the response
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn server_signing_keys(_aa: AuthArgs) -> JsonResult<ServerKeysResBody> {
     let conf = crate::config::get();
     let mut verify_keys: BTreeMap<OwnedServerSigningKeyId, VerifyKey> = BTreeMap::new();

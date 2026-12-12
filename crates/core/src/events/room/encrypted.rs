@@ -5,6 +5,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -21,7 +22,8 @@ mod relation_serde;
 pub mod unstable_state;
 
 /// The content of an `m.room.encrypted` event.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug, EventContent)]
 #[palpo_event(type = "m.room.encrypted", kind = MessageLike)]
 pub struct RoomEncryptedEventContent {
     /// Algorithm-specific fields.
@@ -51,7 +53,8 @@ impl From<EncryptedEventScheme> for RoomEncryptedEventContent {
 }
 
 /// The to-device content of an `m.room.encrypted` event.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug, EventContent)]
 #[palpo_event(type = "m.room.encrypted", kind = ToDevice)]
 pub struct ToDeviceRoomEncryptedEventContent {
     /// Algorithm-specific fields.
@@ -73,7 +76,8 @@ impl From<EncryptedEventScheme> for ToDeviceRoomEncryptedEventContent {
 }
 
 /// The encryption scheme for `RoomEncryptedEventContent`.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 #[serde(tag = "algorithm")]
 pub enum EncryptedEventScheme {
     /// An event encrypted with `m.olm.v1.curve25519-aes-sha2`.
@@ -88,7 +92,8 @@ pub enum EncryptedEventScheme {
 /// Relationship information about an encrypted event.
 ///
 /// Outside of the encrypted payload to support server aggregation.
-#[derive(ToSchema, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug)]
 #[allow(clippy::manual_non_exhaustive)]
 pub enum Relation {
     /// An `m.in_reply_to` relation indicating that the event is a reply to
@@ -111,7 +116,7 @@ pub enum Relation {
     Thread(Thread),
 
     #[doc(hidden)]
-    #[salvo(schema(value_type = Object))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object)))]
     _Custom(CustomRelation),
 }
 
@@ -149,10 +154,7 @@ impl Relation {
     }
 }
 
-impl<C> From<message::Relation<C>> for Relation
-where
-    C: ToSchema,
-{
+impl<C> From<message::Relation<C>> for Relation {
     fn from(rel: message::Relation<C>) -> Self {
         match rel {
             message::Relation::Reply { in_reply_to } => Self::Reply { in_reply_to },
@@ -176,7 +178,8 @@ where
 /// content of an `m.room.encrypted` events.
 ///
 /// [replaces another event]: https://spec.matrix.org/latest/client-server-api/#event-replacements
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct Replacement {
     /// The ID of the event being replaced.
     pub event_id: OwnedEventId,
@@ -191,7 +194,8 @@ impl Replacement {
 
 /// The content of an `m.room.encrypted` event using the
 /// `m.olm.v1.curve25519-aes-sha2` algorithm.
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OlmV1Curve25519AesSha2Content {
     /// A map from the recipient Curve25519 identity key to ciphertext
     /// information.
@@ -216,7 +220,8 @@ impl OlmV1Curve25519AesSha2Content {
 ///
 /// Used for messages encrypted with the `m.olm.v1.curve25519-aes-sha2`
 /// algorithm.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct CiphertextInfo {
     /// The encrypted payload.
     pub body: String,
@@ -237,7 +242,8 @@ impl CiphertextInfo {
 /// algorithm.
 ///
 /// To create an instance of this type.
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MegolmV1AesSha2Content {
     /// The encrypted content of the event.
     pub ciphertext: String,

@@ -1,6 +1,7 @@
 use palpo_core::serde::CanonicalJsonError;
 use salvo::http::header::{CONTENT_TYPE, HeaderValue};
 use salvo::http::{Response, StatusError};
+#[cfg(feature = "openapi")]
 use salvo::oapi::{
     self, Components, Content, EndpointOutRegister, Operation, RefOr, ToResponse, ToSchema,
 };
@@ -32,6 +33,7 @@ where
         }
     }
 }
+#[cfg(feature = "openapi")]
 impl<C> ToResponse for Cjson<C>
 where
     C: ToSchema,
@@ -44,6 +46,7 @@ where
     }
 }
 
+#[cfg(feature = "openapi")]
 impl<C> EndpointOutRegister for Cjson<C>
 where
     C: ToSchema,

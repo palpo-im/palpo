@@ -7,6 +7,7 @@
 
 use std::time::Duration;
 
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::Serialize;
 
@@ -32,7 +33,8 @@ use crate::authentication::TokenType;
 // }
 
 /// Response type for the `request_openid_token` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct RequstOpenidTokenResBody {
     /// Access token for verifying user's identity.
     pub access_token: String,
@@ -45,7 +47,7 @@ pub struct RequstOpenidTokenResBody {
 
     /// Seconds until token expiration.
     #[serde(with = "crate::serde::duration::secs")]
-    #[salvo(schema(value_type = u64))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = u64)))]
     pub expires_in: Duration,
 }
 impl RequstOpenidTokenResBody {

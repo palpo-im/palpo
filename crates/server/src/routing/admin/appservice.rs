@@ -1,4 +1,4 @@
-use salvo::oapi::extract::*;
+use salvo::extract::*;
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -7,7 +7,8 @@ use crate::{EmptyResult, JsonResult, MatrixError, appservice as svc, empty_ok, j
 
 /// Request/response body mirroring [`Registration`] but deriving `ToSchema`
 /// so it can be used with the OpenAPI-aware extractors.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppserviceRegistrationBody {
     pub id: String,
     #[serde(default)]
@@ -63,7 +64,8 @@ impl AppserviceRegistrationBody {
 }
 
 /// Summary of a registered appservice (without secret tokens).
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct AppserviceSummary {
     pub id: String,
     pub url: Option<String>,
@@ -71,27 +73,31 @@ pub struct AppserviceSummary {
     pub disabled: bool,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct ListAppservicesResponse {
     pub appservices: Vec<AppserviceSummary>,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct AppserviceResponse {
     pub id: String,
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateAppserviceUrlBody {
     pub url: String,
     // Required even when null: omission must never become a blind update.
     #[serde(deserialize_with = "Option::<String>::deserialize")]
-    #[salvo(schema(required))]
+    #[cfg_attr(feature = "openapi", salvo(schema(required)))]
     pub expected_url: Option<String>,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct UpdateAppserviceUrlResponse {
     pub id: String,
     pub url: String,
@@ -119,7 +125,8 @@ pub fn router() -> Router {
 /// expected_url matches a registration which has no callback URL yet.
 /// Stale expectations return 409, including retries with the old URL; callers
 /// must read back the registration before retrying with a new expectation.
-#[endpoint(operation_id = "update_appservice_url")]
+#[cfg_attr(feature = "openapi", endpoint(operation_id = "update_appservice_url"))]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn update_appservice_url(
     id: PathParam<String>,
     body: JsonBody<UpdateAppserviceUrlBody>,
@@ -145,7 +152,8 @@ pub async fn update_appservice_url(
 /// List all registered appservices (including disabled ones).
 ///
 /// GET /_synapse/admin/v1/appservices
-#[endpoint(operation_id = "list_appservices")]
+#[cfg_attr(feature = "openapi", endpoint(operation_id = "list_appservices"))]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn list_appservices() -> JsonResult<ListAppservicesResponse> {
     let rows = svc::list_all_registrations().await?;
     let appservices = rows
@@ -163,7 +171,8 @@ pub async fn list_appservices() -> JsonResult<ListAppservicesResponse> {
 /// Get a single appservice registration by id.
 ///
 /// GET /_synapse/admin/v1/appservices/{id}
-#[endpoint(operation_id = "get_appservice")]
+#[cfg_attr(feature = "openapi", endpoint(operation_id = "get_appservice"))]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn get_appservice(id: PathParam<String>) -> JsonResult<AppserviceRegistrationBody> {
     let id = id.into_inner();
     let registration = svc::get_registration(&id)
@@ -186,7 +195,8 @@ pub async fn get_appservice(id: PathParam<String>) -> JsonResult<AppserviceRegis
 /// POST /_synapse/admin/v1/appservices
 ///
 /// Request body: a full appservice `Registration` object.
-#[endpoint(operation_id = "register_appservice")]
+#[cfg_attr(feature = "openapi", endpoint(operation_id = "register_appservice"))]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn register_appservice(
     body: JsonBody<AppserviceRegistrationBody>,
 ) -> JsonResult<AppserviceResponse> {
@@ -211,7 +221,8 @@ pub async fn register_appservice(
 /// Delete (unregister) an appservice.
 ///
 /// DELETE /_synapse/admin/v1/appservices/{id}
-#[endpoint(operation_id = "delete_appservice")]
+#[cfg_attr(feature = "openapi", endpoint(operation_id = "delete_appservice"))]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn delete_appservice(id: PathParam<String>) -> EmptyResult {
     let id = id.into_inner();
     if svc::get_registration(&id).await?.is_none() {
@@ -225,7 +236,8 @@ pub async fn delete_appservice(id: PathParam<String>) -> EmptyResult {
 /// receive events until re-enabled.
 ///
 /// POST /_synapse/admin/v1/appservices/{id}/disable
-#[endpoint(operation_id = "disable_appservice")]
+#[cfg_attr(feature = "openapi", endpoint(operation_id = "disable_appservice"))]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn disable_appservice(id: PathParam<String>) -> EmptyResult {
     let id = id.into_inner();
     if !svc::set_appservice_disabled(&id, true).await? {
@@ -237,7 +249,8 @@ pub async fn disable_appservice(id: PathParam<String>) -> EmptyResult {
 /// Re-enable a previously disabled appservice.
 ///
 /// POST /_synapse/admin/v1/appservices/{id}/enable
-#[endpoint(operation_id = "enable_appservice")]
+#[cfg_attr(feature = "openapi", endpoint(operation_id = "enable_appservice"))]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn enable_appservice(id: PathParam<String>) -> EmptyResult {
     let id = id.into_inner();
     if !svc::set_appservice_disabled(&id, false).await? {

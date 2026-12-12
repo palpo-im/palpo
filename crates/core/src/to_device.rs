@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 /// [send-to-device]: https://spec.matrix.org/latest/client-server-api/#send-to-device-messaging
 use std::fmt::{Display, Formatter, Result as FmtResult};
 
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::de::{self, Unexpected};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -13,7 +14,8 @@ use crate::serde::RawJson;
 use crate::{OwnedDeviceId, OwnedTransactionId, OwnedUserId};
 
 /// Represents one or all of a user's devices.
-#[derive(ToSchema, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[allow(clippy::exhaustive_enums)]
 pub enum DeviceIdOrAllDevices {
     /// Represents a device Id for one of a user's devices.
@@ -83,7 +85,6 @@ impl<'de> Deserialize<'de> for DeviceIdOrAllDevices {
 /// `/v3/` ([spec])
 ///
 /// [spec]: https://spec.matrix.org/latest/client-server-api/#put_matrixclientv3sendtodeviceeventtypetxnid
-
 // const METADATA: Metadata = metadata! {
 //     method: PUT,
 //     rate_limited: false,
@@ -93,11 +94,17 @@ impl<'de> Deserialize<'de> for DeviceIdOrAllDevices {
 //         1.1 => "/_matrix/client/v3/sendToDevice/:event_type/:txn_id",
 //     }
 // };
-
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct SendEventToDeviceReqArgs {
     /// Type of event being sent to each device.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub event_type: ToDeviceEventType,
 
     /// The transaction ID for this event.
@@ -109,18 +116,20 @@ pub struct SendEventToDeviceReqArgs {
     /// It will be used by the server to ensure idempotency of requests.
     ///
     /// [access token is refreshed]: https://spec.matrix.org/latest/client-server-api/#refreshing-access-tokens
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub txn_id: OwnedTransactionId,
 }
 
 /// Request type for the `send_event_to_device` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct SendEventToDeviceReqBody {
     /// Messages to send.
     ///
     /// Different message events can be sent to different devices in the same
     /// request, but all events within one request must be of the same type.
-    #[salvo(schema(value_type = Object))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object)))]
     pub messages: Messages,
 }
 

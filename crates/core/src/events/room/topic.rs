@@ -2,6 +2,7 @@
 //!
 //! [`m.room.topic`]: https://spec.matrix.org/latest/client-server-api/#mroomtopic
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -13,7 +14,8 @@ use crate::macros::EventContent;
 ///
 /// A topic is a short message detailing what is currently being discussed in
 /// the room.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug, EventContent)]
 #[palpo_event(type = "m.room.topic", kind = State, state_key_type = EmptyStateKey)]
 pub struct RoomTopicEventContent {
     /// The topic as plain text.
@@ -70,7 +72,8 @@ impl RoomTopicEventContent {
 ///
 /// To construct a `TopicContentBlock` with a custom [`TextContentBlock`], convert it with
 /// `TopicContentBlock::from()` / `.into()`.
-#[derive(ToSchema, Clone, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TopicContentBlock {
     /// The text representations of the topic.
     #[serde(rename = "m.text")]

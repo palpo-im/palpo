@@ -1,6 +1,6 @@
 use diesel::prelude::*;
 use horme::RunQueryDsl;
-use salvo::oapi::extract::*;
+use salvo::extract::*;
 use salvo::prelude::*;
 use serde_json::json;
 use serde_json::value::to_raw_value;
@@ -50,7 +50,8 @@ pub fn router_v2() -> Router {
 
 /// #GET /_matrix/federation/v1/make_join/{room_id}/{user_id}
 /// Creates a join template.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn make_join(args: MakeJoinReqArgs, depot: &mut Depot) -> JsonResult<MakeJoinResBody> {
     if !room::room_exists(&args.room_id).await? {
         return Err(MatrixError::not_found("Room is unknown to this server.").into());
@@ -235,7 +236,8 @@ async fn authenticate_invite_event(
     Ok(incoming)
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn invite_user(
     args: RoomEventReqArgs,
     body: JsonBody<InviteUserReqBodyV2>,
@@ -623,7 +625,8 @@ fn stripped_invite_state_event(
 }
 
 /// # `GET /_matrix/federation/v1/make_leave/{roomId}/userId}`
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn make_leave(args: MakeLeaveReqArgs, depot: &mut Depot) -> JsonResult<MakeLeaveResBody> {
     let origin = depot.origin()?;
     if args.user_id.server_name() != origin {
@@ -660,7 +663,8 @@ async fn make_leave(args: MakeLeaveReqArgs, depot: &mut Depot) -> JsonResult<Mak
 
 /// #PUT /_matrix/federation/v2/send_join/{room_id}/{event_id}
 /// Invites a remote user to a room.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn send_join_v2(
     depot: &mut Depot,
     args: RoomEventReqArgs,
@@ -679,7 +683,8 @@ async fn send_join_v2(
 
 /// #PUT /_matrix/federation/v1/send_join/{room_id}/{event_id}
 /// Submits a signed join event.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn send_join_v1(
     depot: &mut Depot,
     args: RoomEventReqArgs,
@@ -695,7 +700,8 @@ async fn send_join_v1(
 /// #PUT /_matrix/federation/v2/send_leave/{roomId}/{eventId}
 ///
 /// Submits a signed leave event.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn send_leave(
     depot: &mut Depot,
     args: SendLeaveReqArgsV2,

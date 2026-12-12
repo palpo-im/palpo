@@ -7,6 +7,7 @@
 //! [spec]: https://spec.matrix.org/latest/client-server-api/#get_matrixclientv1mediaconfig
 
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::{ToParameters, ToSchema};
 use serde::{Deserialize, Serialize};
 
@@ -28,7 +29,8 @@ use crate::auth_scheme::AccessToken;
 // pub struct Request {}
 
 /// Response type for the `get_media_config` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct MediaConfigResBody {
     /// Maximum size of upload in bytes.
     #[serde(rename = "m.upload.size")]

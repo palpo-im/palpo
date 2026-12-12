@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 
 use as_variant::as_variant;
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
@@ -13,7 +14,8 @@ use crate::serde::{JsonObject, JsonValue, RawJsonValue, from_raw_json_value};
 /// matched, and controls how notifications are delivered to the client.
 ///
 /// See [the spec](https://spec.matrix.org/latest/client-server-api/#actions) for details.
-#[derive(ToSchema, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug)]
 pub enum Action {
     /// Causes matching events to generate a notification.
     Notify,
@@ -23,7 +25,7 @@ pub enum Action {
 
     /// An unknown action.
     #[doc(hidden)]
-    #[salvo(schema(skip))]
+    #[cfg_attr(feature = "openapi", salvo(schema(skip)))]
     _Custom(CustomAction),
 }
 
@@ -130,7 +132,8 @@ pub enum CustomActionData {
 }
 
 /// The `set_tweak` action.
-#[derive(ToSchema, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug)]
 pub enum Tweak {
     /// A sound to be played when this notification arrives.
     Sound(SoundTweakValue),
@@ -139,7 +142,7 @@ pub enum Tweak {
     Highlight(HighlightTweakValue),
 
     #[doc(hidden)]
-    #[salvo(schema(skip))]
+    #[cfg_attr(feature = "openapi", salvo(schema(skip)))]
     _Custom(CustomTweak),
 }
 
@@ -268,7 +271,8 @@ impl From<HighlightTweakValue> for Tweak {
 
 /// A sound to play when a notification arrives.
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doc/string_enum.md"))]
-#[derive(ToSchema, Clone, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, StringEnum)]
 #[palpo_enum(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum SoundTweakValue {
@@ -276,7 +280,7 @@ pub enum SoundTweakValue {
     Default,
 
     #[doc(hidden)]
-    #[salvo(schema(skip))]
+    #[cfg_attr(feature = "openapi", salvo(schema(skip)))]
     _Custom(PrivOwnedStr),
 }
 
@@ -285,7 +289,8 @@ pub enum SoundTweakValue {
 /// This will normally take the form of presenting the message in a different color and/or
 /// style. The UI might also be adjusted to draw particular attention to the room in which the
 /// event occurred.
-#[derive(ToSchema, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HighlightTweakValue {
     /// Highlight the message.
     #[default]

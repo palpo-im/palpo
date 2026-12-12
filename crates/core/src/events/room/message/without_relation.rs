@@ -1,3 +1,4 @@
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::Serialize;
 
@@ -9,7 +10,8 @@ use crate::events::Mentions;
 use crate::events::relation::{InReplyTo, Replacement, Thread};
 
 /// Form of [`RoomMessageEventContent`] without relation.
-#[derive(ToSchema, Clone, Debug, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize)]
 pub struct RoomMessageEventContentWithoutRelation {
     /// A key which identifies the type of message being sent.
     ///

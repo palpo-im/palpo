@@ -2,6 +2,7 @@
 //!
 //! [MSC3551]: https://github.com/matrix-org/matrix-spec-proposals/pull/3551
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -19,7 +20,8 @@ use crate::macros::EventContent;
 ///
 /// [MSC3551]: https://github.com/matrix-org/matrix-spec-proposals/pull/3551
 /// [`message`]: super::message
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize, EventContent)]
 #[palpo_event(type = "org.matrix.msc1767.file", kind = MessageLike, without_relation)]
 pub struct FileEventContent {
     /// The text representation of the message.
@@ -124,7 +126,8 @@ impl FileEventContent {
 }
 
 /// A block for file content.
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FileContentBlock {
     /// The URL to the file.
     pub url: OwnedMxcUri,
@@ -180,7 +183,8 @@ impl FileContentBlock {
 
 /// The encryption info of a file sent to a room with end-to-end encryption
 /// enabled.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct EncryptedContent {
     /// Information about the encryption of the file.
     #[serde(flatten)]
@@ -215,7 +219,8 @@ impl From<&EncryptedFile> for EncryptedContent {
 ///
 /// To construct a `CaptionContentBlock` with a custom [`TextContentBlock`],
 /// convert it with `CaptionContentBlock::from()` / `.into()`.
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CaptionContentBlock {
     /// The text message of the caption.
     #[serde(rename = "org.matrix.msc1767.text")]

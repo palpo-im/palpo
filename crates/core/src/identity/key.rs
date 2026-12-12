@@ -25,7 +25,8 @@ use crate::{serde::Base64, OwnedServerSigningKeyId};
 // }
 
 /// Response type for the `check_public_key_validity` endpoint.
-#[derive(ToSchema,Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct ValidityResBody {
     /// Whether the public key is recognised and is currently valid.
     pub valid: bool,
@@ -62,7 +63,8 @@ impl ValidityResBody {
 // }
 
 /// Response type for the `get_public_key` endpoint.
-#[derive(ToSchema,Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct PublicKeyResBody {
     /// Unpadded base64-encoded public key.
     pub public_key: Base64,

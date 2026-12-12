@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -33,7 +34,8 @@ impl<'a> IntoIterator for &'a SignedKeys {
 // };
 
 /// Request type for the `claim_keys` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct ClaimKeysReqBody {
     /// The time (in milliseconds) to wait when downloading keys from remote
     /// servers. 10 seconds is the recommended default.
@@ -42,7 +44,7 @@ pub struct ClaimKeysReqBody {
         default,
         skip_serializing_if = "Option::is_none"
     )]
-    #[salvo(schema(value_type = Option<u64>))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Option<u64>)))]
     pub timeout: Option<Duration>,
 
     /// The keys to be claimed.
@@ -63,13 +65,14 @@ impl ClaimKeysReqBody {
 }
 
 /// Response type for the `claim_keys` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct ClaimKeysResBody {
     /// If any remote homeservers could not be reached, they are recorded here.
     ///
     /// The names of the properties are the names of the unreachable servers.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub failures: BTreeMap<String, JsonValue>,
 
     /// One-time keys for the queried devices.

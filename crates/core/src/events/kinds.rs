@@ -1,17 +1,20 @@
 #![allow(clippy::exhaustive_structs)]
 
 use as_variant::as_variant;
+#[cfg(feature = "openapi")]
 use salvo::oapi::{ComposeSchema, ToSchema};
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize};
 
+#[cfg(feature = "openapi")]
+use super::StateEventContent;
 use super::{
     AnyInitialStateEvent, EmptyStateKey, EphemeralRoomEventContent, EventContentFromType,
     GlobalAccountDataEventContent, MessageLikeEventContent, MessageLikeEventType,
     MessageLikeUnsigned, PossiblyRedactedStateEventContent, RedactContent,
     RedactedMessageLikeEventContent, RedactedStateEventContent, RedactedUnsigned,
-    RedactionDeHelper, RoomAccountDataEventContent, StateEventContent, StateEventType,
-    StaticStateEventContent, ToDeviceEventContent,
+    RedactionDeHelper, RoomAccountDataEventContent, StateEventType, StaticStateEventContent,
+    ToDeviceEventContent,
 };
 use crate::events::receipt::ReceiptEventContent;
 use crate::events::room::member::MembershipState;
@@ -44,7 +47,8 @@ pub enum AnyRawAccountDataEvent {
 }
 
 /// A global account data event.
-#[derive(ToSchema, Clone, Debug, Event)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Event)]
 pub struct GlobalAccountDataEvent<C: GlobalAccountDataEventContent> {
     /// Data specific to the event type.
     pub content: C,
@@ -63,7 +67,8 @@ impl<C: GlobalAccountDataEventContent> Serialize for GlobalAccountDataEvent<C> {
 }
 
 /// A room account data event.
-#[derive(ToSchema, Clone, Debug, Event)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Event)]
 pub struct RoomAccountDataEvent<C: RoomAccountDataEventContent> {
     /// Data specific to the event type.
     pub content: C,
@@ -82,7 +87,8 @@ impl<C: RoomAccountDataEventContent> Serialize for RoomAccountDataEvent<C> {
 }
 
 /// An ephemeral room event.
-#[derive(ToSchema, Clone, Debug, Event)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Event)]
 pub struct EphemeralRoomEvent<C: EphemeralRoomEventContent> {
     /// Data specific to the event type.
     pub content: C,
@@ -105,7 +111,8 @@ impl<C: EphemeralRoomEventContent> Serialize for EphemeralRoomEvent<C> {
 }
 
 /// An ephemeral room event without a `room_id`.
-#[derive(ToSchema, Clone, Debug, Event)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Event)]
 pub struct SyncEphemeralRoomEvent<C: EphemeralRoomEventContent> {
     /// Data specific to the event type.
     pub content: C,
@@ -133,7 +140,8 @@ impl SyncEphemeralRoomEvent<ReceiptEventContent> {
 /// `OriginalMessageLikeEvent` implements the comparison traits using only the
 /// `event_id` field, a sorted list would be sorted lexicographically based on
 /// the event's `EventId`.
-#[derive(ToSchema, Clone, Debug, Event)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Event)]
 pub struct OriginalMessageLikeEvent<C: MessageLikeEventContent> {
     /// Data specific to the event type.
     pub content: C,
@@ -153,7 +161,7 @@ pub struct OriginalMessageLikeEvent<C: MessageLikeEventContent> {
 
     /// Additional key-value pairs not signed by the homeserver.
     /// TODO???
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub unsigned: MessageLikeUnsigned<C>,
 
     /// Delivery-guarantee configuration for a sticky event.
@@ -167,7 +175,8 @@ pub struct OriginalMessageLikeEvent<C: MessageLikeEventContent> {
 /// `OriginalSyncMessageLikeEvent` implements the comparison traits using only
 /// the `event_id` field, a sorted list would be sorted lexicographically based
 /// on the event's `EventId`.
-#[derive(ToSchema, Clone, Debug, Event)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Event)]
 pub struct OriginalSyncMessageLikeEvent<C: MessageLikeEventContent> {
     /// Data specific to the event type.
     pub content: C,
@@ -184,7 +193,7 @@ pub struct OriginalSyncMessageLikeEvent<C: MessageLikeEventContent> {
 
     /// Additional key-value pairs not signed by the homeserver.
     /// TODO???
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub unsigned: MessageLikeUnsigned<C>,
 
     /// Delivery-guarantee configuration for a sticky event.
@@ -207,7 +216,8 @@ where
 /// `RedactedMessageLikeEvent` implements the comparison traits using only the
 /// `event_id` field, a sorted list would be sorted lexicographically based on
 /// the event's `EventId`.
-#[derive(ToSchema, Clone, Debug, Event)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Event)]
 pub struct RedactedMessageLikeEvent<C: RedactedMessageLikeEventContent> {
     /// Data specific to the event type.
     pub content: C,
@@ -227,7 +237,7 @@ pub struct RedactedMessageLikeEvent<C: RedactedMessageLikeEventContent> {
 
     /// Additional key-value pairs not signed by the homeserver.
     /// TODO???
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub unsigned: RedactedUnsigned,
 }
 
@@ -236,7 +246,8 @@ pub struct RedactedMessageLikeEvent<C: RedactedMessageLikeEventContent> {
 /// `RedactedSyncMessageLikeEvent` implements the comparison traits using only
 /// the `event_id` field, a sorted list would be sorted lexicographically based
 /// on the event's `EventId`.
-#[derive(ToSchema, Clone, Debug, Event)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Event)]
 pub struct RedactedSyncMessageLikeEvent<C: RedactedMessageLikeEventContent> {
     /// Data specific to the event type.
     pub content: C,
@@ -253,7 +264,7 @@ pub struct RedactedSyncMessageLikeEvent<C: RedactedMessageLikeEventContent> {
 
     /// Additional key-value pairs not signed by the homeserver.
     /// TODO???
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub unsigned: RedactedUnsigned,
 }
 
@@ -263,10 +274,14 @@ pub struct RedactedSyncMessageLikeEvent<C: RedactedMessageLikeEventContent> {
 /// `event_id` field, a sorted list would be sorted lexicographically based on
 /// the event's `EventId`.
 #[allow(clippy::exhaustive_enums)]
-#[derive(ToSchema, Clone, Debug)]
-#[salvo(schema(
-    bound = "C: ToSchema + ComposeSchema + 'static, C::Redacted: ToSchema + ComposeSchema + 'static"
-))]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug)]
+#[cfg_attr(
+    feature = "openapi",
+    salvo(schema(
+        bound = "C: ToSchema + ComposeSchema + 'static, C::Redacted: ToSchema + ComposeSchema + 'static"
+    ))
+)]
 pub enum MessageLikeEvent<C: MessageLikeEventContent + RedactContent>
 where
     C::Redacted: RedactedMessageLikeEventContent,
@@ -284,10 +299,14 @@ where
 /// `event_id` field, a sorted list would be sorted lexicographically based on
 /// the event's `EventId`.
 #[allow(clippy::exhaustive_enums)]
-#[derive(ToSchema, Clone, Debug)]
-#[salvo(schema(
-    bound = "C: ToSchema + ComposeSchema + 'static, C::Redacted: ToSchema + ComposeSchema + 'static"
-))]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug)]
+#[cfg_attr(
+    feature = "openapi",
+    salvo(schema(
+        bound = "C: ToSchema + ComposeSchema + 'static, C::Redacted: ToSchema + ComposeSchema + 'static"
+    ))
+)]
 pub enum SyncMessageLikeEvent<C: MessageLikeEventContent + RedactContent>
 where
     C::Redacted: RedactedMessageLikeEventContent,
@@ -304,7 +323,8 @@ where
 /// `OriginalStateEvent` implements the comparison traits using only the
 /// `event_id` field, a sorted list would be sorted lexicographically based on
 /// the event's `EventId`.
-#[derive(ToSchema, Clone, Debug, Event)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Event)]
 pub struct OriginalStateEvent<C: StaticStateEventContent> {
     /// Data specific to the event type.
     pub content: C,
@@ -327,11 +347,11 @@ pub struct OriginalStateEvent<C: StaticStateEventContent> {
     ///
     /// This is often an empty string, but some events send a `UserId` to show
     /// which user the event affects.
-    #[salvo(schema(value_type = String))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = String)))]
     pub state_key: C::StateKey,
 
     /// Additional key-value pairs not signed by the homeserver.
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub unsigned: C::Unsigned,
 
     /// Delivery-guarantee configuration for a sticky event.
@@ -345,7 +365,8 @@ pub struct OriginalStateEvent<C: StaticStateEventContent> {
 /// `OriginalSyncStateEvent` implements the comparison traits using only the
 /// `event_id` field, a sorted list would be sorted lexicographically based on
 /// the event's `EventId`.
-#[derive(ToSchema, Clone, Debug, Event)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Event)]
 pub struct OriginalSyncStateEvent<C: StaticStateEventContent> {
     /// Data specific to the event type.
     pub content: C,
@@ -365,11 +386,11 @@ pub struct OriginalSyncStateEvent<C: StaticStateEventContent> {
     ///
     /// This is often an empty string, but some events send a `UserId` to show
     /// which user the event affects.
-    #[salvo(schema(value_type = String))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = String)))]
     pub state_key: C::StateKey,
 
     /// Additional key-value pairs not signed by the homeserver.
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub unsigned: C::Unsigned,
 
     /// Delivery-guarantee configuration for a sticky event.
@@ -380,7 +401,8 @@ pub struct OriginalSyncStateEvent<C: StaticStateEventContent> {
 
 /// A stripped-down state event, used for previews of rooms the user has been
 /// invited to.
-#[derive(ToSchema, Clone, Debug, Event)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Event)]
 pub struct StrippedStateEvent<C: PossiblyRedactedStateEventContent> {
     /// Data specific to the event type.
     pub content: C,
@@ -393,7 +415,7 @@ pub struct StrippedStateEvent<C: PossiblyRedactedStateEventContent> {
     ///
     /// This is often an empty string, but some events send a `UserId` to show
     /// which user the event affects.
-    #[salvo(schema(value_type = String))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = String)))]
     pub state_key: C::StateKey,
 
     /// Timestamp on the originating homeserver when this event was sent.
@@ -405,12 +427,13 @@ pub struct StrippedStateEvent<C: PossiblyRedactedStateEventContent> {
 
     /// Additional key-value pairs not signed by the homeserver.
     #[cfg(feature = "unstable-msc4319")]
-    #[salvo(schema(value_type = Object))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object)))]
     pub unsigned: Option<RawJson<crate::events::StateUnsigned<C>>>,
 }
 
 /// A minimal state event, used for creating a new room.
-#[derive(ToSchema, Clone, Debug, Event)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Event)]
 pub struct InitialStateEvent<C: StaticStateEventContent> {
     /// Data specific to the event type.
     pub content: C,
@@ -422,7 +445,7 @@ pub struct InitialStateEvent<C: StaticStateEventContent> {
     /// which user the event affects.
     ///
     /// Defaults to the empty string.
-    #[salvo(schema(value_type = String))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = String)))]
     pub state_key: C::StateKey,
 }
 
@@ -497,7 +520,8 @@ impl<C: StaticStateEventContent> Serialize for InitialStateEvent<C> {
 /// `RedactedStateEvent` implements the comparison traits using only the
 /// `event_id` field, a sorted list would be sorted lexicographically based on
 /// the event's `EventId`.
-#[derive(ToSchema, Clone, Debug, Event)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Event)]
 pub struct RedactedStateEvent<C: RedactedStateEventContent> {
     /// Data specific to the event type.
     pub content: C,
@@ -520,11 +544,11 @@ pub struct RedactedStateEvent<C: RedactedStateEventContent> {
     ///
     /// This is often an empty string, but some events send a `UserId` to show
     /// which user the event affects.
-    #[salvo(schema(value_type = String))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = String)))]
     pub state_key: C::StateKey,
 
     /// Additional key-value pairs not signed by the homeserver.
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub unsigned: RedactedUnsigned,
 }
 
@@ -533,7 +557,8 @@ pub struct RedactedStateEvent<C: RedactedStateEventContent> {
 /// `RedactedSyncStateEvent` implements the comparison traits using only the
 /// `event_id` field, a sorted list would be sorted lexicographically based on
 /// the event's `EventId`.
-#[derive(ToSchema, Clone, Debug, Event)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Event)]
 pub struct RedactedSyncStateEvent<C: RedactedStateEventContent> {
     /// Data specific to the event type.
     pub content: C,
@@ -553,11 +578,11 @@ pub struct RedactedSyncStateEvent<C: RedactedStateEventContent> {
     ///
     /// This is often an empty string, but some events send a `UserId` to show
     /// which user the event affects.
-    #[salvo(schema(value_type = String))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = String)))]
     pub state_key: C::StateKey,
 
     /// Additional key-value pairs not signed by the homeserver.
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub unsigned: RedactedUnsigned,
 }
 
@@ -567,10 +592,14 @@ pub struct RedactedSyncStateEvent<C: RedactedStateEventContent> {
 /// field, a sorted list would be sorted lexicographically based on the event's
 /// `EventId`.
 #[allow(clippy::exhaustive_enums)]
-#[derive(ToSchema, Clone, Debug)]
-#[salvo(schema(
-    bound = "C: ToSchema + ComposeSchema + 'static, C::Redacted: ToSchema + ComposeSchema + 'static, <<C as RedactContent>::Redacted as RedactedStateEventContent>::StateKey: ToSchema + ComposeSchema + 'static, <C as StateEventContent>::StateKey: ToSchema + ComposeSchema + 'static, C::Unsigned: ToSchema + ComposeSchema + 'static"
-))]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug)]
+#[cfg_attr(
+    feature = "openapi",
+    salvo(schema(
+        bound = "C: ToSchema + ComposeSchema + 'static, C::Redacted: ToSchema + ComposeSchema + 'static, <<C as RedactContent>::Redacted as RedactedStateEventContent>::StateKey: ToSchema + ComposeSchema + 'static, <C as StateEventContent>::StateKey: ToSchema + ComposeSchema + 'static, C::Unsigned: ToSchema + ComposeSchema + 'static"
+    ))
+)]
 pub enum StateEvent<C: StaticStateEventContent + RedactContent>
 where
     C::Redacted: RedactedStateEventContent,
@@ -588,10 +617,14 @@ where
 /// field, a sorted list would be sorted lexicographically based on the event's
 /// `EventId`.
 #[allow(clippy::exhaustive_enums)]
-#[derive(ToSchema, Clone, Debug)]
-#[salvo(schema(
-    bound = "C: ToSchema + ComposeSchema + 'static, C::Redacted: ToSchema + ComposeSchema + 'static, <C as StateEventContent>::StateKey: ToSchema + ComposeSchema + 'static, <<C as RedactContent>::Redacted as RedactedStateEventContent>::StateKey: ToSchema + ComposeSchema + 'static, C::Unsigned: ToSchema + ComposeSchema + 'static"
-))]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug)]
+#[cfg_attr(
+    feature = "openapi",
+    salvo(schema(
+        bound = "C: ToSchema + ComposeSchema + 'static, C::Redacted: ToSchema + ComposeSchema + 'static, <C as StateEventContent>::StateKey: ToSchema + ComposeSchema + 'static, <<C as RedactContent>::Redacted as RedactedStateEventContent>::StateKey: ToSchema + ComposeSchema + 'static, C::Unsigned: ToSchema + ComposeSchema + 'static"
+    ))
+)]
 pub enum SyncStateEvent<C: StaticStateEventContent + RedactContent>
 where
     C::Redacted: RedactedStateEventContent,
@@ -604,7 +637,8 @@ where
 }
 
 /// An event sent using send-to-device messaging.
-#[derive(ToSchema, Clone, Debug, Event)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Event)]
 pub struct ToDeviceEvent<C: ToDeviceEventContent> {
     /// Data specific to the event type.
     pub content: C,
@@ -667,10 +701,14 @@ pub struct DecryptedMegolmV1Event<C: MessageLikeEventContent> {
 /// A non-redacted content also contains the `prev_content` from the unsigned
 /// event data.
 #[allow(clippy::exhaustive_enums)]
-#[derive(ToSchema, Clone, Debug)]
-#[salvo(schema(
-    bound = "C: ToSchema + ComposeSchema + 'static, C::PossiblyRedacted: ToSchema + ComposeSchema + 'static, C::Redacted: ToSchema + ComposeSchema + 'static"
-))]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug)]
+#[cfg_attr(
+    feature = "openapi",
+    salvo(schema(
+        bound = "C: ToSchema + ComposeSchema + 'static, C::PossiblyRedacted: ToSchema + ComposeSchema + 'static, C::Redacted: ToSchema + ComposeSchema + 'static"
+    ))
+)]
 pub enum StateEventContentChange<C: StaticStateEventContent + RedactContent> {
     /// Original, unredacted content of the event.
     Original {

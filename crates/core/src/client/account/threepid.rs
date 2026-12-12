@@ -6,6 +6,7 @@
 //!
 //! [spec]: https://spec.matrix.org/latest/client-server-api/#post_matrixclientv3account3pidadd
 
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -19,7 +20,8 @@ use crate::client::uiaa::AuthData;
 use crate::third_party::{Medium, ThirdPartyIdentifier};
 use crate::{OwnedClientSecret, OwnedSessionId};
 
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct ThreepidsResBody {
     /// A list of third party identifiers the homeserver has associated with the
     /// user's account.
@@ -35,7 +37,8 @@ impl ThreepidsResBody {
 }
 
 /// Request type for the `add_3pid` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct AddThreepidReqBody {
     /// Additional information for the User-Interactive Authentication API.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -49,7 +52,8 @@ pub struct AddThreepidReqBody {
 }
 
 /// Request type for the `bind_3pid` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct BindThreepidReqBody {
     /// Client-generated secret string used to protect this session.
     pub client_secret: OwnedClientSecret,
@@ -64,7 +68,8 @@ pub struct BindThreepidReqBody {
 }
 
 /// Request type for the `bind_3pid` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct UnbindThreepidReqBody {
     /// Identity server to unbind from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -77,14 +82,16 @@ pub struct UnbindThreepidReqBody {
     pub address: String,
 }
 
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct UnbindThreepidResBody {
     /// Result of unbind operation.
     pub id_server_unbind_result: ThirdPartyIdRemovalStatus,
 }
 
 /// Request type for the `bind_3pid` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct DeleteThreepidReqBody {
     /// Identity server to delete from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -97,7 +104,8 @@ pub struct DeleteThreepidReqBody {
     pub address: String,
 }
 
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct DeleteThreepidResBody {
     /// Result of unbind operation.
     pub id_server_unbind_result: ThirdPartyIdRemovalStatus,
@@ -129,7 +137,8 @@ impl DeleteThreepidResBody {
 // };
 
 /// Request type for the `request_3pid_management_token_via_email` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct TokenViaEmailReqBody {
     /// Client-generated secret string used to protect this session.
     pub client_secret: OwnedClientSecret,
@@ -147,8 +156,8 @@ pub struct TokenViaEmailReqBody {
 }
 
 /// Response type for the `request_3pid_management_token_via_email` endpoint.
-
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct TokenViaEmailResBody {
     /// The session identifier given by the identity server.
     pub sid: OwnedSessionId,
@@ -182,7 +191,8 @@ pub struct TokenViaEmailResBody {
 // };
 
 /// Request type for the `request_3pid_management_token_via_msisdn` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct TokenViaMsisdnReqBody {
     /// Client-generated secret string used to protect this session.
     pub client_secret: OwnedClientSecret,
@@ -203,8 +213,8 @@ pub struct TokenViaMsisdnReqBody {
 }
 
 /// Response type for the `request_3pid_management_token_via_msisdn` endpoint.
-
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct TokenViaMsisdnResBody {
     /// The session identifier given by the identity server.
     pub sid: OwnedSessionId,

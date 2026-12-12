@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -28,7 +29,8 @@ use crate::{IdParseError, PrivOwnedStr};
 /// For simplicity, version 0 has a string representation, but trying to
 /// construct a `VoipVersionId` from a `"0"` string will not result in the `V0`
 /// variant.
-#[derive(ToSchema, Clone, Debug, PartialEq, Eq, Hash, DisplayAsRefStr)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, DisplayAsRefStr)]
 pub enum VoipVersionId {
     /// A version 0 VoIP call.
     V0,
@@ -37,7 +39,7 @@ pub enum VoipVersionId {
     V1,
 
     #[doc(hidden)]
-    #[salvo(schema(skip))]
+    #[cfg_attr(feature = "openapi", salvo(schema(skip)))]
     _Custom(PrivOwnedStr),
 }
 

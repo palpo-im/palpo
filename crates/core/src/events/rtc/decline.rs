@@ -6,6 +6,7 @@
 //!
 //! [MSC4310]: https://github.com/matrix-org/matrix-spec-proposals/pull/4310
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -13,7 +14,8 @@ use crate::events::relation::Reference;
 use crate::macros::EventContent;
 
 /// The content of an `m.rtc.decline` event.
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize, EventContent)]
 #[palpo_event(type = "org.matrix.msc4310.rtc.decline", alias = "m.rtc.decline", kind = MessageLike)]
 pub struct RtcDeclineEventContent {
     /// The reference to the original call notification message event.

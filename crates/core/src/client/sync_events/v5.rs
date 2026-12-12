@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::de::Error as _;
 use serde::{Deserialize, Serialize};
@@ -72,23 +73,30 @@ pub type TodoRooms = BTreeMap<OwnedRoomId, TodoRoom>;
 // => "/_matrix/client/v5/sync",     }
 // };
 
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct SyncEventsReqArgs {
     /// A point in time to continue a sync from.
     ///
     /// Should be a token from the `pos` field of a previous `/sync`
     /// response.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pos: Option<String>,
 
     /// The maximum time to poll before responding to this request.
-    #[salvo(parameter(parameter_in = Query, value_type = Option<u64>))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query, value_type = Option<u64>)))]
     #[serde(with = "opt_ms", default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<Duration>,
 }
 /// Request type for the `sync` endpoint.
-#[derive(ToSchema, Deserialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Clone, Debug)]
 pub struct SyncEventsReqBody {
     /// Per-device availability for revised social presence.
     #[cfg(feature = "unstable-msc4532")]
@@ -136,7 +144,8 @@ pub struct SyncEventsReqBody {
 }
 
 /// Response type for the `sync` endpoint.
-#[derive(ToSchema, Serialize, Default, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Default, Debug)]
 pub struct SyncEventsResBody {
     /// Matches the `txn_id` sent by the request. Please see
     /// [`Request::txn_id`].
@@ -180,7 +189,8 @@ impl SyncEventsResBody {
     }
 }
 /// Type of operation for sliding window list updates.
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op")]
 pub enum SyncListOp {
     /// Full replacement of rooms in the given range.
@@ -214,7 +224,8 @@ pub enum SyncListOp {
 }
 
 /// A sliding sync response updated list (see [`super::Response::lists`]).
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct SyncList {
     /// The total number of rooms found for this list.
     pub count: usize,
@@ -225,7 +236,8 @@ pub struct SyncList {
 }
 
 /// A sliding sync response updated room (see [`super::Response::rooms`]).
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct SyncRoom {
     /// The name as calculated by the server.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -312,7 +324,8 @@ pub struct SyncRoom {
 /// Filters are considered _sticky_, meaning that the filter only has to be
 /// provided once and their parameters 'sticks' for future requests until a new
 /// filter overwrites them.
-#[derive(ToSchema, Clone, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ReqListFilters {
     /// Whether to return invited Rooms, only joined rooms or both.
     ///
@@ -351,7 +364,8 @@ pub struct ReqListFilters {
 }
 
 /// Sliding Sync Request for each list.
-#[derive(ToSchema, Clone, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ReqList {
     /// The ranges of rooms we're interested in.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -372,7 +386,8 @@ pub struct ReqList {
 }
 
 /// Configuration for requesting room details.
-#[derive(ToSchema, Clone, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RoomDetailsConfig {
     /// Required state for each room returned. An array of event type and state
     /// key tuples.
@@ -387,7 +402,8 @@ pub struct RoomDetailsConfig {
 }
 
 /// Configuration for old rooms to include
-#[derive(ToSchema, Clone, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct IncludeOldRooms {
     /// Required state for each room returned. An array of event type and state
     /// key tuples.
@@ -404,7 +420,8 @@ pub struct IncludeOldRooms {
 
 /// Sliding sync request room subscription (see
 /// [`super::Request::room_subscriptions`]).
-#[derive(ToSchema, Clone, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RoomSubscription {
     /// Required state for each returned room. An array of event type and
     /// state key tuples.
@@ -481,7 +498,8 @@ impl<'de> Deserialize<'de> for ReceiptsRoom {
 }
 
 /// A sliding sync room hero.
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SyncRoomHero {
     /// The user ID of the hero.
     pub user_id: OwnedUserId,
@@ -507,7 +525,8 @@ impl SyncRoomHero {
 }
 
 /// Sliding-Sync extension configuration.
-#[derive(ToSchema, Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct ExtensionsConfig {
     /// Cross-room thread activity for this request.
     #[cfg(feature = "unstable-msc4360")]
@@ -516,7 +535,7 @@ pub struct ExtensionsConfig {
         rename = "io.element.msc4360.threads",
         skip_serializing_if = "crate::client::thread_updates::ThreadsConfig::is_disabled"
     )]
-    #[salvo(schema(value_type = Object))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object)))]
     pub threads: crate::client::thread_updates::ThreadsConfig,
     /// Per-request sticky event delivery (MSC4480); no separate extension cursor.
     #[cfg(feature = "unstable-msc4480")]
@@ -568,7 +587,7 @@ pub struct ExtensionsConfig {
 
     /// Extensions may add further fields to the list.
     #[serde(flatten)]
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     other: BTreeMap<String, serde_json::Value>,
 }
 
@@ -601,7 +620,8 @@ impl ExtensionsConfig {
 }
 
 /// Extensions specific response data.
-#[derive(ToSchema, Clone, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Extensions {
     /// Cross-room thread activity for this request.
     #[cfg(feature = "unstable-msc4360")]
@@ -610,7 +630,7 @@ pub struct Extensions {
         rename = "io.element.msc4360.threads",
         skip_serializing_if = "crate::client::thread_updates::Threads::is_empty"
     )]
-    #[salvo(schema(value_type = Object))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object)))]
     pub threads: crate::client::thread_updates::Threads,
     /// Sticky events not duplicated in the room timeline.
     #[cfg(feature = "unstable-msc4480")]
@@ -720,7 +740,8 @@ impl Extensions {
 
 /// A room selector used by room-scoped extension configuration.
 #[cfg(feature = "unstable-msc4480")]
-#[derive(ToSchema, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct StickyEventsConfig {
     /// Must be enabled on each request; omission disables delivery.
     #[serde(default)]
@@ -744,7 +765,8 @@ impl StickyEventsConfig {
 }
 /// Sticky event response, keyed by room.
 #[cfg(feature = "unstable-msc4480")]
-#[derive(ToSchema, Clone, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct StickyEvents {
     /// Events for selected joined rooms, in delivery order.
     pub rooms: BTreeMap<OwnedRoomId, crate::client::sync_events::v3::Sticky>,
@@ -763,7 +785,8 @@ impl StickyEvents {
     feature = "unstable-msc4559",
     feature = "unstable-msc4480"
 ))]
-#[derive(ToSchema, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ExtensionRoomConfig {
     /// Apply the extension to all global room subscriptions.
     AllSubscribed,
@@ -810,7 +833,8 @@ impl<'de> Deserialize<'de> for ExtensionRoomConfig {
 
 /// Revised presence extension configuration from MSC4559.
 #[cfg(feature = "unstable-msc4559")]
-#[derive(ToSchema, Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct PresenceConfig {
     /// Activate or deactivate the extension.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -835,7 +859,8 @@ impl PresenceConfig {
 
 /// A complete revised presence state sent by MSC4559.
 #[cfg(feature = "unstable-msc4559")]
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PresenceUpdate {
     /// The user's current presence state.
     pub presence: crate::presence::PresenceState,
@@ -846,11 +871,12 @@ pub struct PresenceUpdate {
 
 /// Revised presence extension response data from MSC4559.
 #[cfg(feature = "unstable-msc4559")]
-#[derive(ToSchema, Clone, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Presence {
     /// Complete presence states keyed by user ID.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub user_ids: BTreeMap<OwnedUserId, PresenceUpdate>,
 }
 
@@ -864,7 +890,8 @@ impl Presence {
 
 /// Profile updates extension configuration from MSC4262.
 #[cfg(feature = "unstable-msc4262")]
-#[derive(ToSchema, Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct ProfilesConfig {
     /// Activate or deactivate the extension.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -901,14 +928,15 @@ impl ProfilesConfig {
 ///
 /// According to [MSC4262](https://github.com/matrix-org/matrix-spec-proposals/pull/4262).
 #[cfg(feature = "unstable-msc4262")]
-#[derive(ToSchema, Clone, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Profiles {
     /// Profile updates keyed by user ID.
     ///
     /// A `None` value signals that the syncing user no longer shares a room with that user and
     /// may stop tracking them.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub users: BTreeMap<OwnedUserId, Option<UserProfileUpdate>>,
 }
 
@@ -923,7 +951,8 @@ impl Profiles {
 /// To-device messages extension configuration.
 ///
 /// According to [MSC3885](https://github.com/matrix-org/matrix-spec-proposals/pull/3885).
-#[derive(ToSchema, Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct ToDeviceConfig {
     /// Activate or deactivate this extension. Sticky.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -967,7 +996,8 @@ impl ToDeviceConfig {
 /// To-device messages extension response.
 ///
 /// According to [MSC3885](https://github.com/matrix-org/matrix-spec-proposals/pull/3885).
-#[derive(ToSchema, Clone, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ToDevice {
     /// Fetch the next batch from this entry.
     pub next_batch: String,
@@ -980,7 +1010,8 @@ pub struct ToDevice {
 /// E2ee extension configuration.
 ///
 /// According to [MSC3884](https://github.com/matrix-org/matrix-spec-proposals/pull/3884).
-#[derive(ToSchema, Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct E2eeConfig {
     /// Activate or deactivate this extension. Sticky.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -997,7 +1028,8 @@ impl E2eeConfig {
 /// E2ee extension response data.
 ///
 /// According to [MSC3884](https://github.com/matrix-org/matrix-spec-proposals/pull/3884).
-#[derive(ToSchema, Clone, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct E2ee {
     /// Information on E2ee device updates.
     ///
@@ -1040,7 +1072,8 @@ impl E2ee {
 ///
 /// Not yet part of the spec proposal. Taken from the reference implementation
 /// <https://github.com/matrix-org/sliding-sync/blob/main/sync3/extensions/account_data.go>
-#[derive(ToSchema, Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct AccountDataConfig {
     /// Activate or deactivate this extension. Sticky.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1081,7 +1114,8 @@ impl AccountDataConfig {
 ///
 /// Not yet part of the spec proposal. Taken from the reference implementation
 /// <https://github.com/matrix-org/sliding-sync/blob/main/sync3/extensions/account_data.go>
-#[derive(ToSchema, Clone, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct AccountData {
     /// The global private data created by this user.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1102,7 +1136,8 @@ impl AccountData {
 /// Receipt extension configuration.
 ///
 /// According to [MSC3960](https://github.com/matrix-org/matrix-spec-proposals/pull/3960)
-#[derive(ToSchema, Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct ReceiptsConfig {
     /// Activate or deactivate this extension. Sticky.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1137,7 +1172,8 @@ impl ReceiptsConfig {
 
 /// Single entry for a room-related read receipt configuration in
 /// `ReceiptsConfig`.
-#[derive(ToSchema, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, PartialEq)]
 pub enum RoomReceiptConfig {
     /// Get read receipts for all the subscribed rooms.
     AllSubscribed,
@@ -1174,11 +1210,12 @@ impl<'de> Deserialize<'de> for RoomReceiptConfig {
 /// Receipt extension response data.
 ///
 /// According to [MSC3960](https://github.com/matrix-org/matrix-spec-proposals/pull/3960)
-#[derive(ToSchema, Clone, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Receipts {
     /// The ephemeral receipt room event for each room
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub rooms: BTreeMap<OwnedRoomId, SyncReceiptEvent>,
 }
 
@@ -1193,7 +1230,8 @@ impl Receipts {
 ///
 /// Not yet part of the spec proposal. Taken from the reference implementation
 /// <https://github.com/matrix-org/sliding-sync/blob/main/sync3/extensions/typing.go>
-#[derive(ToSchema, Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct TypingConfig {
     /// Activate or deactivate this extension. Sticky.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1233,11 +1271,12 @@ impl TypingConfig {
 ///
 /// Not yet part of the spec proposal. Taken from the reference implementation
 /// <https://github.com/matrix-org/sliding-sync/blob/main/sync3/extensions/typing.go>
-#[derive(ToSchema, Clone, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Typing {
     /// The ephemeral typing event for each room
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub rooms: BTreeMap<OwnedRoomId, SyncTypingEvent>,
 }
 

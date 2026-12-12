@@ -1,4 +1,4 @@
-use salvo::oapi::extract::*;
+use salvo::extract::*;
 use salvo::prelude::*;
 use subtle::ConstantTimeEq;
 
@@ -16,7 +16,8 @@ pub fn router() -> Router {
 ///
 /// Note: The application service should respond with a `200 OK` status code.
 /// The homeserver will retry the request if it does not receive a `200 OK`.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn send_event(
     aa: AuthArgs,
     txn_id: PathParam<String>,

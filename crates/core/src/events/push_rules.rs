@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -14,7 +15,8 @@ use crate::serde::JsonValue;
 /// The content of an `m.push_rules` event.
 ///
 /// Describes all push rules for a user.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Default, Debug, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Default, Debug, EventContent)]
 #[palpo_event(type = "m.push_rules", kind = GlobalAccountData)]
 pub struct PushRulesEventContent {
     /// The global ruleset.
@@ -22,7 +24,7 @@ pub struct PushRulesEventContent {
 
     /// Fields added by newer Matrix versions or custom extensions.
     #[serde(flatten)]
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub extra: BTreeMap<String, JsonValue>,
 }
 

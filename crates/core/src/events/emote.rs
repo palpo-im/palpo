@@ -2,6 +2,7 @@
 //!
 //! [MSC3954]: https://github.com/matrix-org/matrix-spec-proposals/pull/3954
 
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -20,7 +21,8 @@ use crate::macros::EventContent;
 ///
 /// [MSC3954]: https://github.com/matrix-org/matrix-spec-proposals/pull/3954
 /// [`message`]: super::message
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize, EventContent)]
 #[palpo_event(type = "org.matrix.msc1767.emote", kind = MessageLike, without_relation)]
 pub struct EmoteEventContent {
     /// The message's text content.

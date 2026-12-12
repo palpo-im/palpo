@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::fmt;
 use std::time::Duration;
 
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::de::{self, DeserializeOwned};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -47,14 +48,16 @@ use crate::{OwnedDeviceId, OwnedMxcUri, OwnedUserId, PrivOwnedStr};
 // };
 
 /// Request type for the `refresh` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct RefreshTokenReqBody {
     /// The refresh token.
     pub refresh_token: String,
 }
 
 /// Response type for the `refresh` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 
 pub struct RefreshTokenResBody {
     /// The new access token to use.
@@ -76,7 +79,7 @@ pub struct RefreshTokenResBody {
         default,
         skip_serializing_if = "Option::is_none"
     )]
-    #[salvo(schema(value_type = Option<u64>))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Option<u64>)))]
     pub expires_in_ms: Option<Duration>,
 }
 impl RefreshTokenResBody {
@@ -108,7 +111,8 @@ impl RefreshTokenResBody {
 // };
 
 /// Request type for the `login` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct LoginReqBody {
     /// The authentication mechanism.
     #[serde(flatten)]
@@ -132,7 +136,8 @@ pub struct LoginReqBody {
 }
 
 /// Response type for the `login` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 
 pub struct LoginResBody {
     /// The fully-qualified Matrix ID that has been registered.
@@ -178,7 +183,7 @@ pub struct LoginResBody {
         skip_serializing_if = "Option::is_none",
         rename = "expires_in_ms"
     )]
-    #[salvo(schema(value_type = Option<u64>))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Option<u64>)))]
     pub expires_in: Option<Duration>,
 }
 impl LoginResBody {
@@ -197,7 +202,8 @@ impl LoginResBody {
 }
 
 /// The authentication mechanism.
-#[derive(ToSchema, Clone, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Serialize)]
 #[serde(untagged)]
 pub enum LoginInfo {
     /// An identifier and password are supplied to authenticate.
@@ -285,7 +291,8 @@ impl<'de> Deserialize<'de> for LoginInfo {
 }
 
 /// An identifier and password to supply as authentication.
-#[derive(ToSchema, Clone, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename = "m.login.password")]
 pub struct Password {
     /// Identification information for the user.
@@ -318,7 +325,8 @@ impl fmt::Debug for Password {
 }
 
 /// A token to supply as authentication.
-#[derive(ToSchema, Clone, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename = "m.login.token")]
 pub struct Token {
     /// The token.
@@ -340,7 +348,8 @@ impl fmt::Debug for Token {
 }
 
 /// An identifier to supply for Application Service authentication.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 #[serde(tag = "type", rename = "m.login.application_service")]
 pub struct Appservice {
     /// Identification information for the user.
@@ -355,13 +364,14 @@ impl Appservice {
 }
 
 #[doc(hidden)]
-#[derive(ToSchema, Clone, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Deserialize, Serialize)]
 #[non_exhaustive]
 pub struct CustomLoginInfo {
     #[serde(rename = "type")]
     login_type: String,
     #[serde(flatten)]
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     extra: JsonObject,
 }
 
@@ -378,7 +388,8 @@ impl fmt::Debug for CustomLoginInfo {
 }
 
 /// Client configuration provided by the server.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct DiscoveryInfo {
     /// Information about the homeserver to connect to.
     #[serde(rename = "m.homeserver")]
@@ -404,7 +415,8 @@ impl DiscoveryInfo {
 }
 
 /// Information about the homeserver to connect to.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct HomeServerInfo {
     /// The base URL for the homeserver for client-server connections.
     pub base_url: String,
@@ -418,7 +430,8 @@ impl HomeServerInfo {
 }
 
 /// Information about the identity server to connect to.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct IdentityServerInfo {
     /// The base URL for the identity server for client-server connections.
     pub base_url: String,
@@ -486,7 +499,8 @@ mod discovery_tests {
 // };
 
 /// Response type for the `get_login_types` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct LoginTypesResBody {
     /// The homeserver's supported login types.
     pub flows: Vec<LoginType>,
@@ -500,7 +514,8 @@ impl LoginTypesResBody {
 }
 
 /// An authentication mechanism.
-#[derive(ToSchema, Clone, Debug, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize)]
 #[serde(untagged)]
 pub enum LoginType {
     /// A password is supplied to authenticate.
@@ -592,7 +607,8 @@ impl LoginType {
 }
 
 /// The payload for password login.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(tag = "type", rename = "m.login.password")]
 pub struct PasswordLoginType {}
 
@@ -604,7 +620,8 @@ impl PasswordLoginType {
 }
 
 /// The payload for token-based login.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(tag = "type", rename = "m.login.token")]
 pub struct TokenLoginType {
     /// Whether the homeserver supports the `POST /login/get_token` endpoint.
@@ -622,7 +639,8 @@ impl TokenLoginType {
 }
 
 /// The payload for JWT-based login.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(tag = "type", rename = "org.matrix.login.jwt")]
 pub struct JwtLoginType {}
 
@@ -634,7 +652,8 @@ impl JwtLoginType {
 }
 
 /// The payload for SSO login.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(tag = "type", rename = "m.login.sso")]
 pub struct SsoLoginType {
     /// The identity provider choices.
@@ -654,7 +673,8 @@ impl SsoLoginType {
 }
 
 /// An SSO login identity provider.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct IdentityProvider {
     /// The ID of the provider.
     pub id: String,
@@ -690,7 +710,8 @@ impl IdentityProvider {
 ///
 /// [matrix-spec-proposals]: https://github.com/matrix-org/matrix-spec-proposals/blob/v1.1/informal/idp-brands.md
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doc/string_enum.md"))]
-#[derive(ToSchema, Clone, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, StringEnum)]
 pub enum IdentityProviderBrand {
     /// The [Apple] brand.
     ///
@@ -722,12 +743,13 @@ pub enum IdentityProviderBrand {
 
     /// A custom brand.
     #[doc(hidden)]
-    #[salvo(schema(value_type = String))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = String)))]
     _Custom(PrivOwnedStr),
 }
 
 /// The payload for Application Service login.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(tag = "type", rename = "m.login.application_service")]
 pub struct AppserviceLoginType {}
 
@@ -740,7 +762,8 @@ impl AppserviceLoginType {
 
 /// A custom login payload.
 #[doc(hidden)]
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 #[allow(clippy::exhaustive_structs)]
 pub struct CustomLoginType {
     /// A custom type
@@ -752,7 +775,7 @@ pub struct CustomLoginType {
 
     /// Remaining type content
     #[serde(flatten)]
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub data: JsonObject,
 }
 
@@ -773,8 +796,8 @@ pub struct CustomLoginType {
 // };
 
 /// Request type for the `login` endpoint.
-
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct TokenReqBody {
     /// Additional authentication information for the user-interactive
     /// authentication API.
@@ -783,14 +806,15 @@ pub struct TokenReqBody {
 }
 
 /// Response type for the `login` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct TokenResBody {
     /// The time remaining in milliseconds until the homeserver will no longer
     /// accept the token.
     ///
     /// 2 minutes is recommended as a default.
     #[serde(with = "crate::serde::duration::ms", rename = "expires_in_ms")]
-    #[salvo(schema(value_type = u64))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = u64)))]
     pub expires_in: Duration,
 
     /// The login token for the `m.login.token` login flow.

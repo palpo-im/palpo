@@ -15,6 +15,7 @@
 //! - sender rules
 //! - underride rules
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize, de};
@@ -24,7 +25,8 @@ use crate::push::PushFormat;
 use crate::serde::{JsonObject, JsonValue, RawJsonValue, from_raw_json_value};
 
 /// Information for a pusher using the Push Gateway API.
-#[derive(ToSchema, Serialize, Deserialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct HttpPusherData {
     /// The URL to use to send notifications to.
     ///
@@ -43,7 +45,7 @@ pub struct HttpPusherData {
     /// [sygnal]: https://github.com/matrix-org/sygnal/blob/main/docs/applications.md#ios-applications-beware
     // Not specified, issue: https://github.com/matrix-org/matrix-spec/issues/921
     #[serde(default, skip_serializing_if = "JsonValue::is_null")]
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub default_payload: JsonValue,
 }
 
@@ -59,7 +61,8 @@ impl HttpPusherData {
 }
 
 /// Which kind a pusher is, and the information for that kind.
-#[derive(ToSchema, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum PusherKind {
     /// A pusher that sends HTTP pokes.
@@ -69,7 +72,7 @@ pub enum PusherKind {
     Email(EmailPusherData),
 
     #[doc(hidden)]
-    #[salvo(schema(skip))]
+    #[cfg_attr(feature = "openapi", salvo(schema(skip)))]
     _Custom(CustomPusherData),
 }
 impl PusherKind {
@@ -146,7 +149,8 @@ impl<'de> Deserialize<'de> for PusherKind {
 /// Defines a pusher.
 ///
 /// To create an instance of this type.
-#[derive(ToSchema, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Clone, Debug)]
 pub struct Pusher {
     /// Identifiers for this pusher.
     #[serde(flatten)]
@@ -211,7 +215,8 @@ impl<'de> Deserialize<'de> for Pusher {
 }
 
 /// Strings to uniquely identify a `Pusher`.
-#[derive(ToSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 /// A unique identifier for the pusher.
 pub struct PusherIds {
     /// The maximum allowed length is 512 bytes.
@@ -231,7 +236,8 @@ impl PusherIds {
 }
 
 /// Information for an email pusher.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug, Default)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug, Default)]
 pub struct EmailPusherData;
 
 impl EmailPusherData {
@@ -256,7 +262,8 @@ pub struct CustomPusherData {
 ///
 /// It can be constructed from [`crate::push::HttpPusherData`] with `::from()` /
 /// `.into()`.
-#[derive(ToSchema, Clone, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PusherData {
     /// The format to use when sending notifications to the Push Gateway.
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -7,6 +7,7 @@
 
 use std::time::Duration;
 
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::Serialize;
 
@@ -21,7 +22,8 @@ use serde::Serialize;
 // };
 
 /// Response type for the `turn_server_info` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct TurnServerResBody {
     /// The username to use.
     pub username: String,
@@ -34,7 +36,7 @@ pub struct TurnServerResBody {
 
     /// The time-to-live in seconds.
     #[serde(with = "palpo_core::serde::duration::secs")]
-    #[salvo(schema(value_type = u64))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = u64)))]
     pub ttl: Duration,
 }
 

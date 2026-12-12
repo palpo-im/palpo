@@ -8,7 +8,7 @@
 //! - POST /_synapse/admin/v1/purge_media_cache
 //! - POST /_synapse/admin/v1/media/delete
 
-use salvo::oapi::extract::*;
+use salvo::extract::*;
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -32,12 +32,14 @@ pub fn router() -> Router {
         .push(Router::with_path("v1/purge_media_cache").post(purge_media_cache))
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct MediaInfoResponse {
     pub media_info: MediaInfo,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct MediaInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub media_origin: Option<String>,
@@ -68,13 +70,15 @@ impl From<data::media::DbMetadata> for MediaInfo {
     }
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct RoomMediaResponse {
     pub local: Vec<String>,
     pub remote: Vec<String>,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct UserMediaResponse {
     pub media: Vec<MediaInfo>,
     pub total: i64,
@@ -82,18 +86,26 @@ pub struct UserMediaResponse {
     pub next_token: Option<i64>,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct DeleteMediaResponse {
     pub deleted_media: Vec<String>,
     pub total: i64,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct PurgeMediaCacheResponse {
     pub deleted: i64,
 }
 
-#[derive(Debug, Deserialize, ToParameters)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Debug, Deserialize)]
 pub struct ListUserMediaQuery {
     #[serde(default)]
     pub from: Option<i64>,
@@ -105,7 +117,13 @@ pub struct ListUserMediaQuery {
     pub dir: Option<String>,
 }
 
-#[derive(Debug, Deserialize, ToParameters)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Debug, Deserialize)]
 pub struct DeleteMediaByDateSizeQuery {
     pub before_ts: i64,
     #[serde(default)]
@@ -119,7 +137,8 @@ fn keep_profiles_default() -> bool {
 }
 
 /// GET /_synapse/admin/v1/media/{server_name}/{media_id}
-#[endpoint(operation_id = "get_media_info")]
+#[cfg_attr(feature = "openapi", endpoint(operation_id = "get_media_info"))]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn get_media_info(
     server_name: PathParam<OwnedServerName>,
     media_id: PathParam<String>,
@@ -137,7 +156,8 @@ pub async fn get_media_info(
 }
 
 /// DELETE /_synapse/admin/v1/media/{server_name}/{media_id}
-#[endpoint(operation_id = "delete_media")]
+#[cfg_attr(feature = "openapi", endpoint(operation_id = "delete_media"))]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn delete_media(
     server_name: PathParam<OwnedServerName>,
     media_id: PathParam<String>,
@@ -163,7 +183,11 @@ pub async fn delete_media(
 }
 
 /// POST /_synapse/admin/v1/media/delete
-#[endpoint(operation_id = "delete_media_by_date_size")]
+#[cfg_attr(
+    feature = "openapi",
+    endpoint(operation_id = "delete_media_by_date_size")
+)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn delete_media_by_date_size(
     query: DeleteMediaByDateSizeQuery,
 ) -> JsonResult<DeleteMediaResponse> {
@@ -196,7 +220,8 @@ pub async fn delete_media_by_date_size(
 ///
 /// Room-scoped media indexing is not implemented. Report that explicitly so
 /// administrators cannot confuse unsupported inventory with an empty room.
-#[endpoint(operation_id = "list_media_in_room")]
+#[cfg_attr(feature = "openapi", endpoint(operation_id = "list_media_in_room"))]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub fn list_media_in_room(room_id: PathParam<OwnedRoomId>) -> JsonResult<RoomMediaResponse> {
     let _room_id = room_id.into_inner();
 
@@ -204,7 +229,8 @@ pub fn list_media_in_room(room_id: PathParam<OwnedRoomId>) -> JsonResult<RoomMed
 }
 
 /// GET /_synapse/admin/v1/users/{user_id}/media
-#[endpoint(operation_id = "list_user_media")]
+#[cfg_attr(feature = "openapi", endpoint(operation_id = "list_user_media"))]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn list_user_media(
     user_id: PathParam<OwnedUserId>,
     query: ListUserMediaQuery,
@@ -241,7 +267,8 @@ pub async fn list_user_media(
 }
 
 /// DELETE /_synapse/admin/v1/users/{user_id}/media
-#[endpoint(operation_id = "delete_user_media")]
+#[cfg_attr(feature = "openapi", endpoint(operation_id = "delete_user_media"))]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn delete_user_media(
     user_id: PathParam<OwnedUserId>,
     query: ListUserMediaQuery,
@@ -275,7 +302,8 @@ pub async fn delete_user_media(
 }
 
 /// POST /_synapse/admin/v1/purge_media_cache
-#[endpoint(operation_id = "purge_media_cache")]
+#[cfg_attr(feature = "openapi", endpoint(operation_id = "purge_media_cache"))]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn purge_media_cache(
     before_ts: QueryParam<i64, true>,
 ) -> JsonResult<PurgeMediaCacheResponse> {

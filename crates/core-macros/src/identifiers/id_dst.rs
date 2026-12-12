@@ -657,11 +657,13 @@ impl IdDst {
                 }
             }
 
+            #[cfg(feature = "openapi")]
             impl #impl_generics salvo::oapi::ToSchema for #owned_type {
                 fn to_schema(components: &mut salvo::oapi::Components) -> salvo::oapi::RefOr<salvo::oapi::Schema>{
                     <String>::to_schema(components)
                 }
             }
+            #[cfg(feature = "openapi")]
             impl #impl_generics salvo::oapi::ComposeSchema for #owned_type {
                 fn compose(components: &mut salvo::oapi::Components, _generics: Vec<salvo::oapi::RefOr<salvo::oapi::Schema>>) -> salvo::oapi::RefOr<salvo::oapi::Schema>{
                     <String as salvo::oapi::ToSchema>::to_schema(components)

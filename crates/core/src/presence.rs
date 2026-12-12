@@ -1,6 +1,7 @@
 //! Common types for the [presence module][presence].
 //!
 //! [presence]: https://spec.matrix.org/latest/client-server-api/#presence
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -12,7 +13,8 @@ pub mod revised;
 
 /// A description of a user's connectivity and availability for chat.
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doc/string_enum.md"))]
-#[derive(ToSchema, Clone, Default, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Default, StringEnum)]
 #[palpo_enum(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum PresenceState {
@@ -27,7 +29,7 @@ pub enum PresenceState {
     Unavailable,
 
     #[doc(hidden)]
-    #[salvo(schema(value_type = String))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = String)))]
     _Custom(PrivOwnedStr),
 }
 
@@ -38,8 +40,8 @@ impl Default for &'_ PresenceState {
 }
 
 /// The content for "m.presence" Edu.
-
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct PresenceContent {
     /// A list of presence updates that the receiving server is likely to be
     /// interested in.
@@ -54,8 +56,8 @@ impl PresenceContent {
 }
 
 /// An update to the presence of a user.
-
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct PresenceUpdate {
     /// Extensible status, when supplied by a revised-presence peer.
     #[cfg(feature = "unstable-msc4532")]
@@ -144,7 +146,8 @@ impl PresenceUpdate {
 
 /// Added and removed users in a presence recipient list.
 #[cfg(feature = "unstable-msc4495")]
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct PresenceRecipientListUpdates {
     /// Users added to the recipient list.
     pub add: Vec<OwnedUserId>,

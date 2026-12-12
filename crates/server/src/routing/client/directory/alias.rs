@@ -1,4 +1,4 @@
-use salvo::oapi::extract::{JsonBody, PathParam};
+use salvo::extract::{JsonBody, PathParam};
 use salvo::prelude::*;
 
 use crate::core::client::room::{AliasResBody, SetAliasReqBody};
@@ -10,7 +10,8 @@ use crate::{AuthArgs, EmptyResult, JsonResult, MatrixError, data, empty_ok, json
 /// Resolve an alias locally or over federation.
 ///
 /// - TODO: Suggest more servers to join via
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn get_alias(
     _aa: AuthArgs,
     room_alias: PathParam<OwnedRoomAliasId>,
@@ -34,7 +35,8 @@ pub(super) async fn get_alias(
 
 /// #PUT /_matrix/client/r0/directory/room/{room_alias}
 /// Creates a new room alias on this server.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn upsert_alias(
     _aa: AuthArgs,
     room_alias: PathParam<OwnedRoomAliasId>,
@@ -77,7 +79,8 @@ pub(super) async fn upsert_alias(
 ///
 /// - TODO: additional access control checks
 /// - TODO: Update canonical alias event
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn delete_alias(
     _aa: AuthArgs,
     room_alias: PathParam<OwnedRoomAliasId>,

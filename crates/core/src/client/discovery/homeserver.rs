@@ -7,6 +7,7 @@
 #[cfg(feature = "unstable-msc4143")]
 use std::borrow::Cow;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 #[cfg(feature = "unstable-msc4143")]
 use serde::de::DeserializeOwned;
@@ -30,7 +31,8 @@ use crate::serde::JsonObject;
 // pub struct Request {}
 
 /// Response type for the `client_well_known` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct HomeServerResBody {
     /// Information about the homeserver to connect to.
     #[serde(rename = "m.homeserver")]
@@ -75,7 +77,8 @@ impl HomeServerResBody {
 }
 
 /// Information about a discovered homeserver.
-#[derive(ToSchema, Clone, Debug, Deserialize, Hash, Serialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Hash, Serialize, PartialEq, Eq)]
 pub struct HomeserverInfo {
     /// The base URL for the homeserver for client-server connections.
     pub base_url: String,
@@ -89,7 +92,8 @@ impl HomeserverInfo {
 }
 
 /// Information about a discovered identity server.
-#[derive(ToSchema, Clone, Debug, Deserialize, Hash, Serialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Hash, Serialize, PartialEq, Eq)]
 pub struct IdentityServerInfo {
     /// The base URL for the identity server for client-server connections.
     pub base_url: String,
@@ -104,7 +108,8 @@ impl IdentityServerInfo {
 
 /// Information about a discovered map tile server.
 #[cfg(feature = "unstable-msc3488")]
-#[derive(ToSchema, Clone, Debug, Deserialize, Hash, Serialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Hash, Serialize, PartialEq, Eq)]
 pub struct TileServerInfo {
     /// The URL of a map tile server's `style.json` file.
     ///
@@ -122,7 +127,8 @@ impl TileServerInfo {
 
 /// Information about a specific MatrixRTC focus.
 #[cfg(feature = "unstable-msc4143")]
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "type")]
 pub enum RtcFocusInfo {
     /// A LiveKit RTC focus.
@@ -198,7 +204,8 @@ impl RtcFocusInfo {
 
 /// Information about a LiveKit RTC focus.
 #[cfg(feature = "unstable-msc4143")]
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct LiveKitRtcFocusInfo {
     /// The WebSocket URL of the LiveKit SFU.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -238,7 +245,8 @@ impl LiveKitRtcFocusInfo {
 /// Information about a custom RTC focus type.
 #[doc(hidden)]
 #[cfg(feature = "unstable-msc4143")]
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct CustomRtcFocusInfo {
     /// The type of RTC focus.
     #[serde(rename = "type")]

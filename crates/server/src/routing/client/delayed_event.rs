@@ -1,6 +1,6 @@
 //! Client endpoints for MSC4140 delayed events.
 
-use salvo::oapi::extract::*;
+use salvo::extract::*;
 use salvo::prelude::*;
 
 use crate::core::client::delayed_events::{
@@ -34,7 +34,8 @@ impl ScheduleDelayedEvent {
 }
 
 /// Schedule a delayed message or state event.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 impl ScheduleDelayedEvent {
     async fn handle(
         &self,
@@ -75,7 +76,8 @@ impl ScheduleDelayedEvent {
 ///
 /// Get the details of one of the requesting user's delayed events, whether
 /// still scheduled or already finalized.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn get_delayed_event(
     _aa: AuthArgs,
     delay_id: PathParam<String>,
@@ -89,7 +91,8 @@ async fn get_delayed_event(
 /// `POST /_matrix/client/v1/delayed_events/{delay_id}/{action}`
 ///
 /// Restart, send, or cancel a scheduled delayed event.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn update_delayed_event(
     _aa: AuthArgs,
     args: UpdateDelayedEventReqArgs,

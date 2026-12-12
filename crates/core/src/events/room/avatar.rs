@@ -2,6 +2,7 @@
 //!
 //! [`m.room.avatar`]: https://spec.matrix.org/latest/client-server-api/#mroomavatar
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -15,7 +16,8 @@ use crate::macros::EventContent;
 /// A picture that is associated with the room.
 ///
 /// This can be displayed alongside the room information.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, EventContent)]
 #[palpo_event(type = "m.room.avatar", kind = State, state_key_type = EmptyStateKey)]
 pub struct RoomAvatarEventContent {
     /// Information about the avatar image.
@@ -34,7 +36,8 @@ impl RoomAvatarEventContent {
 }
 
 /// Metadata about an image (specific to avatars).
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct ImageInfo {
     /// The height of the image in pixels.
     #[serde(rename = "h", skip_serializing_if = "Option::is_none")]

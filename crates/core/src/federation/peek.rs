@@ -12,6 +12,7 @@
 //! room (which is a normal federated join).
 
 use reqwest::Url;
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -31,19 +32,27 @@ pub fn peek_request(origin: &str, args: PeekReqArgs) -> SendResult<SendRequest> 
 }
 
 /// Request type for the federated `peek` endpoint.
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct PeekReqArgs {
     /// The room to peek.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub room_id: OwnedRoomId,
 
     /// Maximum number of recent timeline messages to return.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub limit: usize,
 }
 
 /// Response type for the federated `peek` endpoint.
-#[derive(ToSchema, Serialize, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Deserialize, Debug)]
 pub struct PeekResBody {
     /// The version of the room being peeked.
     pub room_version: RoomVersionId,
@@ -53,12 +62,12 @@ pub struct PeekResBody {
     /// canonical alias, encryption, history visibility). Membership, power
     /// levels and arbitrary custom state are deliberately excluded so a peek
     /// never exposes more than the spec's stripped-state preview surface.
-    #[salvo(schema(value_type = Vec<Object>))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Vec<Object>)))]
     pub pdus: Vec<Box<RawJsonValue>>,
 
     /// A page of the most recent timeline events, newest last. Only events that
     /// were world-readable at the point they were sent are included.
-    #[salvo(schema(value_type = Vec<Object>))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Vec<Object>)))]
     pub messages: Vec<Box<RawJsonValue>>,
 }
 
@@ -106,18 +115,26 @@ pub fn peek_cancel_request(
 }
 
 /// Path/query args for the peek subscription endpoints.
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct PeekSubReqArgs {
     /// The room to peek.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub room_id: OwnedRoomId,
 
     /// A peer-chosen opaque id identifying this peek subscription.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub peek_id: String,
 
     /// Room versions the peeking server supports (advisory).
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(default)]
     pub ver: Vec<RoomVersionId>,
 }
@@ -125,21 +142,22 @@ pub struct PeekSubReqArgs {
 /// Response to starting/renewing an ongoing peek. Mirrors a send_join response
 /// (full current state + backing auth chain) so the peeking server can build a
 /// complete local copy of the room, plus a renewal deadline.
-#[derive(ToSchema, Serialize, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Deserialize, Debug)]
 pub struct PeekStartResBody {
     /// The version of the room being peeked.
     pub room_version: RoomVersionId,
 
     /// The full resolved current state of the room.
-    #[salvo(schema(value_type = Vec<Object>))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Vec<Object>)))]
     pub state: Vec<Box<RawJsonValue>>,
 
     /// The auth chain backing `state`, recursively.
-    #[salvo(schema(value_type = Vec<Object>))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Vec<Object>)))]
     pub auth_chain: Vec<Box<RawJsonValue>>,
 
     /// A page of recent timeline events, newest last, to seed the timeline.
-    #[salvo(schema(value_type = Vec<Object>))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Vec<Object>)))]
     pub messages: Vec<Box<RawJsonValue>>,
 
     /// Milliseconds within which the peeking server must renew, else the

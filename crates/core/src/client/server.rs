@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -31,7 +32,8 @@ use crate::{OwnedUserId, UnixMillis};
 // }
 
 /// Response type for the `get_user_info` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct UserInfoResBody {
     /// The Matrix user ID of the user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -43,7 +45,8 @@ pub struct UserInfoResBody {
 }
 
 /// Information about a user's device.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct DeviceInfo {
     /// A list of user sessions on this device.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -58,7 +61,8 @@ impl DeviceInfo {
 }
 
 /// Information about a user session.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct SessionInfo {
     /// A list of connections in this session.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -73,7 +77,8 @@ impl SessionInfo {
 }
 
 /// Information about a connection in a user session.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct ConnectionInfo {
     /// Most recently seen IP address of the session.
     pub ip: Option<String>,

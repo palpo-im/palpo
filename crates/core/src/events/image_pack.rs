@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -17,7 +18,8 @@ use crate::{OwnedMxcUri, OwnedRoomId, PrivOwnedStr};
 ///
 /// The state key is the identifier for the image pack in
 /// [ImagePackRoomsEventContent].
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, EventContent)]
 #[palpo_event(
     type = "m.room.image_pack",
     kind = State,
@@ -52,7 +54,8 @@ impl RoomImagePackEventContent {
 /// but this type remains available so existing stored events can still be read.
 /// `m.image_pack` is accepted on ingress because it was the personal pack's
 /// identifier in an earlier revision of the proposal; it is never serialized.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, EventContent)]
 #[palpo_event(
     type = "im.ponies.user_emotes",
     kind = GlobalAccountData,
@@ -80,7 +83,8 @@ impl AccountImagePackEventContent {
 }
 
 /// An image object in an image pack.
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ImagePackImage {
     /// The MXC URI to the media file.
     pub url: OwnedMxcUri,
@@ -123,7 +127,8 @@ impl ImagePackImage {
 pub type PackImage = ImagePackImage;
 
 /// Metadata about an image pack.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct ImagePackMeta {
     /// A display name for the pack.
     /// This does not have to be unique from other packs in a room.
@@ -169,7 +174,8 @@ pub type PackInfo = ImagePackMeta;
 
 /// The intended usages for an image pack.
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doc/string_enum.md"))]
-#[derive(ToSchema, Clone, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, StringEnum)]
 #[palpo_enum(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum PackUsage {
@@ -184,7 +190,8 @@ pub enum PackUsage {
 }
 
 /// The content of an `m.image_pack.rooms` account data event.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, EventContent)]
 #[palpo_event(
     type = "m.image_pack.rooms",
     kind = GlobalAccountData,
@@ -207,11 +214,12 @@ impl ImagePackRoomsEventContent {
 /// The spec defines no fields yet and reserves this object for future use. Unrecognised
 /// properties are captured so they survive a deserialize/serialize round-trip, as the spec
 /// requires them to be preserved when the event is modified.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct RoomImagePackMeta {
     /// Properties not defined by the current spec version.
     #[serde(flatten)]
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub extra: BTreeMap<String, JsonValue>,
 }
 

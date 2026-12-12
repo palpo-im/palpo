@@ -2,6 +2,7 @@
 //!
 //! [`m.marked_unread`]: https://spec.matrix.org/latest/client-server-api/#unread-markers
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -13,7 +14,8 @@ use crate::macros::EventContent;
 ///
 /// This event appears in the user's room account data for the room the marker
 /// is applicable for.
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize, EventContent)]
 #[palpo_event(type = "m.marked_unread", kind = RoomAccountData)]
 pub struct MarkedUnreadEventContent {
     /// The current unread state.
@@ -37,7 +39,8 @@ impl MarkedUnreadEventContent {
 ///
 /// [`com.famedly.marked_unread`]: https://github.com/matrix-org/matrix-spec-proposals/pull/2867
 #[cfg(feature = "unstable-msc2867")]
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize, EventContent)]
 #[palpo_event(type = "com.famedly.marked_unread", kind = RoomAccountData)]
 #[serde(transparent)]
 pub struct UnstableMarkedUnreadEventContent(pub MarkedUnreadEventContent);

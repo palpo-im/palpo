@@ -18,6 +18,7 @@
 use std::hash::{Hash, Hasher};
 
 use indexmap::Equivalent;
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -31,7 +32,8 @@ use crate::push::{
 /// Only applicable to content rules.
 ///
 /// To create an instance of this type.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct PatternedPushRule {
     /// Actions to determine if and how a notification is delivered for events
     /// matching this rule.
@@ -105,7 +107,8 @@ impl Equivalent<PatternedPushRule> for str {
 }
 
 /// A patterned push rule to update or create.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct NewPatternedPushRule {
     /// The ID of this rule.
     pub rule_id: String,

@@ -2,6 +2,7 @@
 //!
 //! [msc]: https://github.com/matrix-org/matrix-spec-proposals/pull/4362
 use palpo_core_macros::EventContent;
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -9,7 +10,8 @@ use crate::events::room::encrypted::EncryptedEventScheme;
 use crate::events::{PossiblyRedactedStateEventContent, StateEventType, StaticEventContent};
 
 /// The content of an `m.room.encrypted` state event.
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize, EventContent)]
 #[palpo_event(type = "m.room.encrypted", kind = State, state_key_type = String, custom_possibly_redacted)]
 pub struct StateRoomEncryptedEventContent {
     /// Algorithm-specific fields.
@@ -18,7 +20,8 @@ pub struct StateRoomEncryptedEventContent {
 }
 
 /// The possibly redacted form of [`StateRoomEncryptedEventContent`].
-#[derive(ToSchema, Clone, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PossiblyRedactedStateRoomEncryptedEventContent {
     /// Algorithm-specific fields.
     #[serde(flatten, skip_serializing_if = "Option::is_none")]

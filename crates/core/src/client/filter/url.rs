@@ -1,9 +1,11 @@
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::de::{Deserialize, Deserializer};
 use serde::ser::{Serialize, Serializer};
 
 /// Options for filtering based on the presence of a URL.
-#[derive(ToSchema, Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[allow(clippy::exhaustive_enums)]
 pub enum UrlFilter {
     /// Includes only events with a url key in their content.

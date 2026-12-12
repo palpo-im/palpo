@@ -17,7 +17,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 /// Request type for the `accept_terms_of_service` endpoint.
 
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct AcceptTosReqBody {
     /// The URLs the user is accepting in this request.
     ///
@@ -42,7 +43,8 @@ pub struct AcceptTosReqBody {
 // };
 
 /// Response type for the `get_terms_of_service` endpoint.
-#[derive(ToSchema,Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct TosResBody {
     /// The policies the server offers.
     ///

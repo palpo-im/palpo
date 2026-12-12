@@ -5,6 +5,7 @@ use std::ops::Deref;
 use std::time::Duration;
 
 pub use claim_key::*;
+#[cfg(feature = "openapi")]
 use salvo::oapi::{ToParameters, ToSchema};
 use serde::{Deserialize, Serialize};
 
@@ -42,7 +43,8 @@ impl<'a> Iterator for SignedKeysIter<'a> {
 //     }
 // };
 /// Request type for the `get_keys` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct KeysReqBody {
     /// The time (in milliseconds) to wait when downloading keys from remote
     /// servers.
@@ -53,7 +55,7 @@ pub struct KeysReqBody {
         default,
         skip_serializing_if = "Option::is_none"
     )]
-    #[salvo(schema(value_type = Option<u64>))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Option<u64>)))]
     pub timeout: Option<Duration>,
 
     /// The keys to be downloaded.
@@ -63,13 +65,14 @@ pub struct KeysReqBody {
 }
 
 /// Response type for the `get_keys` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct KeysResBody {
     /// If any remote homeservers could not be reached, they are recorded here.
     ///
     /// The names of the properties are the names of the unreachable servers.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub failures: BTreeMap<String, JsonValue>,
 
     /// Information on the queried devices.
@@ -107,7 +110,8 @@ pub struct KeysResBody {
 // };
 
 /// Request type for the `upload_keys` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct UploadKeysReqBody {
     /// Identity keys for the device.
     ///
@@ -125,7 +129,8 @@ pub struct UploadKeysReqBody {
 }
 
 /// Response type for the `upload_keys` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct UploadKeysResBody {
     /// For each key algorithm, the number of unclaimed one-time keys of that
     /// type currently held on the server for this device.
@@ -157,25 +162,32 @@ impl UploadKeysResBody {
 // };
 
 /// Request type for the `get_key_changes` endpoint.
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct KeyChangesReqArgs {
     /// The desired start point of the list.
     ///
     /// Should be the next_batch field from a response to an earlier call to
     /// /sync.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub from: String,
 
     /// The desired end point of the list.
     ///
     /// Should be the next_batch field from a recent call to /sync - typically
     /// the most recent such call.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub to: String,
 }
 
 /// Response type for the `get_key_changes` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct KeyChangesResBody {
     /// The Matrix User IDs of all users who updated their device identity keys.
     pub changed: Vec<OwnedUserId>,
@@ -209,7 +221,8 @@ impl KeyChangesResBody {
 // };
 
 /// Request type for the `upload_signing_keys` endpoint.
-#[derive(ToSchema, Deserialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Clone, Debug)]
 pub struct UploadSigningKeysReqBody {
     /// Additional authentication information for the user-interactive
     /// authentication API.
@@ -258,7 +271,8 @@ pub struct UploadSigningKeysReqBody {
 // };
 
 /// Request type for the `upload_signatures` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct UploadSignaturesReqBody(pub BTreeMap<OwnedUserId, SignedKeys>);
 impl Deref for UploadSignaturesReqBody {
     type Target = BTreeMap<OwnedUserId, SignedKeys>;
@@ -269,7 +283,8 @@ impl Deref for UploadSignaturesReqBody {
 }
 
 /// Response type for the `upload_signatures` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct UploadSignaturesResBody {
     /// Signature processing failures.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -283,7 +298,8 @@ impl UploadSignaturesResBody {
 }
 
 /// A map of key IDs to signed key objects.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(transparent)]
 pub struct SignedKeys(BTreeMap<Box<str>, Box<RawJsonValue>>);
 
@@ -316,7 +332,8 @@ impl SignedKeys {
 }
 
 /// A failure to process a signed key.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct Failure {
     /// Machine-readable error code.
     errcode: FailureErrorCode,
@@ -336,7 +353,8 @@ impl Failure {
 
 /// Error code for signed key processing failures.
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doc/string_enum.md"))]
-#[derive(ToSchema, Clone, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, StringEnum)]
 #[non_exhaustive]
 #[palpo_enum(rename_all(prefix = "M_", rule = "SCREAMING_SNAKE_CASE"))]
 pub enum FailureErrorCode {
@@ -344,6 +362,6 @@ pub enum FailureErrorCode {
     InvalidSignature,
 
     #[doc(hidden)]
-    #[salvo(schema(skip))]
+    #[cfg_attr(feature = "openapi", salvo(schema(skip)))]
     _Custom(PrivOwnedStr),
 }

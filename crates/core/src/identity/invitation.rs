@@ -18,7 +18,8 @@ use crate::{serde::Base64, OwnedUserId, ServerSignatures};
 
 /// Request type for the `sign_invitation_ed25519` endpoint.
 
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct SignInvitationReqBody {
     /// The Matrix user ID of the user accepting the invitation.
     pub mxid: OwnedUserId,
@@ -31,7 +32,8 @@ pub struct SignInvitationReqBody {
 }
 
 /// Response type for the `sign_invitation_ed25519` endpoint.
-#[derive(ToSchema,Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct SignInvitationResBody {
     /// The Matrix user ID of the user accepting the invitation.
     pub mxid: OwnedUserId,
@@ -78,7 +80,8 @@ use serde::{ser::SerializeSeq, Deserialize, Serialize};
 // };
 
 /// Request type for the `store_invitation` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct StoreInvitationReqBody {
     /// The type of the third party identifier for the invited user.
     ///
@@ -134,7 +137,8 @@ pub struct StoreInvitationReqBody {
 }
 
 /// Response type for the `store_invitation` endpoint.
-#[derive(ToSchema,Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct StoreInvitationResBody {
     /// The generated token.
     ///

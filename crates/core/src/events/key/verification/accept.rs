@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
@@ -19,7 +20,8 @@ use crate::serde::Base64;
 /// The content of a to-device `m.key.verification.accept` event.
 ///
 /// Accepts a previously sent `m.key.verification.start` message.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug, EventContent)]
 #[palpo_event(type = "m.key.verification.accept", kind = ToDevice)]
 pub struct ToDeviceKeyVerificationAcceptEventContent {
     /// An opaque identifier for the verification process.
@@ -47,7 +49,8 @@ impl ToDeviceKeyVerificationAcceptEventContent {
 /// The content of an in-room `m.key.verification.accept` event.
 ///
 /// Accepts a previously sent `m.key.verification.start` message.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug, EventContent)]
 #[palpo_event(type = "m.key.verification.accept", kind = MessageLike)]
 pub struct KeyVerificationAcceptEventContent {
     /// The method specific content.
@@ -69,7 +72,8 @@ impl KeyVerificationAcceptEventContent {
 
 /// An enum representing the different method-specific
 /// `m.key.verification.accept` content.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 #[serde(untagged)]
 pub enum AcceptMethod {
     /// The `m.sas.v1` verification method.
@@ -77,7 +81,7 @@ pub enum AcceptMethod {
 
     /// Any unknown accept method.
     #[doc(hidden)]
-    #[salvo(schema(skip))]
+    #[cfg_attr(feature = "openapi", salvo(schema(skip)))]
     _Custom(_CustomContent),
 }
 
@@ -93,7 +97,8 @@ pub struct _CustomContent {
 
 /// The payload of an `m.key.verification.accept` event using the `m.sas.v1`
 /// method.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct SasV1Content {
     /// The key agreement protocol the device is choosing to use, out of the
     /// options in the `m.key.verification.start` message.
@@ -126,7 +131,7 @@ pub struct SasV1Content {
     /// still send a `method` of `m.sas.v1`, which would otherwise be dropped on the way to the
     /// other device and break verification for them.
     #[serde(flatten)]
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub extra: BTreeMap<String, JsonValue>,
 }
 

@@ -5,7 +5,7 @@
 //! - PUT /_synapse/admin/v1/event_reports/{report_id}
 //! - DELETE /_synapse/admin/v1/event_reports/{report_id}
 
-use salvo::oapi::extract::*;
+use salvo::extract::*;
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -23,7 +23,8 @@ pub fn router() -> Router {
         )
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct EventReport {
     pub id: i64,
     pub received_ts: i64,
@@ -51,7 +52,8 @@ impl From<data::room::EventReportInfo> for EventReport {
     }
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct EventReportsResponse {
     pub event_reports: Vec<EventReport>,
     pub total: i64,
@@ -59,7 +61,8 @@ pub struct EventReportsResponse {
     pub next_token: Option<i64>,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct EventReportDetailResponse {
     pub id: i64,
     pub received_ts: i64,
@@ -93,7 +96,13 @@ impl From<data::room::DbEventReport> for EventReportDetailResponse {
     }
 }
 
-#[derive(Debug, Deserialize, ToParameters)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Debug, Deserialize)]
 pub struct ListEventReportsQuery {
     #[serde(default)]
     pub from: Option<i64>,
@@ -107,7 +116,8 @@ pub struct ListEventReportsQuery {
     pub room_id: Option<String>,
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Deserialize)]
 pub struct UpdateEventReportReqBody {
     pub status: String,
 }
@@ -124,7 +134,8 @@ fn normalize_event_report_status(status: &str) -> Option<&'static str> {
 /// GET /_synapse/admin/v1/event_reports
 ///
 /// List all reported events with pagination and filtering
-#[endpoint(operation_id = "list_event_reports")]
+#[cfg_attr(feature = "openapi", endpoint(operation_id = "list_event_reports"))]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn list_event_reports(query: ListEventReportsQuery) -> JsonResult<EventReportsResponse> {
     let from = query.from.unwrap_or(0);
     if from < 0 {
@@ -182,7 +193,8 @@ pub async fn list_event_reports(query: ListEventReportsQuery) -> JsonResult<Even
 /// GET /_synapse/admin/v1/event_reports/{report_id}
 ///
 /// Get details of a specific event report including the event JSON
-#[endpoint(operation_id = "get_event_report")]
+#[cfg_attr(feature = "openapi", endpoint(operation_id = "get_event_report"))]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn get_event_report(report_id: PathParam<i64>) -> JsonResult<EventReportDetailResponse> {
     let report_id = report_id.into_inner();
 
@@ -218,7 +230,11 @@ async fn report_details(
 /// PUT /_synapse/admin/v1/event_reports/{report_id}
 ///
 /// Update the moderation status of an event report
-#[endpoint(operation_id = "update_event_report_status")]
+#[cfg_attr(
+    feature = "openapi",
+    endpoint(operation_id = "update_event_report_status")
+)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn update_event_report_status(
     report_id: PathParam<i64>,
     body: JsonBody<UpdateEventReportReqBody>,
@@ -239,7 +255,8 @@ pub async fn update_event_report_status(
 /// DELETE /_synapse/admin/v1/event_reports/{report_id}
 ///
 /// Delete an event report
-#[endpoint(operation_id = "delete_event_report")]
+#[cfg_attr(feature = "openapi", endpoint(operation_id = "delete_event_report"))]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn delete_event_report(report_id: PathParam<i64>) -> EmptyResult {
     let report_id = report_id.into_inner();
 

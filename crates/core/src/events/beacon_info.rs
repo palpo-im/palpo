@@ -5,6 +5,7 @@
 
 use std::time::{Duration, SystemTime};
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -13,7 +14,8 @@ use crate::macros::EventContent;
 use crate::{OwnedUserId, UnixMillis};
 
 /// The content of a beacon_info state.
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize, EventContent)]
 #[palpo_event(
     type = "org.matrix.msc3672.beacon_info", alias = "m.beacon_info", kind = State, state_key_type = OwnedUserId
 )]
@@ -35,7 +37,7 @@ pub struct BeaconInfoEventContent {
     ///
     /// Meaning that the location will stop being shared at `ts + timeout`.
     #[serde(default, with = "crate::serde::duration::ms")]
-    #[salvo(schema(value_type = u64))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = u64)))]
     pub timeout: Duration,
 
     /// The asset that this message refers to.

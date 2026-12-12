@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -11,7 +12,8 @@ use crate::SigningKeyAlgorithm;
 use crate::serde::Base64;
 
 /// Request type for the `policy_server` endpoint.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct PolicyServerReqBody {}
 
 impl PolicyServerReqBody {
@@ -22,7 +24,8 @@ impl PolicyServerReqBody {
 }
 
 /// Response type for the `policy_server` endpoint.
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct PolicyServerResBody {
     /// Public signing keys for the policy server.
     ///

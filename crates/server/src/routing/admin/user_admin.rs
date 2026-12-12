@@ -14,7 +14,7 @@
 //! - POST /_palpo/admin/v1/users/{user_id}/login_token (Palpo extension, also available under
 //!   /_synapse/admin for existing admin clients)
 
-use salvo::oapi::extract::*;
+use salvo::extract::*;
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -33,7 +33,8 @@ mod list_tests;
 // ============================================================================
 
 /// User info for admin API v2
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct UserInfoV2 {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -63,7 +64,8 @@ pub struct UserInfoV2 {
     pub external_ids: Option<Vec<ExternalIdInfo>>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct ThreepidInfo {
     pub medium: String,
     pub address: String,
@@ -73,7 +75,8 @@ pub struct ThreepidInfo {
     pub validated_at: Option<i64>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct ExternalIdInfo {
     pub auth_provider: String,
     pub external_id: String,
@@ -87,7 +90,8 @@ fn present_profile_string<'de, D: serde::Deserializer<'de>>(
 }
 
 /// Request body for PUT /v2/users/{user_id}
-#[derive(Debug, Deserialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Deserialize)]
 pub struct PutUserReqBody {
     #[serde(default)]
     pub password: Option<String>,
@@ -112,7 +116,8 @@ pub struct PutUserReqBody {
 }
 
 /// Response for user list
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct UsersListResponse {
     pub users: Vec<UserInfoV2>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -121,14 +126,16 @@ pub struct UsersListResponse {
 }
 
 /// Request for deactivate
-#[derive(Debug, Deserialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Deserialize)]
 pub struct DeactivateReqBody {
     #[serde(default)]
     pub erase: Option<bool>,
 }
 
 /// Request for reset password
-#[derive(Debug, Deserialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Deserialize)]
 pub struct ResetPasswordReqBody {
     pub new_password: String,
     #[serde(default)]
@@ -136,20 +143,23 @@ pub struct ResetPasswordReqBody {
 }
 
 /// Request for suspend
-#[derive(Debug, Deserialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Deserialize)]
 pub struct SuspendReqBody {
     pub suspend: bool,
 }
 
 /// Response for suspend
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct SuspendResponse {
     pub user_id: String,
     pub suspended: bool,
 }
 
 /// Request for login token
-#[derive(Debug, Default, Deserialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Default, Deserialize)]
 pub struct LoginTokenReqBody {
     /// Requested lifetime of the token in milliseconds.
     ///
@@ -160,7 +170,8 @@ pub struct LoginTokenReqBody {
 }
 
 /// Response for login token
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct LoginTokenResponse {
     /// The single-use token to send as `token` in an `m.login.token` login.
     pub login_token: String,
@@ -169,19 +180,22 @@ pub struct LoginTokenResponse {
 }
 
 /// Response for admin status
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct AdminStatusResponse {
     pub admin: bool,
 }
 
 /// Request for admin status
-#[derive(Debug, Deserialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Deserialize)]
 pub struct AdminStatusReqBody {
     pub admin: bool,
 }
 
 /// Response for cross signing
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct CrossSigningResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updatable_without_uia_before_ms: Option<i64>,
@@ -192,26 +206,30 @@ pub struct CrossSigningResponse {
 // ============================================================================
 
 /// Response for whois
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct WhoisResponse {
     pub user_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub devices: Option<std::collections::HashMap<String, WhoisDeviceInfo>>,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct WhoisDeviceInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sessions: Option<Vec<WhoisSessionInfo>>,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct WhoisSessionInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub connections: Option<Vec<WhoisConnectionInfo>>,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct WhoisConnectionInfo {
     pub ip: Option<String>,
     pub last_seen: Option<i64>,
@@ -219,26 +237,30 @@ pub struct WhoisConnectionInfo {
 }
 
 /// Response for joined_rooms
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct JoinedRoomsResponse {
     pub joined_rooms: Vec<String>,
     pub total: i64,
 }
 
 /// Response for pushers
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct PushersResponse {
     pub pushers: Vec<serde_json::Value>,
     pub total: i64,
 }
 
 /// Response for account data
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct AccountDataResponse {
     pub account_data: AccountDataContent,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct AccountDataContent {
     pub global: std::collections::HashMap<String, serde_json::Value>,
     pub rooms:
@@ -246,7 +268,8 @@ pub struct AccountDataContent {
 }
 
 /// Request for ratelimit
-#[derive(Debug, Deserialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Deserialize)]
 pub struct RateLimitReqBody {
     #[serde(default)]
     pub messages_per_second: Option<i32>,
@@ -255,7 +278,8 @@ pub struct RateLimitReqBody {
 }
 
 /// Response for ratelimit
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct RateLimitResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub messages_per_second: Option<i32>,
@@ -384,7 +408,8 @@ async fn build_users_list(
 /// GET /_synapse/admin/v2/users/{user_id}
 ///
 /// Get details of a single user
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn get_user_v2(user_id: PathParam<OwnedUserId>) -> JsonResult<UserInfoV2> {
     let user_id = user_id.into_inner();
     json_ok(build_user_info(&user_id).await?)
@@ -393,7 +418,8 @@ pub async fn get_user_v2(user_id: PathParam<OwnedUserId>) -> JsonResult<UserInfo
 /// PUT /_synapse/admin/v2/users/{user_id}
 ///
 /// Create or modify a user
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn put_user_v2(
     user_id: PathParam<OwnedUserId>,
     body: JsonBody<PutUserReqBody>,
@@ -495,7 +521,8 @@ pub async fn put_user_v2(
 /// GET /_synapse/admin/v2/users
 ///
 /// List all users with pagination and filtering
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn list_users_v2(
     from: QueryParam<i64, false>,
     limit: QueryParam<i64, false>,
@@ -532,7 +559,8 @@ pub async fn list_users_v2(
 /// GET /_synapse/admin/v3/users
 ///
 /// V3 uses a three-way deactivated filter (absent means both states).
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn list_users_v3(
     from: QueryParam<i64, false>,
     limit: QueryParam<i64, false>,
@@ -570,7 +598,8 @@ pub async fn list_users_v3(
 ///
 /// Allow a user to replace cross-signing keys without UIA
 /// This replacement is permitted for 10 minutes
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn allow_cross_signing_replacement(
     user_id: PathParam<OwnedUserId>,
 ) -> JsonResult<CrossSigningResponse> {
@@ -603,7 +632,8 @@ pub async fn allow_cross_signing_replacement(
 /// POST /_synapse/admin/v1/deactivate/{user_id}
 ///
 /// Deactivate a user account
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn deactivate_user(
     user_id: PathParam<OwnedUserId>,
     body: JsonBody<DeactivateReqBody>,
@@ -635,7 +665,8 @@ pub async fn deactivate_user(
 /// POST /_synapse/admin/v1/reset_password/{user_id}
 ///
 /// Reset a user's password
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn reset_password(
     user_id: PathParam<OwnedUserId>,
     body: JsonBody<ResetPasswordReqBody>,
@@ -663,7 +694,8 @@ pub async fn reset_password(
 /// GET /_synapse/admin/v1/users/{user_id}/admin
 ///
 /// Get admin status of a user
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn get_admin_status(user_id: PathParam<OwnedUserId>) -> JsonResult<AdminStatusResponse> {
     let user_id = user_id.into_inner();
 
@@ -677,7 +709,8 @@ pub async fn get_admin_status(user_id: PathParam<OwnedUserId>) -> JsonResult<Adm
 /// PUT /_synapse/admin/v1/users/{user_id}/admin
 ///
 /// Set admin status of a user
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn set_admin_status(
     user_id: PathParam<OwnedUserId>,
     body: JsonBody<AdminStatusReqBody>,
@@ -701,7 +734,8 @@ pub async fn set_admin_status(
 /// POST /_synapse/admin/v1/users/{user_id}/shadow_ban
 ///
 /// Shadow ban a user
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn shadow_ban_user(user_id: PathParam<OwnedUserId>) -> EmptyResult {
     let user_id = user_id.into_inner();
     ensure_local_user(&user_id)?;
@@ -719,7 +753,8 @@ pub async fn shadow_ban_user(user_id: PathParam<OwnedUserId>) -> EmptyResult {
 /// DELETE /_synapse/admin/v1/users/{user_id}/shadow_ban
 ///
 /// Remove shadow ban from a user
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn unshadow_ban_user(user_id: PathParam<OwnedUserId>) -> EmptyResult {
     let user_id = user_id.into_inner();
     ensure_local_user(&user_id)?;
@@ -737,7 +772,8 @@ pub async fn unshadow_ban_user(user_id: PathParam<OwnedUserId>) -> EmptyResult {
 /// PUT /_synapse/admin/v1/suspend/{user_id}
 ///
 /// Suspend or unsuspend a user
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn suspend_user(
     user_id: PathParam<OwnedUserId>,
     body: JsonBody<SuspendReqBody>,
@@ -780,7 +816,8 @@ const MAX_LOGIN_TOKEN_TTL_MS: u64 = 900_000;
 /// The request body is optional: `{"expires_in_ms": <u64>}` overrides the
 /// server's `login_token_ttl`, clamped to
 /// [`MIN_LOGIN_TOKEN_TTL_MS`, `MAX_LOGIN_TOKEN_TTL_MS`].
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn create_user_login_token(
     user_id: PathParam<OwnedUserId>,
     req: &mut Request,
@@ -839,7 +876,8 @@ fn requested_login_token_ttl(body: LoginTokenReqBody) -> u64 {
 /// GET /_synapse/admin/v1/whois/{user_id}
 ///
 /// Get information about a user's sessions
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn whois_user(user_id: PathParam<OwnedUserId>) -> JsonResult<WhoisResponse> {
     let user_id = user_id.into_inner();
 
@@ -882,7 +920,8 @@ pub async fn whois_user(user_id: PathParam<OwnedUserId>) -> JsonResult<WhoisResp
 /// GET /_synapse/admin/v1/users/{user_id}/joined_rooms
 ///
 /// Get list of rooms a user has joined
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn user_joined_rooms(user_id: PathParam<OwnedUserId>) -> JsonResult<JoinedRoomsResponse> {
     let user_id = user_id.into_inner();
 
@@ -903,7 +942,8 @@ pub async fn user_joined_rooms(user_id: PathParam<OwnedUserId>) -> JsonResult<Jo
 /// GET /_synapse/admin/v1/users/{user_id}/pushers
 ///
 /// Get all pushers for a user
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn user_pushers(user_id: PathParam<OwnedUserId>) -> JsonResult<PushersResponse> {
     let user_id = user_id.into_inner();
 
@@ -938,7 +978,8 @@ pub async fn user_pushers(user_id: PathParam<OwnedUserId>) -> JsonResult<Pushers
 /// GET /_synapse/admin/v1/users/{user_id}/accountdata
 ///
 /// Get all account data for a user
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn user_account_data(user_id: PathParam<OwnedUserId>) -> JsonResult<AccountDataResponse> {
     let user_id = user_id.into_inner();
 
@@ -961,7 +1002,8 @@ pub async fn user_account_data(user_id: PathParam<OwnedUserId>) -> JsonResult<Ac
 /// GET /_synapse/admin/v1/users/{user_id}/override_ratelimit
 ///
 /// Get ratelimit override for a user
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn get_user_ratelimit(user_id: PathParam<OwnedUserId>) -> JsonResult<RateLimitResponse> {
     let user_id = user_id.into_inner();
 
@@ -981,7 +1023,8 @@ pub async fn get_user_ratelimit(user_id: PathParam<OwnedUserId>) -> JsonResult<R
 /// POST /_synapse/admin/v1/users/{user_id}/override_ratelimit
 ///
 /// Set ratelimit override for a user
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn set_user_ratelimit(
     user_id: PathParam<OwnedUserId>,
     body: JsonBody<RateLimitReqBody>,
@@ -1005,7 +1048,8 @@ pub async fn set_user_ratelimit(
 /// DELETE /_synapse/admin/v1/users/{user_id}/override_ratelimit
 ///
 /// Delete ratelimit override for a user
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn delete_user_ratelimit(user_id: PathParam<OwnedUserId>) -> EmptyResult {
     let user_id = user_id.into_inner();
 

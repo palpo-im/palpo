@@ -7,6 +7,7 @@ use reqwest::Url;
 /// `/v1/` ([spec])
 ///
 /// [spec]: https://spec.matrix.org/latest/server-server-api/#get_matrixfederationv1make_knockroomiduser_id
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -39,25 +40,34 @@ pub fn make_knock_request(origin: &str, args: MakeKnockReqArgs) -> SendResult<Se
 }
 
 /// Request type for the `create_knock_event_template` endpoint.
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct MakeKnockReqArgs {
     /// The room ID that should receive the knock.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub room_id: OwnedRoomId,
 
     /// The user ID the knock event will be for.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub user_id: OwnedUserId,
 
     /// The room versions the sending has support for.
     ///
     /// Defaults to `vec![RoomVersionId::V1]`.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub ver: Vec<RoomVersionId>,
 }
 
 /// Response type for the `create_knock_event_template` endpoint.
-#[derive(ToSchema, Serialize, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Deserialize, Debug)]
 
 pub struct MakeKnockResBody {
     /// The version of the room where the server is trying to knock.
@@ -66,7 +76,7 @@ pub struct MakeKnockResBody {
     /// An unsigned template event.
     ///
     /// May differ between room versions.
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub event: Box<RawJsonValue>,
 }
 
@@ -110,21 +120,29 @@ pub fn send_knock_request(
     crate::sending::put(url).stuff(body)
 }
 
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct SendKnockReqArgs {
     /// The room ID that should receive the knock.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub room_id: OwnedRoomId,
 
     /// The user ID the knock event will be for.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub event_id: OwnedEventId,
 }
 
 /// Request type for the `send_knock` endpoint.
-
-#[derive(ToSchema, Serialize, Deserialize, Debug)]
-#[salvo(schema(value_type = Object))]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", salvo(schema(value_type = Object)))]
 pub struct SendKnockReqBody(pub Box<RawJsonValue>);
 
 impl SendKnockReqBody {
@@ -136,11 +154,12 @@ impl SendKnockReqBody {
 crate::json_body_modifier!(SendKnockReqBody);
 
 /// Response type for the `send_knock` endpoint.
-#[derive(ToSchema, Serialize, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Deserialize, Debug)]
 
 pub struct SendKnockResBody {
     /// State events providing public room metadata.
-    #[salvo(schema(value_type = Vec<Object>))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Vec<Object>)))]
     pub knock_room_state: Vec<Box<RawJsonValue>>,
 
     /// The accepted knock PDU, including supplementary signatures added by the resident.
@@ -152,7 +171,7 @@ pub struct SendKnockResBody {
         rename = "org.matrix.msc4284.event",
         skip_serializing_if = "Option::is_none"
     )]
-    #[salvo(schema(value_type = Option<Object>))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Option<Object>)))]
     pub signed_event: Option<Box<RawJsonValue>>,
 }
 

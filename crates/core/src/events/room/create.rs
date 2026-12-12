@@ -2,6 +2,7 @@
 //!
 //! [`m.room.create`]: https://spec.matrix.org/latest/client-server-api/#mroomcreate
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -16,7 +17,8 @@ use crate::{OwnedRoomId, OwnedUserId, RoomVersionId};
 /// This is the first event in a room and cannot be changed.
 ///
 /// It acts as the root of all other events.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug, EventContent)]
 #[palpo_event(type = "m.room.create", kind = State, state_key_type = EmptyStateKey, custom_redacted)]
 pub struct RoomCreateEventContent {
     /// The `user_id` of the room creator.
@@ -119,7 +121,8 @@ impl RedactContent for RoomCreateEventContent {
 }
 
 /// A reference to an old room replaced during a room version upgrade.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct PreviousRoom {
     /// The ID of the old room.
     pub room_id: OwnedRoomId,

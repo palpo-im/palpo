@@ -1,6 +1,6 @@
 use diesel::prelude::*;
 use horme::{OptionalExtension as _, RunQueryDsl};
-use salvo::oapi::extract::*;
+use salvo::extract::*;
 use salvo::prelude::*;
 use serde_json::json;
 
@@ -112,7 +112,8 @@ async fn joined_departure_snapshot(
 /// Get all state events for a room.
 ///
 /// Former members see their departure snapshot; other non-members need visibility.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn get_state(
     _aa: AuthArgs,
     room_id: PathParam<OwnedRoomId>,
@@ -135,7 +136,8 @@ pub(super) async fn get_state(
 
 /// #POST /_matrix/client/r0/rooms/{room_id}/report/{event_id}
 /// Reports an inappropriate event to homeserver admins
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn report(
     _aa: AuthArgs,
     args: RoomEventReqArgs,
@@ -221,7 +223,8 @@ pub async fn report(
 /// Get single state event of a room.
 ///
 /// Former members see their departure snapshot; other non-members need visibility.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn state_for_key(
     _aa: AuthArgs,
     args: StateEventsForKeyReqArgs,
@@ -251,7 +254,8 @@ pub(super) async fn state_for_key(
 /// Get single state event of a room.
 ///
 /// Former members see their departure snapshot; other non-members need visibility.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn state_for_empty_key(
     _aa: AuthArgs,
     args: StateEventsForEmptyKeyReqArgs,
@@ -282,7 +286,8 @@ pub(super) async fn state_for_empty_key(
 /// - The only requirement for the content is that it has to be valid json
 /// - Tries to send the event into the room, auth rules will determine if it is allowed
 /// - If event is new canonical_alias: Rejects if alias is incorrect
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn send_state_for_key(
     _aa: AuthArgs,
     args: SendStateEventReqArgs,
@@ -314,7 +319,8 @@ pub(super) async fn send_state_for_key(
 /// - The only requirement for the content is that it has to be valid json
 /// - Tries to send the event into the room, auth rules will determine if it is allowed
 /// - If event is new canonical_alias: Rejects if alias is incorrect
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn send_state_for_empty_key(
     _aa: AuthArgs,
     args: SendStateEventReqArgs,
@@ -365,7 +371,8 @@ mod tests {
 
 /// #PUT /_matrix/client/r0/rooms/{room_id}/typing/{user_id}
 /// Sets the typing state of the sender user.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn send_typing(
     _aa: AuthArgs,
     args: RoomTypingReqArgs,
@@ -397,7 +404,8 @@ pub async fn send_typing(
     }
     empty_ok()
 }
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn timestamp(_aa: AuthArgs, depot: &mut Depot) -> EmptyResult {
     // TODO:??
     let _authed = depot.authed_info()?;

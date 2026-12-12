@@ -5,6 +5,7 @@
 use std::cmp::{Ordering, max};
 use std::collections::BTreeMap;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -21,7 +22,8 @@ use crate::{OwnedUserId, UserId};
 /// The content of an `m.room.power_levels` event.
 ///
 /// Defines the power levels (privileges) of users in the room.
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize, EventContent)]
 #[palpo_event(type = "m.room.power_levels", kind = State, state_key_type = EmptyStateKey, custom_redacted)]
 pub struct RoomPowerLevelsEventContent {
     /// The level required to ban a user.
@@ -222,7 +224,8 @@ impl StrippedRoomPowerLevelsEvent {
 }
 
 /// Redacted form of [`RoomPowerLevelsEventContent`].
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct RedactedRoomPowerLevelsEventContent {
     /// The level required to ban a user.
     #[serde(

@@ -1,3 +1,4 @@
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::Serialize;
 
@@ -17,7 +18,8 @@ macro_rules! custom_event_content {
         /// A custom event's type. Used for event enum `_Custom` variants.
         // FIXME: Serialize shouldn't be required here, but it's currently a supertrait of
         // EventContent
-        #[derive(ToSchema, Clone, Debug, Serialize)]
+        #[cfg_attr(feature = "openapi", derive(ToSchema))]
+        #[derive(Clone, Debug, Serialize)]
         #[allow(clippy::exhaustive_structs)]
         pub struct $i {
             #[serde(skip)]

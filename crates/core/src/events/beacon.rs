@@ -3,6 +3,7 @@
 //!
 //! [MSC3489]: https://github.com/matrix-org/matrix-spec-proposals/pull/3489
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -12,7 +13,8 @@ use crate::macros::EventContent;
 use crate::{OwnedEventId, UnixMillis};
 
 /// The content of a beacon.
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize, EventContent)]
 #[palpo_event(type = "org.matrix.msc3672.beacon", alias = "m.beacon", kind = MessageLike)]
 pub struct BeaconEventContent {
     /// The beacon_info event id this relates to.

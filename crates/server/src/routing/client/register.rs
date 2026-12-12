@@ -1,7 +1,7 @@
 use diesel::prelude::*;
 use horme::RunQueryDsl;
 use palpo_core::presence::PresenceState;
-use salvo::oapi::extract::{JsonBody, QueryParam};
+use salvo::extract::{JsonBody, QueryParam};
 use salvo::prelude::*;
 use subtle::ConstantTimeEq;
 
@@ -45,7 +45,8 @@ pub fn authed_router() -> Router {
 /// `/v3/` ([spec])
 ///
 /// [spec]: https://spec.matrix.org/latest/client-server-api/#post_matrixclientv3register
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn register(
     aa: AuthArgs,
     body: JsonBody<RegisterReqBody>,
@@ -515,7 +516,8 @@ fn ensure_registration_admission(
 ///
 /// Note: This will not reserve the username, so the username might become invalid when trying to
 /// register
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn available(
     username: QueryParam<String, true>,
     req: &mut Request,
@@ -571,7 +573,8 @@ async fn available(
 // registration_token/validity",         1.2 =>
 // "/_matrix/client/v1/register/m.login.registration_token/validity",     }
 // };
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn validate_token(
     token: QueryParam<String, true>,
     req: &mut Request,
@@ -603,7 +606,8 @@ async fn validate_token(
 //         1.1 => "/_matrix/client/v3/register/msisdn/requestToken",
 //     }
 // };
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn token_via_msisdn(_aa: AuthArgs, depot: &mut Depot) -> EmptyResult {
     let _authed = depot.authed_info()?;
     empty_ok()

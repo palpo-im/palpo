@@ -1,12 +1,14 @@
 //! Key algorithms used in Matrix spec.
 
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 
 use crate::PrivOwnedStr;
 use crate::macros::StringEnum;
 
 /// The basic key algorithms in the specification.
-#[derive(ToSchema, Clone, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, StringEnum)]
 #[non_exhaustive]
 #[palpo_enum(rename_all = "snake_case")]
 pub enum DeviceKeyAlgorithm {
@@ -20,12 +22,13 @@ pub enum DeviceKeyAlgorithm {
     SignedCurve25519,
 
     #[doc(hidden)]
-    #[salvo(schema(value_type = String))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = String)))]
     _Custom(PrivOwnedStr),
 }
 
 /// The signing key algorithms defined in the Matrix spec.
-#[derive(ToSchema, Clone, Hash, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Hash, StringEnum)]
 #[non_exhaustive]
 #[palpo_enum(rename_all = "snake_case")]
 pub enum SigningKeyAlgorithm {
@@ -37,7 +40,8 @@ pub enum SigningKeyAlgorithm {
 }
 
 /// An encryption algorithm to be used to encrypt messages sent to a room.
-#[derive(ToSchema, Clone, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, StringEnum)]
 #[non_exhaustive]
 pub enum EventEncryptionAlgorithm {
     /// Olm version 1 using Curve25519, AES-256, and SHA-256.
@@ -49,12 +53,13 @@ pub enum EventEncryptionAlgorithm {
     MegolmV1AesSha2,
 
     #[doc(hidden)]
-    #[salvo(schema(skip))]
+    #[cfg_attr(feature = "openapi", salvo(schema(skip)))]
     _Custom(PrivOwnedStr),
 }
 
 /// A key algorithm to be used to generate a key from a passphrase.
-#[derive(ToSchema, Clone, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, StringEnum)]
 #[non_exhaustive]
 pub enum KeyDerivationAlgorithm {
     /// PBKDF2

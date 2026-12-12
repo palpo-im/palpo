@@ -3,7 +3,7 @@
 //! - GET /_synapse/admin/v1/statistics/users/media
 //! - GET /_synapse/admin/v1/server_version
 
-use salvo::oapi::extract::*;
+use salvo::extract::*;
 use salvo::prelude::*;
 use serde::Serialize;
 
@@ -15,20 +15,23 @@ pub fn router() -> Router {
         .push(Router::with_path("v1/statistics/users/media").get(user_media_statistics))
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct ServerVersionResponse {
     pub server_version: String,
 }
 
 /// GET /_synapse/admin/v1/server_version
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub fn server_version() -> JsonResult<ServerVersionResponse> {
     json_ok(ServerVersionResponse {
         server_version: env!("CARGO_PKG_VERSION").to_string(),
     })
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct UserMediaStatisticsResponse {
     pub users: Vec<UserMediaStats>,
     pub total: i64,
@@ -36,7 +39,8 @@ pub struct UserMediaStatisticsResponse {
     pub next_token: Option<String>,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct UserMediaStats {
     pub user_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -48,7 +52,8 @@ pub struct UserMediaStats {
 /// GET /_synapse/admin/v1/statistics/users/media
 ///
 /// Get statistics about uploaded media by users
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn user_media_statistics(
     from: QueryParam<i64, false>,
     limit: QueryParam<i64, false>,

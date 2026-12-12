@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{self, Deserialize, Serialize};
 
@@ -10,7 +11,8 @@ use crate::to_device::DeviceIdOrAllDevices;
 use crate::{OwnedDeviceId, OwnedTransactionId, OwnedUserId};
 
 /// Information on E2E device updates.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct DeviceLists {
     /// List of users who have updated their device identity keys or who now
     /// share an encrypted room with the client since the previous sync.
@@ -36,7 +38,8 @@ impl DeviceLists {
 }
 
 /// The description of the direct-to- device message.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct DeviceListUpdateContent {
     /// The user ID who owns the device.
     pub user_id: OwnedUserId,
@@ -83,7 +86,8 @@ impl DeviceListUpdateContent {
     }
 }
 /// The description of the direct-to- device message.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct DirectDeviceContent {
     /// The user ID of the sender.
     pub sender: OwnedUserId,
@@ -100,7 +104,7 @@ pub struct DirectDeviceContent {
     /// These are arranged in a map of user IDs to a map of device IDs to
     /// message bodies. The device ID may also be *, meaning all known
     /// devices for the user.
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub messages: DirectDeviceMessages,
 }
 

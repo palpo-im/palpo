@@ -5,6 +5,7 @@
 //!
 //! [spec]: https://spec.matrix.org/latest/client-server-api/#get_matrixclientv1roomsroomidthreads
 
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -24,10 +25,17 @@ use crate::{OwnedRoomId, PrivOwnedStr};
 // };
 
 // /// Request type for the `get_thread_roots` endpoint.
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct ThreadsReqArgs {
     /// The room ID where the thread roots are located.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub room_id: OwnedRoomId,
 
     /// The pagination token to start returning results from.
@@ -35,12 +43,12 @@ pub struct ThreadsReqArgs {
     /// If `None`, results start at the most recent topological event visible to
     /// the user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub from: Option<String>,
 
     /// Which thread roots are of interest to the caller.
     #[serde(default, skip_serializing_if = "crate::serde::is_default")]
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub include: IncludeThreads,
 
     /// The maximum number of results to return in a single `chunk`.
@@ -48,12 +56,13 @@ pub struct ThreadsReqArgs {
     /// Servers should apply a default value, and impose a maximum value to
     /// avoid resource exhaustion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub limit: Option<usize>,
 }
 
 /// Response type for the `get_thread_roots` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct ThreadsResBody {
     /// The thread roots, ordered by the `latest_event` in each event's
     /// aggregation bundle.
@@ -80,7 +89,8 @@ impl ThreadsResBody {
 
 /// Which threads to include in the response.
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doc/string_enum.md"))]
-#[derive(ToSchema, Clone, Default, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Default, StringEnum)]
 #[palpo_enum(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum IncludeThreads {
@@ -101,6 +111,6 @@ pub enum IncludeThreads {
     Participated,
 
     #[doc(hidden)]
-    #[salvo(schema(skip))]
+    #[cfg_attr(feature = "openapi", salvo(schema(skip)))]
     _Custom(PrivOwnedStr),
 }

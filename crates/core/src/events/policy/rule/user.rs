@@ -2,6 +2,7 @@
 //!
 //! [`m.policy.rule.user`]: https://spec.matrix.org/latest/client-server-api/#mpolicyruleuser
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -12,7 +13,8 @@ use crate::macros::EventContent;
 /// The content of an `m.policy.rule.user` event.
 ///
 /// This event type is used to apply rules to user entities.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug, EventContent)]
 #[allow(clippy::exhaustive_structs)]
 #[palpo_event(type = "m.policy.rule.user", kind = State, state_key_type = String, custom_possibly_redacted)]
 pub struct PolicyRuleUserEventContent(pub PolicyRuleEventContent);
@@ -21,7 +23,8 @@ pub struct PolicyRuleUserEventContent(pub PolicyRuleEventContent);
 ///
 /// This type is used when it's not obvious whether the content is redacted or
 /// not.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 #[allow(clippy::exhaustive_structs)]
 pub struct PossiblyRedactedPolicyRuleUserEventContent(pub PossiblyRedactedPolicyRuleEventContent);
 

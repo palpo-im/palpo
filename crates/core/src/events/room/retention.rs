@@ -1,4 +1,5 @@
 //! Experimental MSC1763 room retention policy.
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -9,7 +10,8 @@ use crate::macros::EventContent;
 pub const MAX_LIFETIME: u64 = (1 << 53) - 1;
 
 /// The content of `org.matrix.msc1763.retention`, with the empty state key.
-#[derive(ToSchema, Clone, Debug, Default, PartialEq, Eq, Serialize, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, EventContent)]
 #[palpo_event(type = "org.matrix.msc1763.retention", kind = State, state_key_type = EmptyStateKey)]
 pub struct RoomRetentionEventContent {
     /// Minimum lifetime in milliseconds; absence/null means no lower bound.

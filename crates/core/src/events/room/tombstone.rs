@@ -2,6 +2,7 @@
 //!
 //! [`m.room.tombstone`]: https://spec.matrix.org/latest/client-server-api/#mroomtombstone
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -15,7 +16,8 @@ use crate::macros::EventContent;
 ///
 /// A state event signifying that a room has been upgraded to a different room
 /// version, and that clients should go there.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug, EventContent)]
 #[palpo_event(
     type = "m.room.tombstone",
     kind = State,
@@ -46,7 +48,8 @@ impl RoomTombstoneEventContent {
 ///
 /// This type is used when it's not obvious whether the content is redacted or
 /// not.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct PossiblyRedactedRoomTombstoneEventContent {
     /// A server-defined message.
     pub body: Option<String>,

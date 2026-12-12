@@ -7,6 +7,7 @@
 
 use std::time::Duration;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::de::Error;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -34,7 +35,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 // }
 
 /// Request type for the `create_typing_event` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct CreateTypingEventReqBody {
     /// Whether the user is typing within a length of time or not.
     #[serde(flatten)]
@@ -42,7 +44,8 @@ pub struct CreateTypingEventReqBody {
 }
 
 /// A mark for whether the user is typing or not.
-#[derive(ToSchema, Clone, Copy, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Copy, Debug)]
 #[allow(clippy::exhaustive_enums)]
 pub enum Typing {
     /// The user is currently not typing.
@@ -59,11 +62,12 @@ impl From<TypingInfo> for Typing {
 }
 
 /// Details about the user currently typing.
-#[derive(ToSchema, Clone, Copy, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub struct TypingInfo {
     /// The length of time to mark this user as typing.
-    #[salvo(schema(value_type = u64))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = u64)))]
     pub timeout: Duration,
 }
 

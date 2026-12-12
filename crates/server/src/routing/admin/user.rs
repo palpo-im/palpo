@@ -1,29 +1,33 @@
-use salvo::oapi::extract::*;
+use salvo::extract::*;
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::core::identifiers::*;
 use crate::{EmptyResult, JsonResult, MatrixError, data, empty_ok, json_ok, utils};
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Deserialize)]
 pub struct UpdateDeviceReqBody {
     #[serde(default)]
     pub display_name: Option<String>,
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Deserialize)]
 pub struct CreateDeviceReqBody {
     pub device_id: Option<String>,
     #[serde(default)]
     pub display_name: Option<String>,
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Deserialize)]
 pub struct DeleteDevicesReqBody {
     pub devices: Vec<String>,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct AdminDeviceResponse {
     pub device_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -38,7 +42,8 @@ pub struct AdminDeviceResponse {
     pub dehydrated: bool,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct AdminDevicesListResponse {
     pub devices: Vec<AdminDeviceResponse>,
     pub total: i64,
@@ -74,7 +79,8 @@ fn to_admin_device_response(device: data::user::device::DbUserDevice) -> AdminDe
     }
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn list_devices(user_id: PathParam<OwnedUserId>) -> JsonResult<AdminDevicesListResponse> {
     let user_id = user_id.into_inner();
 
@@ -85,7 +91,8 @@ pub async fn list_devices(user_id: PathParam<OwnedUserId>) -> JsonResult<AdminDe
     json_ok(AdminDevicesListResponse { devices, total })
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn create_device(
     user_id: PathParam<OwnedUserId>,
     body: JsonBody<CreateDeviceReqBody>,
@@ -117,7 +124,8 @@ pub async fn create_device(
     empty_ok()
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn get_device(
     user_id: PathParam<OwnedUserId>,
     device_id: PathParam<OwnedDeviceId>,
@@ -128,7 +136,8 @@ pub async fn get_device(
     json_ok(to_admin_device_response(device))
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn put_device(
     user_id: PathParam<OwnedUserId>,
     device_id: PathParam<OwnedDeviceId>,
@@ -149,7 +158,8 @@ pub async fn put_device(
     json_ok(to_admin_device_response(device))
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn delete_device(
     user_id: PathParam<OwnedUserId>,
     device_id: PathParam<OwnedDeviceId>,
@@ -158,7 +168,8 @@ pub async fn delete_device(
     empty_ok()
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn delete_devices(
     user_id: PathParam<OwnedUserId>,
     body: JsonBody<DeleteDevicesReqBody>,

@@ -3,7 +3,9 @@ use std::fmt::{self, Debug};
 use std::marker::PhantomData;
 use std::mem;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::{Components, RefOr, Schema};
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::de::{self, Deserialize, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde::ser::{Serialize, Serializer};
@@ -40,6 +42,7 @@ pub struct RawJson<T> {
     inner: Box<RawJsonValue>,
     _ev: PhantomData<T>,
 }
+#[cfg(feature = "openapi")]
 impl<T> ToSchema for RawJson<T>
 where
     T: ToSchema + 'static,

@@ -4,6 +4,7 @@ use std::fmt;
 use std::ops::Deref;
 use std::str::FromStr;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::Serialize;
 
@@ -30,7 +31,8 @@ use crate::macros::{AsRefStr, AsStrAsRefStr, DebugAsRefStr, DisplayAsRefStr, Ord
 /// [RFC 6266]: https://datatracker.ietf.org/doc/html/rfc6266
 /// [RFC 8187]: https://datatracker.ietf.org/doc/html/rfc8187
 /// [RFC 7578]: https://datatracker.ietf.org/doc/html/rfc7578
-#[derive(ToSchema, Serialize, Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug, Clone, PartialEq, Eq, Default)]
 #[cfg_attr(not(feature = "unstable-exhaustive-types"), non_exhaustive)]
 pub struct ContentDisposition {
     /// The disposition type.
@@ -362,16 +364,9 @@ pub enum ContentDispositionParseError {
 /// Comparisons with other string types are done case-insensitively.
 ///
 /// [Section 4.2 of RFC 6266]: https://datatracker.ietf.org/doc/html/rfc6266#section-4.2
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[derive(
-    ToSchema,
-    Serialize,
-    Clone,
-    Default,
-    AsRefStr,
-    DebugAsRefStr,
-    AsStrAsRefStr,
-    DisplayAsRefStr,
-    OrdAsRefStr,
+    Serialize, Clone, Default, AsRefStr, DebugAsRefStr, AsStrAsRefStr, DisplayAsRefStr, OrdAsRefStr,
 )]
 #[palpo_enum(rename_all = "lowercase")]
 #[non_exhaustive]
@@ -386,7 +381,7 @@ pub enum ContentDispositionType {
     Attachment,
 
     #[doc(hidden)]
-    #[salvo(schema(value_type = String))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = String)))]
     _Custom(crate::PrivOwnedStr),
 }
 

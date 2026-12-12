@@ -39,8 +39,9 @@ pub(crate) mod media;
 use std::collections::{BTreeMap, BTreeSet};
 
 use horme::RunQueryDsl;
+use salvo::extract::*;
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToParameters;
-use salvo::oapi::extract::*;
 use salvo::prelude::*;
 use serde::Deserialize;
 use serde_json::json;
@@ -62,7 +63,7 @@ pub fn router() -> Router {
 }
 
 fn router_inner() -> Router {
-    let mut client = Router::with_path("client").oapi_tag("client");
+    let mut client = crate::routing::tagged(Router::with_path("client"), "client");
     for v in ["v3", "v1", "r0"] {
         client = client
             .push(
@@ -207,7 +208,8 @@ async fn optional_auth_by_access_token(
 ///
 /// - Only searches rooms the user is currently joined to, and only returns events the user may see
 ///   under the room's history visibility
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn search(
     _aa: AuthArgs,
     args: SearchReqArgs,
@@ -231,7 +233,8 @@ async fn search(
 
 /// #GET /_matrix/client/r0/capabilities
 /// Get information on the supported feature set and other relevent capabilities of this server.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 fn get_capabilities(_aa: AuthArgs, depot: &mut Depot) -> JsonResult<CapabilitiesResBody> {
     let mut available = BTreeMap::new();
     let conf = crate::config::get();
@@ -295,7 +298,8 @@ fn get_capabilities(_aa: AuthArgs, depot: &mut Depot) -> JsonResult<Capabilities
 ///
 /// Note: Unstable features are used while developing new features. Clients should avoid using
 /// unstable features in their stable releases
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 fn supported_versions() -> JsonResult<VersionsResBody> {
     let mut body = supported_versions_body(config::get().delayed_events.enable);
     #[cfg(feature = "unstable-msc4560")]
@@ -596,27 +600,34 @@ mod router_tests {
     }
 }
 
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 struct NotificationsReqArgs {
     /// Pagination token given to retrieve the next set of events.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(default)]
     from: Option<String>,
 
     /// Limit on the number of events to return in this request.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(default)]
     limit: Option<usize>,
 
     /// Supply `"highlight"` to return only events with the highlight tweak set.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(default)]
     only: Option<String>,
 }
 
 /// #GET /_matrix/client/v3/notifications
 /// Paginate through the list of events that the user has been notified about.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn get_notifications(
     _aa: AuthArgs,
     args: NotificationsReqArgs,

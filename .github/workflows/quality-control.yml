@@ -120,6 +120,15 @@ jobs:
       - name: Check build
         run: cargo check --all --bins --examples --tests
 
+      - name: Check request extraction without OpenAPI
+        run: |
+          cargo tree --locked -p palpo --prefix none > "$RUNNER_TEMP/palpo-tree.txt"
+          if grep -E '^salvo-oapi(-macros)? ' "$RUNNER_TEMP/palpo-tree.txt"; then
+            echo "Default builds must keep OpenAPI optional"
+            exit 1
+          fi
+          cargo test --locked -p palpo-core --test salvo_upgrade_contract
+
       - name: Cargo test
         timeout-minutes: 40
         run: cargo test --all --all-features --no-fail-fast -- --nocapture

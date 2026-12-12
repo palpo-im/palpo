@@ -1,7 +1,7 @@
 use std::cmp;
 use std::time::Duration;
 
-use salvo::oapi::extract::*;
+use salvo::extract::*;
 use salvo::prelude::*;
 
 use crate::core::client::sync_events::v5::*;

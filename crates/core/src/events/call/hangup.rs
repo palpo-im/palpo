@@ -2,6 +2,7 @@
 //!
 //! [`m.call.hangup`]: https://spec.matrix.org/latest/client-server-api/#mcallhangup
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -21,7 +22,8 @@ use crate::{OwnedVoipId, PrivOwnedStr, VoipVersionId};
 /// reject an invite, send an [`m.call.reject`] event.
 ///
 /// [`m.call.reject`]: super::reject::CallRejectEventContent
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug, EventContent)]
 #[palpo_event(type = "m.call.hangup", kind = MessageLike)]
 pub struct CallHangupEventContent {
     /// A unique identifier for the call.
@@ -82,7 +84,8 @@ impl CallHangupEventContent {
 /// for when ICE negotiation fails or `invite_timeout` for when the other party
 /// did not answer in time.
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doc/string_enum.md"))]
-#[derive(ToSchema, Clone, Default, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Default, StringEnum)]
 #[palpo_enum(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Reason {

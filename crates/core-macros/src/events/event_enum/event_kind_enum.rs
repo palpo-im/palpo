@@ -273,7 +273,8 @@ impl EventEnumVariation<'_> {
 
         Ok(quote! {
             #( #attrs )*
-            #[derive(salvo::oapi::ToSchema, Clone, Debug)]
+            #[cfg_attr(feature = "openapi", derive(salvo::oapi::ToSchema))]
+            #[derive(Clone, Debug)]
             #[allow(clippy::large_enum_variant, unused_qualifications)]
             pub enum #ident {
                 #(

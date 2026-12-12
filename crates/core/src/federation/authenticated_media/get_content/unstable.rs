@@ -4,21 +4,29 @@
 
 use std::time::Duration;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToParameters;
 use serde::Deserialize;
 
 /// Request type for the `get_content` endpoint.
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct GetMediaContentArgs {
     /// The media ID from the `mxc://` URI (the path component).
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub media_id: String,
 
     /// The maximum duration that the client is willing to wait to start receiving data, in the
     /// case that the content has not yet been uploaded.
     ///
     /// The default value is 20 seconds.
-    #[salvo(parameter(parameter_in = Query, value_type = u64))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query, value_type = u64)))]
     #[serde(
         with = "crate::serde::duration::ms",
         default = "crate::media::default_download_timeout",

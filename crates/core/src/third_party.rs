@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -13,7 +14,8 @@ use crate::{OwnedRoomAliasId, OwnedUserId, PrivOwnedStr, UnixMillis};
 /// Metadata about a third party protocol.
 ///
 /// To create an instance of this type.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Default, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Default, Debug)]
 pub struct Protocol {
     /// Fields which may be used to identify a third party user.
     pub user_fields: Vec<String>,
@@ -36,7 +38,8 @@ pub struct Protocol {
 /// Metadata about an instance of a third party protocol.
 ///
 /// To create an instance of this type.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct ProtocolInstance {
     /// A human-readable description for the protocol, such as the name.
     pub desc: String,
@@ -63,7 +66,8 @@ pub struct ProtocolInstance {
 /// locations.
 ///
 /// To create an instance of this type.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct FieldType {
     /// A regular expression for validation of a field's value.
     pub regexp: String,
@@ -73,7 +77,8 @@ pub struct FieldType {
 }
 
 /// A third party network location.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct Location {
     /// An alias for a matrix room.
     pub alias: OwnedRoomAliasId,
@@ -101,7 +106,8 @@ impl Location {
 }
 
 /// A third party network user.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct User {
     /// A matrix user ID representing a third party user.
     #[serde(rename = "userid", alias = "user_id")]
@@ -127,7 +133,8 @@ impl User {
 
 /// The medium of a third party identifier.
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doc/string_enum.md"))]
-#[derive(ToSchema, Clone, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, StringEnum)]
 #[palpo_enum(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum Medium {
@@ -138,14 +145,15 @@ pub enum Medium {
     Msisdn,
 
     #[doc(hidden)]
-    #[salvo(schema(value_type = String))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = String)))]
     _Custom(PrivOwnedStr),
 }
 
 /// An identifier external to Matrix.
 ///
 /// To create an instance of this type.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 #[cfg_attr(test, derive(PartialEq))]
 pub struct ThirdPartyIdentifier {
     /// The third party identifier address.
@@ -179,8 +187,8 @@ pub struct ThirdPartyIdentifier {
 // };
 
 /// Response type for the `get_protocols` endpoint.
-
-#[derive(ToSchema, Serialize, Default, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Default, Debug)]
 
 pub struct ProtocolsResBody(
     /// Metadata about protocols supported by the homeserver.
@@ -217,7 +225,8 @@ impl ProtocolsResBody {
 // }
 
 /// Response type for the `get_protocol` endpoint.
-#[derive(ToSchema, Serialize, Clone, Default, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Clone, Default, Debug)]
 pub struct ProtocolResBody(
     /// Metadata about the protocol.
     pub Protocol,
@@ -258,7 +267,8 @@ impl ProtocolResBody {
 // }
 
 /// Response type for the `get_location_for_protocol` endpoint.
-#[derive(ToSchema, Serialize, Default, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Default, Debug)]
 pub struct LocationsResBody(
     /// List of matched third party locations.
     pub Vec<Location>,
@@ -355,7 +365,8 @@ impl LocationsResBody {
 /// };
 ///
 /// Response type for the `get_user_for_protocol` endpoint.
-#[derive(ToSchema, Serialize, Default, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Default, Debug)]
 pub struct UsersResBody(
     /// List of matched third party users.
     pub Vec<User>,

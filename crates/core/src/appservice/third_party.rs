@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 
 use salvo::extract::{Extractible, Metadata};
 use salvo::http::ParseError;
+#[cfg(feature = "openapi")]
 use salvo::oapi::{Components, EndpointArgRegister, Operation, Parameter, ParameterIn, Parameters};
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -52,6 +53,7 @@ impl<'ex> Extractible<'ex> for ForProtocolReqArgs {
     }
 }
 
+#[cfg(feature = "openapi")]
 impl<'ex> ToParameters<'ex> for ForProtocolReqArgs {
     fn to_parameters(components: &mut Components) -> Parameters {
         // The protocol defines the query field names at runtime, so only the
@@ -65,6 +67,7 @@ impl<'ex> ToParameters<'ex> for ForProtocolReqArgs {
     }
 }
 
+#[cfg(feature = "openapi")]
 impl EndpointArgRegister for ForProtocolReqArgs {
     fn register(components: &mut Components, operation: &mut Operation, _arg: &str) {
         operation
@@ -96,7 +99,8 @@ impl ForProtocolReqArgs {
 // }
 
 /// Response type for the `get_location_for_protocol` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct LocationsResBody(
     /// List of matched third party locations.
     pub Vec<Location>,
@@ -110,7 +114,8 @@ impl LocationsResBody {
 }
 
 /// Response type for the `get_user_for_protocol` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct ProtocolResBody {
     /// Metadata about the protocol.
     pub protocol: Protocol,
@@ -123,7 +128,8 @@ impl ProtocolResBody {
 }
 
 /// Response type for the `get_location_for_protocol` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct UsersResBody {
     /// List of matched third party users.
     pub users: Vec<User>,

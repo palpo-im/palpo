@@ -5,6 +5,7 @@
 use std::borrow::Cow;
 
 use as_variant::as_variant;
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -66,7 +67,8 @@ pub use self::without_relation::RoomMessageEventContentWithoutRelation;
 /// This event is used when sending messages in a room.
 ///
 /// Messages are not limited to be text.
-#[derive(ToSchema, Clone, Debug, Serialize, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, EventContent)]
 #[palpo_event(type = "m.room.message", kind = MessageLike)]
 pub struct RoomMessageEventContent {
     /// A key which identifies the type of message being sent.
@@ -345,7 +347,8 @@ impl RoomMessageEventContent {
 }
 
 /// Whether or not to forward a [`Relation::Thread`] when sending a reply.
-#[derive(ToSchema, Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(clippy::exhaustive_enums)]
 pub enum ForwardThread {
     /// The thread relation in the original message is forwarded if it exists.
@@ -365,7 +368,8 @@ pub enum ForwardThread {
 }
 
 /// Whether or not to add intentional [`Mentions`] when sending a reply.
-#[derive(ToSchema, Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(clippy::exhaustive_enums)]
 pub enum AddMentions {
     /// Add automatic intentional mentions to the reply.
@@ -383,7 +387,8 @@ pub enum AddMentions {
 }
 
 /// Whether or not the message is a reply inside a thread.
-#[derive(ToSchema, Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(clippy::exhaustive_enums)]
 pub enum ReplyWithinThread {
     /// This is a reply.
@@ -403,7 +408,8 @@ pub enum ReplyWithinThread {
 }
 
 /// The content that is specific to each message type variant.
-#[derive(ToSchema, Clone, Debug, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize)]
 #[serde(untagged)]
 pub enum MessageType {
     /// An audio message.
@@ -864,7 +870,8 @@ impl<'a> From<&'a OriginalSyncRoomMessageEvent> for ReplyMetadata<'a> {
 
 /// The format for the formatted representation of a message body.
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doc/string_enum.md"))]
-#[derive(ToSchema, Clone, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, StringEnum)]
 #[non_exhaustive]
 pub enum MessageFormat {
     /// HTML.
@@ -872,13 +879,14 @@ pub enum MessageFormat {
     Html,
 
     #[doc(hidden)]
-    #[salvo(schema(skip))]
+    #[cfg_attr(feature = "openapi", salvo(schema(skip)))]
     _Custom(PrivOwnedStr),
 }
 
 /// Common message event content fields for message types that have separate
 /// plain-text and formatted representations.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 #[allow(clippy::exhaustive_structs)]
 pub struct FormattedBody {
     /// The format used in the `formatted_body`.
@@ -932,7 +940,8 @@ impl FormattedBody {
 
 /// The payload for a custom message event.
 #[doc(hidden)]
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct CustomEventContent {
     /// A custom msgtype.
     msgtype: String,

@@ -1,5 +1,5 @@
 use palpo_core::client::account::ChangePasswordReqBody;
-use salvo::oapi::extract::*;
+use salvo::extract::*;
 use salvo::prelude::*;
 
 use crate::core::client::uiaa::{AuthFlow, AuthType, UiaaInfo};
@@ -23,7 +23,8 @@ pub fn authed_router() -> Router {
 /// - Deletes device metadata (device id, device display name, last seen ip, last seen ts)
 /// - Forgets to-device events
 /// - Triggers device list updates
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn change_password(
     _req: &mut Request,
     _aa: AuthArgs,

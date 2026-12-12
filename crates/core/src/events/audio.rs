@@ -4,6 +4,7 @@
 
 use std::time::Duration;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -23,7 +24,8 @@ use super::room::message::Relation;
 ///
 /// [MSC3927]: https://github.com/matrix-org/matrix-spec-proposals/pull/3927
 /// [`message`]: super::message
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize, EventContent)]
 #[palpo_event(type = "org.matrix.msc1767.audio", kind = MessageLike, without_relation)]
 pub struct AudioEventContent {
     /// The text representations of the message.
@@ -93,11 +95,12 @@ impl AudioEventContent {
 }
 
 /// A block for details of audio content.
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AudioDetailsContentBlock {
     /// The duration of the audio in seconds.
     #[serde(with = "palpo_core::serde::duration::secs")]
-    #[salvo(schema(value_type = u64))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = u64)))]
     pub duration: Duration,
 
     /// The waveform representation of the audio content, if any.
@@ -124,9 +127,8 @@ impl AudioDetailsContentBlock {
 /// The amplitude of a waveform sample.
 ///
 /// Must be an integer between 0 and 256.
-#[derive(
-    ToSchema, Clone, Copy, Debug, Default, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize,
-)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct Amplitude(u64);
 
 impl Amplitude {

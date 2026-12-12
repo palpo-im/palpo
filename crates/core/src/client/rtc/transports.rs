@@ -2,16 +2,18 @@
 #![allow(deprecated)] // The compatibility module intentionally handles legacy variants.
 use std::borrow::Cow;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::serde::JsonObject;
 
 /// Response body for unstable MSC4143 transport discovery.
-#[derive(ToSchema, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Deserialize, Default)]
 pub struct RtcTransportsResBody {
     /// Transports advertised by the homeserver.
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub rtc_transports: Vec<RtcTransport>,
 }
 impl RtcTransportsResBody {
@@ -22,10 +24,11 @@ impl RtcTransportsResBody {
 }
 
 /// Response body for `/v1/rtc/transports` (MSC4143, pending spec publication).
-#[derive(ToSchema, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Deserialize, Default)]
 pub struct StableRtcTransportsResBody {
     /// Transports advertised by the homeserver.
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub transports: Vec<RtcTransport>,
 }
 
@@ -166,7 +169,8 @@ impl RtcTransport {
 
 /// Information about an `m.livekit` RTC transport.
 #[cfg(feature = "unstable-msc4195")]
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct LiveKitRtcTransport {
     /// The WebSocket URL of the LiveKit SFU.
     pub url: String,
@@ -201,7 +205,8 @@ impl From<LiveKitRtcTransport> for RtcTransport {
 
 /// Information about a legacy `livekit` RTC transport.
 #[cfg(feature = "unstable-msc4195")]
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[deprecated = "Use `LiveKitRtcTransport` instead unless you require backwards compatibility with older versions of MSC4195."]
 pub struct LegacyLiveKitRtcTransport {
     /// The WebSocket URL of the LiveKit SFU.

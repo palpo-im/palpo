@@ -4,12 +4,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use diesel::deserialize::FromSql;
 use diesel::serialize::ToSql;
 use diesel::{AsExpression, FromSqlRow, pg, sql_types};
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
 /// A timestamp represented as the number of milliseconds since the unix epoch.
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[derive(
-    ToSchema,
     FromSqlRow,
     AsExpression,
     Default,
@@ -91,8 +92,8 @@ impl ToSql<sql_types::BigInt, pg::Pg> for UnixMillis {
 }
 
 /// A timestamp represented as the number of seconds since the unix epoch.
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[derive(
-    ToSchema,
     FromSqlRow,
     AsExpression,
     Clone,

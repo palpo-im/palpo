@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use salvo::oapi::extract::{JsonBody, PathParam};
+use salvo::extract::{JsonBody, PathParam};
 use salvo::prelude::*;
 
 use crate::core::client::admin::{
@@ -47,7 +47,8 @@ pub(super) fn unstable_authed_router() -> Router {
 ///
 /// This endpoint requires the user to be a server admin, or to be requesting
 /// information about themselves.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn whois(
     _aa: AuthArgs,
     user_id: PathParam<OwnedUserId>,
@@ -121,7 +122,8 @@ async fn get_local_user(user_id: &UserId) -> AppResult<data::user::DbUser> {
         .map_err(|_| MatrixError::not_found("User not found").into())
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn is_user_locked(
     _aa: AuthArgs,
     user_id: PathParam<OwnedUserId>,
@@ -134,7 +136,8 @@ pub(super) async fn is_user_locked(
     json_ok(IsUserLockedResBody::new(user.is_locked()))
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn lock_user(
     _aa: AuthArgs,
     user_id: PathParam<OwnedUserId>,
@@ -150,7 +153,8 @@ pub(super) async fn lock_user(
     json_ok(LockUserResBody::new(body.locked))
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn is_user_suspended(
     _aa: AuthArgs,
     user_id: PathParam<OwnedUserId>,
@@ -163,7 +167,8 @@ pub(super) async fn is_user_suspended(
     json_ok(IsUserSuspendedResBody::new(user.is_suspended()))
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn suspend_user(
     _aa: AuthArgs,
     user_id: PathParam<OwnedUserId>,

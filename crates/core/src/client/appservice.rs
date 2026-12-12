@@ -6,6 +6,7 @@
 /// [spec]: https://spec.matrix.org/latest/application-service-api/#post_matrixclientv1appserviceappserviceidping
 use std::time::Duration;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -24,14 +25,14 @@ use crate::room::Visibility;
 // };
 
 /// Request type for the `request_ping` endpoint.
-
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct PingReqBody {
     /// The appservice ID of the appservice to ping.
     ///
     /// This must be the same as the appservice whose `as_token` is being used
     /// to authenticate the request.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
     pub appservice_id: String,
 
     /// Transaction ID that is passed through to the `POST /_matrix/app/v1/ping`
@@ -41,13 +42,13 @@ pub struct PingReqBody {
 }
 
 /// Response type for the `request_ping` endpoint.
-
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct PingResBody {
     /// The duration in milliseconds that the `POST /_matrix/app/v1/ping`
     /// request took from the homeserver's point of view.
     #[serde(with = "crate::serde::duration::ms", rename = "duration_ms")]
-    #[salvo(schema(value_type = u64))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = u64)))]
     pub duration: Duration,
 }
 impl PingResBody {
@@ -77,8 +78,8 @@ impl PingResBody {
 // };
 
 /// Request type for the `set_room_visibility` endpoint.
-
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct UpdateRoomReqBody {
     /// Whether the room should be visible (public) in the directory or not
     /// (private).

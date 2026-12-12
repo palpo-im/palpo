@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, btree_map};
 use std::fmt;
 
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize, Serializer, de};
@@ -12,7 +13,8 @@ use crate::{OwnedMxcUri, PrivOwnedStr};
 
 /// The possible fields of a user's profile.
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doc/string_enum.md"))]
-#[derive(ToSchema, Clone, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, StringEnum)]
 #[palpo_enum(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ProfileFieldName {
@@ -28,7 +30,7 @@ pub enum ProfileFieldName {
     TimeZone,
 
     #[doc(hidden)]
-    #[salvo(schema(value_type = String))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = String)))]
     _Custom(PrivOwnedStr),
 }
 
@@ -107,7 +109,8 @@ impl ProfileFieldValue {
 }
 
 /// All profile information currently known for a user.
-#[derive(ToSchema, Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(transparent)]
 pub struct UserProfile(BTreeMap<String, JsonValue>);
 
@@ -200,11 +203,12 @@ impl IntoIterator for UserProfile {
 /// profile are in `removed` and omitted fields are unchanged. A JSON `null` inside `updated` is a
 /// stored value, not a removal.
 #[cfg(feature = "unstable-msc4262")]
-#[derive(ToSchema, Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct UserProfileUpdate {
     /// Profile fields that were newly set or changed.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub updated: BTreeMap<String, JsonValue>,
 
     /// Names of profile fields that were cleared from the profile.

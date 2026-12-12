@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -44,7 +45,8 @@ pub use self::change::{Change, MembershipChange, MembershipDetails};
 /// The membership for a given user can change over time. Previous membership
 /// can be retrieved from the `prev_content` object on an event. If not present,
 /// the user's previous membership must be assumed as leave.
-#[derive(ToSchema, Serialize, Clone, Debug, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Clone, Debug, EventContent)]
 #[palpo_event(
     type = "m.room.member",
     kind = State,
@@ -124,7 +126,7 @@ pub struct RoomMemberEventContent {
     pub redact_events: bool,
 
     #[serde(flatten, skip_serializing_if = "BTreeMap::is_empty")]
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub extra_data: BTreeMap<String, JsonValue>,
 }
 
@@ -277,7 +279,8 @@ impl RedactContent for RoomMemberEventContent {
 /// This type is used when it's not obvious whether the content is redacted or
 /// not. All fields except `membership` are optional since they may have been
 /// removed during redaction.
-#[derive(ToSchema, Serialize, Deserialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 #[non_exhaustive]
 pub struct PossiblyRedactedRoomMemberEventContent {
     /// The avatar URL for this user, if any.
@@ -439,7 +442,8 @@ impl StaticEventContent for PossiblyRedactedRoomMemberEventContent {
 }
 
 /// A member event that has been redacted.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct RedactedRoomMemberEventContent {
     /// The membership state of this user.
     pub membership: MembershipState,
@@ -588,7 +592,8 @@ impl SyncRoomMemberEvent {
 
 /// The membership state of a user.
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doc/string_enum.md"))]
-#[derive(ToSchema, Clone, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, StringEnum)]
 #[palpo_enum(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum MembershipState {
@@ -612,7 +617,8 @@ pub enum MembershipState {
 }
 
 /// Information about a third party invitation.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct ThirdPartyInvite {
     /// A name which can be displayed to represent the user instead of their
     /// third party identifier.
@@ -650,7 +656,8 @@ impl ThirdPartyInvite {
 }
 
 /// Redacted information about a third party invitation.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct RedactedThirdPartyInvite {
     /// A block of content which has been signed, which servers can use to
     /// verify the event.
@@ -662,7 +669,8 @@ pub struct RedactedThirdPartyInvite {
 /// Possibly redacted information about a third party invitation.
 ///
 /// The `display_name` field is `None` when the content has been redacted.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct PossiblyRedactedThirdPartyInvite {
     /// A name which can be displayed to represent the user instead of their
     /// third party identifier.
@@ -678,7 +686,8 @@ pub struct PossiblyRedactedThirdPartyInvite {
 
 /// A block of content which has been signed, which servers can use to verify a
 /// third party invitation.
-#[derive(ToSchema, Serialize, Deserialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct SignedContent {
     /// The invited Matrix user ID.
     ///
@@ -687,7 +696,7 @@ pub struct SignedContent {
 
     /// A single signature from the verifying server, in the format specified by
     /// the Signing Events section of the server-server API.
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub signatures: ServerSignatures,
 
     /// The token property of the containing `third_party_invite` object.
@@ -887,7 +896,8 @@ impl StrippedRoomMemberEvent {
 
 /// Extra information about a message event that is not incorporated into the
 /// event's hash.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize)]
 pub struct RoomMemberUnsigned {
     /// The time in milliseconds that has elapsed since the event was sent.
     ///

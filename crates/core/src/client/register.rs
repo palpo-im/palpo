@@ -7,6 +7,7 @@
 
 use std::time::Duration;
 
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -15,7 +16,8 @@ use crate::client::uiaa::AuthData;
 use crate::{OwnedClientSecret, OwnedDeviceId, OwnedSessionId, OwnedUserId};
 
 /// Request type for the `register` endpoint.
-#[derive(ToSchema, Deserialize, Default, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Default, Debug)]
 pub struct RegisterReqBody {
     /// The desired password for the account.
     ///
@@ -57,7 +59,7 @@ pub struct RegisterReqBody {
     /// Kind of account to register
     ///
     /// Defaults to `User` if omitted.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(default, skip_serializing_if = "crate::serde::is_default")]
     pub kind: RegistrationKind,
 
@@ -97,7 +99,8 @@ impl RegisterReqBody {
 }
 
 /// Response type for the `register` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct RegisterResBody {
     /// An access token for the account.
     ///
@@ -147,7 +150,7 @@ pub struct RegisterResBody {
         skip_serializing_if = "Option::is_none",
         rename = "expires_in_ms"
     )]
-    #[salvo(schema(value_type = Option<u64>))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Option<u64>)))]
     pub expires_in: Option<Duration>,
 }
 
@@ -161,7 +164,8 @@ pub struct RegisterResBody {
 // /// [spec]: https://spec.matrix.org/latest/client-server-api/#get_matrixclientv3registeravailable
 
 /// Response type for the `get_username_availability` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct AvailableResBody {
     /// A flag to indicate that the username is available.
     /// This should always be true when the server replies with 200 OK.
@@ -193,14 +197,16 @@ impl AvailableResBody {
 // };
 
 /// Request type for the `check_registration_token_validity` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct ValidateTokenReqBody {
     /// The registration token to check the validity of.
     pub registration_token: String,
 }
 
 /// Response type for the `check_registration_token_validity` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 
 pub struct ValidateTokenResBody {
     /// A flag to indicate that the registration token is valid.
@@ -225,7 +231,8 @@ pub struct ValidateTokenResBody {
 // };
 
 /// Request type for the `request_registration_token_via_email` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct TokenVisEmailReqBody {
     /// Client-generated secret string used to protect this session.
     pub client_secret: OwnedClientSecret,
@@ -243,7 +250,8 @@ pub struct TokenVisEmailReqBody {
 }
 
 /// Response type for the `request_registration_token_via_email` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 
 pub struct TokenVisEmailResBody {
     /// The session identifier given by the identity server.
@@ -278,7 +286,8 @@ pub struct TokenVisEmailResBody {
 // };
 
 /// Request type for the `request_registration_token_via_msisdn` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct TokenVisMsisdnReqBody {
     /// Client-generated secret string used to protect this session.
     pub client_secret: OwnedClientSecret,
@@ -299,7 +308,8 @@ pub struct TokenVisMsisdnReqBody {
 }
 
 /// Response type for the `request_registration_token_via_msisdn` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 
 pub struct TokenVisMsisdnResBody {
     /// The session identifier given by the identity server.

@@ -1,3 +1,4 @@
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -25,10 +26,17 @@ use crate::{Direction, OwnedEventId, OwnedRoomId, OwnedTransactionId, UnixMillis
 // };
 
 /// Request type for the `get_message_events` endpoint.
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct MessagesReqArgs {
     /// The room to get events from.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub room_id: OwnedRoomId,
 
     /// The token to start returning events from.
@@ -41,7 +49,7 @@ pub struct MessagesReqArgs {
     /// of the history visible to the user, depending on the value of
     /// [`dir`][Self::dir].
     #[serde(default)]
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub from: Option<String>,
 
     /// The token to stop returning events at.
@@ -50,19 +58,19 @@ pub struct MessagesReqArgs {
     /// room by the sync endpoint, or from a `start` or `end` token returned
     /// by a previous request to this endpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub to: Option<String>,
 
     /// The direction to return events from.
     #[serde(default)]
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub dir: Direction,
 
     /// The maximum number of events to return.
     ///
     /// Default: `10`.
     #[serde(default = "default_limit", skip_serializing_if = "is_default_limit")]
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub limit: usize,
 
     /// A [`RoomEventFilter`] to filter returned events with.
@@ -71,12 +79,13 @@ pub struct MessagesReqArgs {
         default,
         skip_serializing_if = "RoomEventFilter::is_empty"
     )]
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub filter: RoomEventFilter,
 }
 
 /// Response type for the `get_message_events` endpoint.
-#[derive(ToSchema, Default, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Default, Serialize, Debug)]
 pub struct MessagesResBody {
     /// The token the pagination starts from.
     pub start: String,
@@ -87,12 +96,12 @@ pub struct MessagesResBody {
 
     /// A list of room events.
     #[serde(default)]
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub chunk: Vec<RawJson<AnyTimelineEvent>>,
 
     /// A list of state events relevant to showing the `chunk`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub state: Vec<RawJson<AnyStateEvent>>,
 }
 
@@ -123,14 +132,22 @@ fn is_default_limit(val: &usize) -> bool {
 // };
 
 /// Request type for the `create_message_event` endpoint.
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct CreateMessageWithTxnReqArgs {
     /// The room to send the event to.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub room_id: OwnedRoomId,
 
     /// The type of event to send.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub event_type: MessageLikeEventType,
 
     /// The transaction ID for this event.
@@ -142,7 +159,8 @@ pub struct CreateMessageWithTxnReqArgs {
     /// It will be used by the server to ensure idempotency of requests.
     ///
     /// [access token is refreshed]: https://spec.matrix.org/latest/client-server-api/#refreshing-access-tokens
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub txn_id: OwnedTransactionId,
 
     // /// The event content to send.
@@ -157,13 +175,13 @@ pub struct CreateMessageWithTxnReqArgs {
     /// timeline.
     ///
     /// [timestamp massaging]: https://spec.matrix.org/latest/application-service-api/#timestamp-massaging
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(skip_serializing_if = "Option::is_none", rename = "ts")]
     pub timestamp: Option<UnixMillis>,
 
     /// The duration for which the event should receive sticky delivery guarantees.
     #[cfg(feature = "unstable-msc4354")]
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(
         default,
         deserialize_with = "crate::events::sticky::deserialize_query_duration",
@@ -174,14 +192,22 @@ pub struct CreateMessageWithTxnReqArgs {
 }
 
 /// Request type for the `create_message_event` endpoint.
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct CreateMessageReqArgs {
     /// The room to send the event to.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub room_id: OwnedRoomId,
 
     /// The type of event to send.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub event_type: MessageLikeEventType,
 
     // /// The event content to send.
@@ -196,13 +222,13 @@ pub struct CreateMessageReqArgs {
     /// timeline.
     ///
     /// [timestamp massaging]: https://spec.matrix.org/latest/application-service-api/#timestamp-massaging
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(skip_serializing_if = "Option::is_none", rename = "ts")]
     pub timestamp: Option<UnixMillis>,
 
     /// The duration for which the event should receive sticky delivery guarantees.
     #[cfg(feature = "unstable-msc4354")]
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(
         default,
         deserialize_with = "crate::events::sticky::deserialize_query_duration",
@@ -213,7 +239,8 @@ pub struct CreateMessageReqArgs {
 }
 
 /// Response type for the `create_message_event` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct SendMessageResBody {
     /// A unique identifier for the event.
     pub event_id: OwnedEventId,

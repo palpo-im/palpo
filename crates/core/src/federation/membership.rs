@@ -2,6 +2,7 @@
 
 use itertools::Itertools;
 use reqwest::Url;
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -23,20 +24,29 @@ pub fn invite_user_request_v2(
     ))?;
     crate::sending::put(url).stuff(body)
 }
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct InviteUserReqArgs {
     /// The room ID that is about to be joined.
     ///
     /// Do not use this. Instead, use the `room_id` field inside the PDU.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub room_id: OwnedRoomId,
 
     /// The event ID for the join event.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub event_id: OwnedEventId,
 }
 
-#[derive(ToSchema, Deserialize, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Debug)]
 pub struct InviteUserReqBodyV2 {
     // /// The room ID that the user is being invited to.
     // #[salvo(parameter(parameter_in = Path))]
@@ -49,14 +59,14 @@ pub struct InviteUserReqBodyV2 {
     pub room_version: RoomVersionId,
 
     /// The invite event which needs to be signed.
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub event: Box<RawJsonValue>,
 
     /// State events to help the receiver of the invite identify the room.
     ///
     /// Since Matrix v1.16 these are full PDUs, formatted according to the room
     /// version, rather than stripped state events.
-    #[salvo(schema(value_type = Vec<Object>))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Vec<Object>)))]
     pub invite_room_state: Vec<Box<RawJsonValue>>,
 
     /// An optional list of servers the invited homeserver should attempt to
@@ -71,7 +81,8 @@ pub struct InviteUserReqBodyV2 {
 }
 crate::json_body_modifier!(InviteUserReqBodyV2);
 
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct InviteUserReqBodyV1 {
     /// The matrix ID of the user who sent the original
     /// `m.room.third_party_invite`.
@@ -98,36 +109,41 @@ pub struct InviteUserReqBodyV1 {
     pub unsigned: UnsignedEventContentV1,
 }
 
-#[derive(ToSchema, Serialize, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Deserialize, Debug)]
 pub struct InviteUserResBodyV2 {
     /// The signed invite event.
-    #[salvo(schema(value_type = Object))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object)))]
     pub event: Box<RawJsonValue>,
 }
 
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct InviteUserResBodyV1 {
     /// The signed invite event.
     #[serde(with = "crate::federation::serde::v1_pdu")]
-    #[salvo(schema(value_type = Object))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object)))]
     pub event: Box<RawJsonValue>,
 }
 
-#[derive(ToSchema, Deserialize, Serialize, Debug)]
-#[salvo(schema(value_type = Object))]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", salvo(schema(value_type = Object)))]
 pub struct SendJoinReqBody(
     /// The invite event which needs to be signed.
     pub Box<RawJsonValue>,
 );
 crate::json_body_modifier!(SendJoinReqBody);
 
-#[derive(ToSchema, Deserialize, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Debug)]
 pub struct SendJoinResBodyV2(
     /// The signed invite event.
     pub RoomStateV2,
 );
 
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct SendJoinResBodyV1(
     /// Full state of the room.
     ///
@@ -144,7 +160,8 @@ impl SendJoinResBodyV1 {
 }
 
 /// Full state of the room.
-#[derive(ToSchema, Deserialize, Serialize, Default, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Default, Clone, Debug)]
 pub struct RoomStateV2 {
     /// Whether `m.room.member` events have been omitted from `state`.
     ///
@@ -158,7 +175,7 @@ pub struct RoomStateV2 {
     /// If the request had `omit_members` set to `true`, then any events that
     /// are returned in `state` may be omitted from `auth_chain`, whether or
     /// not membership events are omitted from `state`.
-    #[salvo(schema(value_type = Vec<Object>))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Vec<Object>)))]
     pub auth_chain: Vec<Box<RawJsonValue>>,
 
     /// The room state.
@@ -167,7 +184,7 @@ pub struct RoomStateV2 {
     /// `m.room.member` may be omitted from the response to reduce the size
     /// of the response. If this is done, `members_omitted` must be set to
     /// `true`.
-    #[salvo(schema(value_type = Object))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object)))]
     pub state: Vec<Box<RawJsonValue>>,
 
     /// The signed copy of the membership event sent to other servers by the
@@ -175,7 +192,7 @@ pub struct RoomStateV2 {
     ///
     /// Required if the room version supports restricted join rules.
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[salvo(schema(value_type = Object))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object)))]
     pub event: Option<Box<RawJsonValue>>,
 
     /// A list of the servers active in the room (ie, those with joined members)
@@ -197,15 +214,16 @@ impl RoomStateV2 {
 }
 
 /// Full state of the room.
-#[derive(ToSchema, Deserialize, Serialize, Default, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Default, Clone, Debug)]
 pub struct RoomStateV1 {
     /// The full set of authorization events that make up the state of the room,
     /// and their authorization events, recursively.
-    #[salvo(schema(value_type = Vec<Object>))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Vec<Object>)))]
     pub auth_chain: Vec<Box<RawJsonValue>>,
 
     /// The room state.
-    #[salvo(schema(value_type = Vec<Object>))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Vec<Object>)))]
     pub state: Vec<Box<RawJsonValue>>,
 
     /// The signed copy of the membership event sent to other servers by the
@@ -213,7 +231,7 @@ pub struct RoomStateV1 {
     ///
     /// Required if the room version supports restricted join rules.
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[salvo(schema(value_type = Vec<Object>))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Vec<Object>)))]
     pub event: Option<Box<RawJsonValue>>,
 }
 impl RoomStateV1 {
@@ -227,13 +245,14 @@ impl RoomStateV1 {
 }
 
 /// Information included alongside an event that is not signed.
-#[derive(ToSchema, Clone, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct UnsignedEventContentV1 {
     /// An optional list of simplified events to help the receiver of the invite
     /// identify the room. The recommended events to include are the join
     /// rules, canonical alias, avatar, and name of the room.
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
-    #[salvo(schema(value_type = Vec<Object>))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Vec<Object>)))]
     pub invite_room_state: Vec<RawJson<AnyStrippedStateEvent>>,
 }
 
@@ -268,19 +287,28 @@ pub fn make_leave_request(
     ))?;
     Ok(crate::sending::get(url))
 }
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct MakeLeaveReqArgs {
     /// Room in which the event to be reported is located.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub room_id: OwnedRoomId,
 
     /// Event to report.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub user_id: OwnedUserId,
 }
 
 /// Response type for the `get_leave_event` endpoint.
-#[derive(ToSchema, Serialize, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Deserialize, Debug)]
 
 pub struct MakeLeaveResBody {
     /// The version of the room where the server is trying to leave.
@@ -292,7 +320,7 @@ pub struct MakeLeaveResBody {
     ///
     /// Note that events have a different format depending on the room version -
     /// check the room version specification for precise event formats.
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub event: Box<RawJsonValue>,
 }
 impl MakeLeaveResBody {
@@ -327,21 +355,30 @@ pub fn send_leave_request_v2(
     ))?;
     crate::sending::put(url).stuff(body)
 }
-#[derive(ToParameters, Deserialize, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Serialize, Debug)]
 pub struct SendLeaveReqArgsV2 {
     /// The room ID that is about to be left.
     ///
     /// Do not use this. Instead, use the `room_id` field inside the PDU.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub room_id: OwnedRoomId,
 
     /// The event ID for the leave event.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub event_id: OwnedEventId,
 }
 /// Request type for the `create_leave_event` endpoint.
-#[derive(ToSchema, Deserialize, Serialize, Debug)]
-#[salvo(schema(value_type = Object))]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", salvo(schema(value_type = Object)))]
 pub struct SendLeaveReqBody(
     /// The PDU.
     pub Box<RawJsonValue>,
@@ -373,16 +410,24 @@ pub fn send_join_request(
     crate::sending::put(url).stuff(body)
 }
 /// Request type for the `create_join_event` endpoint.
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct SendJoinArgs {
     /// The room ID that is about to be joined.
     ///
     /// Do not use this. Instead, use the `room_id` field inside the PDU.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub room_id: OwnedRoomId,
 
     /// The event ID for the join event.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub event_id: OwnedEventId,
 
     /// Indicates whether the calling server can accept a reduced response.
@@ -400,7 +445,7 @@ pub struct SendJoinArgs {
     /// `auth_chain` field.
     ///
     /// [Client-Server `/sync` response]: https://spec.matrix.org/latest/client-server-api/#get_matrixclientv3sync
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(default, skip_serializing_if = "crate::serde::is_default")]
     pub omit_members: bool,
 }
@@ -430,26 +475,35 @@ pub fn make_join_request(origin: &str, args: MakeJoinReqArgs) -> SendResult<Send
 }
 
 /// Request type for the `create_join_event_template` endpoint.
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct MakeJoinReqArgs {
     /// The room ID that is about to be joined.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub room_id: OwnedRoomId,
 
     /// The user ID the join event will be for.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub user_id: OwnedUserId,
 
     /// The room versions the sending server has support for.
     ///
     /// Defaults to `&[RoomVersionId::V1]`.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(default = "default_ver", skip_serializing_if = "is_default_ver")]
     pub ver: Vec<RoomVersionId>,
 }
 
 /// Response type for the `create_join_event_template` endpoint.
-#[derive(ToSchema, Serialize, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Deserialize, Debug)]
 
 pub struct MakeJoinResBody {
     /// The version of the room where the server is trying to join.
@@ -457,7 +511,7 @@ pub struct MakeJoinResBody {
     pub room_version: Option<RoomVersionId>,
 
     /// An unsigned template event.
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub event: Box<RawJsonValue>,
 }
 

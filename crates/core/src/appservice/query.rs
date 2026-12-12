@@ -6,6 +6,7 @@
 /// `/v1/` ([spec])
 ///
 /// [spec]: https://spec.matrix.org/latest/application-service-api/#get_matrixappv1roomsroomalias
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToParameters;
 use serde::Deserialize;
 use url::Url;
@@ -34,10 +35,17 @@ pub fn query_room_alias_request(
 }
 
 /// Request type for the `query_room_alias` endpoint.
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct QueryRoomAliasReqArgs {
     /// The room alias being queried.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub room_alias: OwnedRoomAliasId,
 }
 

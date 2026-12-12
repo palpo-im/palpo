@@ -9,6 +9,7 @@
 use std::borrow::Cow;
 
 use reqwest::Url;
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -50,8 +51,8 @@ pub fn push_events_request(
     crate::sending::put(url).stuff(body)
 }
 /// Request type for the `push_events` endpoint.
-
-#[derive(ToSchema, Deserialize, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Debug)]
 pub struct PushEventsReqBody {
     /// The transaction ID for this set of events.
     ///
@@ -140,7 +141,8 @@ impl DeviceLists {
 }
 
 /// Type for passing ephemeral data to application services.
-#[derive(Clone, Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize)]
 #[serde(untagged)]
 pub enum EphemeralData {
     /// A presence update for a user.
@@ -153,7 +155,7 @@ pub enum EphemeralData {
     Typing(TypingEvent),
 
     #[doc(hidden)]
-    #[salvo(schema(value_type = Object))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object)))]
     _Custom(_CustomEphemeralData),
 }
 
@@ -218,7 +220,8 @@ impl<'de> Deserialize<'de> for EphemeralData {
 
 /// Ephemeral data with an unknown type.
 #[doc(hidden)]
-#[derive(Debug, Clone, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Clone)]
 pub struct _CustomEphemeralData {
     /// The type of the data.
     data_type: String,
@@ -237,7 +240,8 @@ impl Serialize for _CustomEphemeralData {
 
 /// An event sent using send-to-device messaging with additional fields when pushed to an
 /// application service.
-#[derive(ToSchema, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug)]
 #[cfg(feature = "unstable-msc4203")]
 pub struct AnyAppserviceToDeviceEvent {
     /// The to-device event.

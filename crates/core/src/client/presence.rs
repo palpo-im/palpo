@@ -6,6 +6,7 @@
 /// [spec]: https://spec.matrix.org/latest/client-server-api/#put_matrixclientv3presenceuser_idstatus
 use std::time::Duration;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -22,7 +23,8 @@ use crate::presence::PresenceState;
 // };
 
 /// Request type for the `set_presence` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct SetPresenceReqBody {
     // /// The user whose presence state will be updated.
     // #[salvo(parameter(parameter_in = Path))]
@@ -61,7 +63,8 @@ pub struct SetPresenceReqBody {
 // }
 
 /// Response type for the `get_presence` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct PresenceResBody {
     /// The state message for this user if one was set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -78,7 +81,7 @@ pub struct PresenceResBody {
         default,
         skip_serializing_if = "Option::is_none"
     )]
-    #[salvo(schema(value_type = Option<u64>))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Option<u64>)))]
     pub last_active_ago: Option<Duration>,
 
     /// The user's presence state.

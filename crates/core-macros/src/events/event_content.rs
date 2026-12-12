@@ -138,7 +138,8 @@ impl EventContent {
             }
 
             #[doc = #redacted_doc]
-            #[derive(salvo::oapi::ToSchema, #serde::Deserialize, #serde::Serialize, Clone, Debug)]
+            #[cfg_attr(feature = "openapi", derive(salvo::oapi::ToSchema))]
+            #[derive(#serde::Deserialize, #serde::Serialize, Clone, Debug)]
             #vis struct #redacted_ident {
                 #( #redacted_fields, )*
             }
@@ -213,7 +214,8 @@ impl EventContent {
 
             Some(quote! {
                 #[doc = #possibly_redacted_doc]
-                #[derive(salvo::oapi::ToSchema, #serde::Deserialize, #serde::Serialize, Clone, Debug)]
+                #[cfg_attr(feature = "openapi", derive(salvo::oapi::ToSchema))]
+                #[derive(#serde::Deserialize, #serde::Serialize, Clone, Debug)]
                 #vis struct #possibly_redacted_ident {
                     #( #possibly_redacted_fields, )*
                 }
@@ -302,7 +304,8 @@ impl EventContent {
             }
 
             #[doc = #without_relation_doc]
-            #[derive(salvo::oapi::ToSchema, #serde::Deserialize, #serde::Serialize, Clone, Debug)]
+            #[cfg_attr(feature = "openapi", derive(salvo::oapi::ToSchema))]
+            #[derive(#serde::Deserialize, #serde::Serialize, Clone, Debug)]
             #vis struct #without_relation_ident #without_relation_struct_definition
 
             impl #without_relation_ident {

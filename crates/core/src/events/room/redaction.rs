@@ -3,6 +3,7 @@
 //! [`m.room.redaction`]: https://spec.matrix.org/latest/client-server-api/#mroomredaction
 
 use as_variant::as_variant;
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -24,7 +25,8 @@ mod event_serde;
 
 /// A possibly-redacted redaction event.
 #[allow(clippy::exhaustive_enums)]
-#[derive(ToSchema, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug)]
 pub enum RoomRedactionEvent {
     /// Original, unredacted form of the event.
     Original(OriginalRoomRedactionEvent),
@@ -35,7 +37,8 @@ pub enum RoomRedactionEvent {
 
 /// A possibly-redacted redaction event without a `room_id`.
 #[allow(clippy::exhaustive_enums)]
-#[derive(ToSchema, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug)]
 pub enum SyncRoomRedactionEvent {
     /// Original, unredacted form of the event.
     Original(OriginalSyncRoomRedactionEvent),
@@ -45,7 +48,8 @@ pub enum SyncRoomRedactionEvent {
 }
 
 /// Redaction event.
-#[derive(ToSchema, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug)]
 #[allow(clippy::exhaustive_structs)]
 pub struct OriginalRoomRedactionEvent {
     /// Data specific to the event type.
@@ -70,7 +74,7 @@ pub struct OriginalRoomRedactionEvent {
     pub room_id: OwnedRoomId,
 
     /// Additional key-value pairs not signed by the homeserver.
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub unsigned: RoomRedactionUnsigned,
 }
 
@@ -98,7 +102,8 @@ impl From<OriginalRoomRedactionEvent> for OriginalSyncRoomRedactionEvent {
 }
 
 /// Redacted redaction event.
-#[derive(ToSchema, Clone, Debug, Event)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Event)]
 #[allow(clippy::exhaustive_structs)]
 pub struct RedactedRoomRedactionEvent {
     /// Data specific to the event type.
@@ -118,12 +123,13 @@ pub struct RedactedRoomRedactionEvent {
     pub room_id: OwnedRoomId,
 
     /// Additional key-value pairs not signed by the homeserver.
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub unsigned: RedactedUnsigned,
 }
 
 /// Redaction event without a `room_id`.
-#[derive(ToSchema, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug)]
 #[allow(clippy::exhaustive_structs)]
 pub struct OriginalSyncRoomRedactionEvent {
     /// Data specific to the event type.
@@ -146,7 +152,7 @@ pub struct OriginalSyncRoomRedactionEvent {
 
     /// Additional key-value pairs not signed by the homeserver.
     /// TODO???
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub unsigned: RoomRedactionUnsigned,
 }
 
@@ -179,7 +185,8 @@ impl OriginalSyncRoomRedactionEvent {
 }
 
 /// Redacted redaction event without a `room_id`.
-#[derive(ToSchema, Clone, Debug, Event)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Event)]
 #[allow(clippy::exhaustive_structs)]
 pub struct RedactedSyncRoomRedactionEvent {
     /// Data specific to the event type.
@@ -196,12 +203,13 @@ pub struct RedactedSyncRoomRedactionEvent {
     pub origin_server_ts: UnixMillis,
 
     /// Additional key-value pairs not signed by the homeserver.
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub unsigned: RedactedUnsigned,
 }
 
 /// A redaction of an event.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, EventContent)]
 #[palpo_event(type = "m.room.redaction", kind = MessageLike, custom_redacted)]
 pub struct RoomRedactionEventContent {
     /// The ID of the event that was redacted.
@@ -248,7 +256,8 @@ impl RedactContent for RoomRedactionEventContent {
 }
 
 /// A redacted redaction event.
-#[derive(ToSchema, Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct RedactedRoomRedactionEventContent {
     /// The ID of the event that was redacted.
     ///
@@ -464,7 +473,8 @@ impl RedactionEvent for SyncRoomRedactionEvent {}
 
 /// Extra information about a redaction that is not incorporated into the
 /// event's hash.
-#[derive(ToSchema, Clone, Debug, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize)]
 pub struct RoomRedactionUnsigned {
     /// The time in milliseconds that has elapsed since the event was sent.
     ///

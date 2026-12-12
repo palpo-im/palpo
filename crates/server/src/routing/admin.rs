@@ -57,7 +57,7 @@ pub async fn auth_by_mas_secret(aa: crate::AuthArgs) -> AppResult<()> {
 }
 
 pub fn router() -> Router {
-    let mut admin = Router::new().oapi_tag("admin");
+    let mut admin = crate::routing::tagged(Router::new(), "admin");
     for v in ["_palpo/admin", "_synapse/admin"] {
         admin = admin.push(
             Router::with_path(v)
@@ -100,7 +100,8 @@ async fn home() -> &'static str {
 }
 
 /// Vendor admin capabilities are independent of the standard Client-Server versions.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn capabilities() -> JsonResult<serde_json::Value> {
     json_ok(serde_json::json!({"capabilities": {
         "room_aliases": true, "alias_delete_preserves_state": true, "room_members_pagination": true, "make_room_admin": true, "report_event_details": true,

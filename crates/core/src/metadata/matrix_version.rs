@@ -2,6 +2,7 @@ use std::cmp::Ordering;
 use std::fmt::{self, Display};
 use std::str::FromStr;
 
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::Serialize;
 
@@ -23,7 +24,8 @@ use crate::error::UnknownVersionError;
 /// depending on which Matrix versions you
 /// pass to [`try_into_http_request`](super::OutgoingRequest::try_into_http_request), see its
 /// respective documentation for more information.
-#[derive(ToSchema, Serialize, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum MatrixVersion {
     /// Matrix 1.0 was a release prior to the global versioning system and does not correspond to a
     /// version of the Matrix specification.

@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -14,7 +15,8 @@ use crate::{OwnedServerName, PrivOwnedStr};
 /// A focus can be any server powering the MatrixRTC session (SFU,
 /// MCU). It serves as a node to redistribute RTC streams.
 #[allow(deprecated)]
-#[derive(ToSchema, Clone, Debug, Serialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(tag = "type")]
 pub enum Focus {
     /// A LiveKit focus, as defined in the merged state of [MSC4195].
@@ -129,7 +131,8 @@ fn serialize_focus_data<T: Serialize>(object: &T) -> JsonObject {
 /// independently of the focus type.
 ///
 /// [MSC4195]: https://github.com/matrix-org/matrix-spec-proposals/pull/4195
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LivekitFocus {
     /// The alias where the LiveKit sessions can be reached.
     #[serde(rename = "livekit_alias", skip_serializing_if = "Option::is_none")]
@@ -194,7 +197,8 @@ impl LivekitFocus {
 /// This type does not implement `Deserialize` to prevent users from constructing the `_Custom`
 /// variant of [`Focus`] for a known `type`. Deserialize through [`Focus`] instead.
 #[doc(hidden)]
-#[derive(ToSchema, Clone, Debug, Serialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct CustomFocus {
     /// The type of focus.
     #[serde(rename = "type")]
@@ -202,7 +206,7 @@ pub struct CustomFocus {
 
     /// Remaining focus data.
     #[serde(flatten)]
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     data: JsonObject,
 }
 
@@ -210,7 +214,8 @@ pub struct CustomFocus {
 ///
 /// A focus can be any server powering the MatrixRTC session (SFU,
 /// MCU). It serves as a node to redistribute RTC streams.
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ActiveFocus {
     /// LiveKit is one possible type of SFU/Focus that can be used for a MatrixRTC session.
@@ -218,7 +223,8 @@ pub enum ActiveFocus {
 }
 
 /// The fields to describe the `active_foci`.
-#[derive(ToSchema, Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct ActiveLivekitFocus {
     /// The selection method used to select the LiveKit focus for the rtc session.
     pub focus_selection: FocusSelection,
@@ -240,7 +246,8 @@ impl ActiveLivekitFocus {
 
 /// How to select the active focus for LiveKit
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doc/string_enum.md"))]
-#[derive(ToSchema, Clone, Default, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Default, StringEnum)]
 #[palpo_enum(rename_all = "snake_case")]
 pub enum FocusSelection {
     /// Select the active focus by using the oldest membership and the oldest focus.

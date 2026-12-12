@@ -1,4 +1,4 @@
-use salvo::oapi::extract::*;
+use salvo::extract::*;
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -6,7 +6,8 @@ use crate::core::UnixMillis;
 use crate::{AppResult, EmptyResult, JsonResult, MatrixError, data, empty_ok, json_ok};
 
 /// Response for a single registration token
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct RegistrationTokenResponse {
     pub token: String,
     pub uses_allowed: Option<i64>,
@@ -28,13 +29,15 @@ impl From<data::user::RegistrationTokenInfo> for RegistrationTokenResponse {
 }
 
 /// Response for listing registration tokens
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct ListRegistrationTokensResponse {
     pub registration_tokens: Vec<RegistrationTokenResponse>,
 }
 
 /// Request body for creating a new registration token
-#[derive(Debug, Deserialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Deserialize)]
 pub struct CreateRegistrationTokenReqBody {
     /// The token string. If not provided, a random token will be generated.
     #[serde(default)]
@@ -52,7 +55,8 @@ pub struct CreateRegistrationTokenReqBody {
 }
 
 /// Request body for updating a registration token
-#[derive(Debug, Deserialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Deserialize)]
 pub struct UpdateRegistrationTokenReqBody {
     /// New maximum number of uses. Null means unlimited.
     /// Omit to leave unchanged.
@@ -65,7 +69,13 @@ pub struct UpdateRegistrationTokenReqBody {
 }
 
 /// Query parameters for listing registration tokens
-#[derive(Debug, Deserialize, ToParameters)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Debug, Deserialize)]
 pub struct ListRegistrationTokensQuery {
     /// Filter by validity. If true, only valid tokens are returned.
     /// If false, only invalid tokens are returned.
@@ -94,7 +104,11 @@ pub fn router() -> Router {
 ///
 /// Optional query parameter:
 /// - valid: Filter by validity (true/false)
-#[endpoint(operation_id = "list_registration_tokens")]
+#[cfg_attr(
+    feature = "openapi",
+    endpoint(operation_id = "list_registration_tokens")
+)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn list_registration_tokens(
     query: ListRegistrationTokensQuery,
 ) -> JsonResult<ListRegistrationTokensResponse> {
@@ -114,7 +128,11 @@ pub async fn list_registration_tokens(
 /// - length: Length of auto-generated token (default 16, max 64)
 /// - uses_allowed: Maximum number of uses (null for unlimited)
 /// - expiry_time: Expiry timestamp in milliseconds (null for no expiry)
-#[endpoint(operation_id = "create_registration_token")]
+#[cfg_attr(
+    feature = "openapi",
+    endpoint(operation_id = "create_registration_token")
+)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn create_registration_token(
     body: JsonBody<CreateRegistrationTokenReqBody>,
 ) -> AppResult<Json<RegistrationTokenResponse>> {
@@ -185,7 +203,8 @@ pub async fn create_registration_token(
 /// Get a specific registration token
 ///
 /// GET /_synapse/admin/v1/registration_tokens/{token}
-#[endpoint(operation_id = "get_registration_token")]
+#[cfg_attr(feature = "openapi", endpoint(operation_id = "get_registration_token"))]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn get_registration_token(
     token: PathParam<String>,
 ) -> JsonResult<RegistrationTokenResponse> {
@@ -203,7 +222,11 @@ pub async fn get_registration_token(
 /// Request body (all fields optional):
 /// - uses_allowed: New maximum number of uses (null for unlimited)
 /// - expiry_time: New expiry timestamp in milliseconds (null for no expiry)
-#[endpoint(operation_id = "update_registration_token")]
+#[cfg_attr(
+    feature = "openapi",
+    endpoint(operation_id = "update_registration_token")
+)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn update_registration_token(
     token: PathParam<String>,
     body: JsonBody<UpdateRegistrationTokenReqBody>,
@@ -245,7 +268,11 @@ pub async fn update_registration_token(
 /// Delete a registration token
 ///
 /// DELETE /_synapse/admin/v1/registration_tokens/{token}
-#[endpoint(operation_id = "delete_registration_token")]
+#[cfg_attr(
+    feature = "openapi",
+    endpoint(operation_id = "delete_registration_token")
+)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn delete_registration_token(token: PathParam<String>) -> EmptyResult {
     let token = token.into_inner();
     let deleted = data::user::delete_registration_token(&token).await?;

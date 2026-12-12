@@ -6,6 +6,7 @@
 //! the token. `/v1/` ([spec])
 //!
 //! [spec]: https://spec.matrix.org/latest/server-server-api/#get_matrixfederationv1openiduserinfo
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -21,16 +22,22 @@ use crate::OwnedUserId;
 // };
 
 /// Request type for the `get_openid_userinfo` endpoint.
-
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct UserInfoReqArgs {
     /// The OpenID access token to get information about the owner for.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub access_token: String,
 }
 
 /// Response type for the `get_openid_userinfo` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 
 pub struct UserInfoResBody {
     /// The Matrix User ID who generated the token.

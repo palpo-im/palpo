@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use salvo::oapi::extract::*;
+use salvo::extract::*;
 use salvo::prelude::*;
 
 use crate::core::client::key::{Failure, UploadSignaturesReqBody, UploadSignaturesResBody};
@@ -12,7 +12,8 @@ use crate::{AppResult, AuthArgs, DepotExt, JsonResult, data, json_ok};
 
 /// #POST /_matrix/client/r0/keys/signatures/upload
 /// Uploads end-to-end key signatures from the sender user.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn upload(
     _aa: AuthArgs,
     body: JsonBody<UploadSignaturesReqBody>,

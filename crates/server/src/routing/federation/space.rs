@@ -14,7 +14,8 @@ pub fn router() -> Router {
 ///
 /// Gets the space tree in a depth-first manner to locate child rooms of a given
 /// space.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn get_hierarchy(
     _aa: AuthArgs,
     args: HierarchyReqArgs,

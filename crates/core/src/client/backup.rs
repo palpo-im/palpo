@@ -2,6 +2,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
@@ -11,7 +12,8 @@ use crate::identifiers::CrossSigningOrDeviceSignatures;
 use crate::serde::{Base64, JsonObject, RawJson, RawJsonValue};
 
 /// A wrapper around a mapping of session IDs to key data.
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RoomKeyBackup {
     /// A map of session IDs to key data.
     pub sessions: BTreeMap<String, KeyBackupData>,
@@ -25,7 +27,8 @@ impl RoomKeyBackup {
 }
 
 /// The algorithm used for storing backups.
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "algorithm", content = "auth_data")]
 pub enum BackupAlgorithm {
     /// `m.megolm_backup.v1.curve25519-aes-sha2` backup algorithm.
@@ -72,16 +75,17 @@ impl From<MegolmBackupV1Curve25519AesSha2AuthData> for BackupAlgorithm {
 }
 
 /// The data for the `m.megolm_backup.v1.curve25519-aes-sha2` backup algorithm.
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct MegolmBackupV1Curve25519AesSha2AuthData {
     /// The curve25519 public key used to encrypt the backups, encoded in
     /// unpadded base64.
-    #[salvo(schema(value_type = String))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = String)))]
     pub public_key: Base64,
 
     /// Signatures of the auth_data as Signed JSON.
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub signatures: CrossSigningOrDeviceSignatures,
 }
 
@@ -97,20 +101,22 @@ impl MegolmBackupV1Curve25519AesSha2AuthData {
 
 /// The payload for a custom backup algorithm.
 #[doc(hidden)]
-#[derive(ToSchema, Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct CustomBackupAlgorithm {
     /// The backup algorithm.
     pub algorithm: String,
 
     /// The data of the algorithm.
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub auth_data: JsonObject,
 }
 
 /// Information about the backup key.
 ///
 /// To create an instance of this type.
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KeyBackupData {
     /// The index of the first message in the session that the key can decrypt.
     pub first_message_index: u64,
@@ -130,19 +136,20 @@ pub struct KeyBackupData {
 /// The encrypted algorithm-dependent data for backups.
 ///
 /// To create an instance of this type.
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EncryptedSessionData {
     /// Unpadded base64-encoded public half of the ephemeral key.
-    #[salvo(schema(value_type = String))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = String)))]
     pub ephemeral: Base64,
 
     /// Ciphertext, encrypted using AES-CBC-256 with PKCS#7 padding, encoded in
     /// base64.
-    #[salvo(schema(value_type = String))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = String)))]
     pub ciphertext: Base64,
 
     /// First 8 bytes of MAC key, encoded in base64.
-    #[salvo(schema(value_type = String))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = String)))]
     pub mac: Base64,
 }
 
@@ -165,8 +172,8 @@ pub struct EncryptedSessionData {
 //     }
 // };
 /// Response type for the `add_backup_keys_for_room` endpoint.
-
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct ModifyKeysResBody {
     /// An opaque string representing stored keys in the backup.
     ///
@@ -204,10 +211,11 @@ impl ModifyKeysResBody {
 // };
 
 /// Request type for the `add_backup_keys_for_session` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct AddKeysForSessionReqBody(
     /// The key information to store.
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub KeyBackupData,
 );
 
@@ -229,15 +237,16 @@ pub struct AddKeysForSessionReqBody(
 // };
 
 /// Request type for the `create_backup_version` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct CreateVersionReqBody(
     /// The algorithm used for storing backups.
     pub RawJson<BackupAlgorithm>,
 );
 
 /// Response type for the `create_backup_version` endpoint.
-
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct CreateVersionResBody {
     /// The backup version.
     pub version: String,
@@ -266,7 +275,8 @@ impl CreateVersionResBody {
 // };
 
 /// Request type for the `add_backup_keys` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct AddKeysReqBody {
     /// A map of room IDs to session IDs to key data to store.
     pub rooms: BTreeMap<OwnedRoomId, RoomKeyBackup>,
@@ -290,14 +300,21 @@ pub struct AddKeysReqBody {
 // };
 
 /// Request type for the `delete_backup_keys_for_room` endpoint.
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct KeysForRoomReqArgs {
     /// The backup version from which to delete keys.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub version: i64,
 
     /// The ID of the room to delete keys from.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub room_id: OwnedRoomId,
 }
 
@@ -367,8 +384,8 @@ pub struct KeysForRoomReqArgs {
 // };
 
 /// Response type for the `get_backup_info` endpoint.
-
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct VersionResBody {
     /// The algorithm used for storing backups.
     #[serde(flatten)]
@@ -494,10 +511,11 @@ pub(crate) struct AlgorithmWithData {
 // };
 
 /// Request type for the `get_backup_keys_for_room` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct AddKeysForRoomReqBody {
     /// A map of session IDs to key data.
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     pub sessions: BTreeMap<String, KeyBackupData>,
 }
 
@@ -527,19 +545,26 @@ impl AddKeysForRoomReqBody {
 // };
 
 /// Request type for the `get_backup_keys_for_session` endpoint.
-
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct KeysForSessionReqArgs {
     /// The backup version to retrieve keys from.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub version: i64,
 
     /// The ID of the room that the requested key is for.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub room_id: OwnedRoomId,
 
     /// The ID of the megolm session whose key is requested.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub session_id: String,
 }
 
@@ -583,8 +608,8 @@ pub struct KeysForSessionReqArgs {
 // }
 
 /// Response type for the `get_backup_keys` endpoint.
-
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct KeysResBody {
     /// A map from room IDs to session IDs to key data.
     pub rooms: BTreeMap<OwnedRoomId, RawJson<RoomKeyBackup>>,
@@ -596,7 +621,8 @@ impl KeysResBody {
     }
 }
 
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct KeysForRoomResBody {
     /// A map from session IDs to key data for the requested room.
     pub sessions: BTreeMap<String, KeyBackupData>,
@@ -626,7 +652,8 @@ impl KeysForRoomResBody {
 // };
 
 /// Request type for the `update_backup_version` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct UpdateVersionReqBody(
     /// The algorithm used for storing backups.
     pub BackupAlgorithm,

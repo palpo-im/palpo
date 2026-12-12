@@ -1,4 +1,4 @@
-use salvo::oapi::extract::{JsonBody, PathParam};
+use salvo::extract::{JsonBody, PathParam};
 use salvo::prelude::*;
 use serde_json::Map;
 
@@ -10,7 +10,8 @@ pub fn authed_router() -> Router {
     Router::with_path("appservice/{appservice_id}/ping").post(ping)
 }
 
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn ping(
     _aa: AuthArgs,
     appservice_id: PathParam<OwnedTransactionId>,

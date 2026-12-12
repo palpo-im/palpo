@@ -4,6 +4,7 @@ pub mod room;
 pub mod server;
 pub mod user;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -11,7 +12,8 @@ use crate::PrivOwnedStr;
 use crate::serde::StringEnum;
 
 /// The payload for policy rule events.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct PolicyRuleEventContent {
     /// The entity affected by this rule.
     ///
@@ -42,7 +44,8 @@ impl PolicyRuleEventContent {
 ///
 /// This type is used when it's not obvious whether the content is redacted or
 /// not.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct PossiblyRedactedPolicyRuleEventContent {
     /// The entity affected by this rule.
     ///
@@ -62,7 +65,8 @@ pub struct PossiblyRedactedPolicyRuleEventContent {
 
 /// The possible actions that can be taken.
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/doc/string_enum.md"))]
-#[derive(ToSchema, Clone, StringEnum)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, StringEnum)]
 #[non_exhaustive]
 pub enum Recommendation {
     /// Entities affected by the rule should be banned from participation where

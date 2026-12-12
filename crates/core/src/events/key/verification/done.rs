@@ -2,6 +2,7 @@
 //!
 //! [`m.key.verification.done`]: https://spec.matrix.org/latest/client-server-api/#mkeyverificationdone
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -13,7 +14,8 @@ use crate::macros::EventContent;
 ///
 /// Event signaling that the interactive key verification has successfully
 /// concluded.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug, EventContent)]
 #[palpo_event(type = "m.key.verification.done", kind = ToDevice)]
 pub struct ToDeviceKeyVerificationDoneEventContent {
     /// An opaque identifier for the verification process.
@@ -35,7 +37,8 @@ impl ToDeviceKeyVerificationDoneEventContent {
 ///
 /// Event signaling that the interactive key verification has successfully
 /// concluded.
-#[derive(ToSchema, Deserialize, Serialize, Clone, Debug, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Clone, Debug, EventContent)]
 #[palpo_event(type = "m.key.verification.done", kind = MessageLike)]
 pub struct KeyVerificationDoneEventContent {
     /// Relation signaling which verification request this event is responding

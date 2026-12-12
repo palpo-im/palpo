@@ -3,6 +3,7 @@
 use std::cmp::Ordering;
 use std::str::FromStr;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::{Components, RefOr, Schema, ToSchema};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -194,6 +195,7 @@ impl<'de> Deserialize<'de> for RoomVersionId {
     }
 }
 
+#[cfg(feature = "openapi")]
 impl ToSchema for RoomVersionId {
     fn to_schema(components: &mut Components) -> RefOr<Schema> {
         <String>::to_schema(components)

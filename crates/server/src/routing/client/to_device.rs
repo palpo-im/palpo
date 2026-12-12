@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use salvo::oapi::extract::*;
+use salvo::extract::*;
 use salvo::prelude::*;
 use ulid::Ulid;
 
@@ -25,7 +25,8 @@ pub fn authed_router() -> Router {
 
 /// #PUT /_matrix/client/r0/sendToDevice/{event_type}/{txn_id}
 /// Send a to-device event to a set of client devices.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn send_to_device(
     _aa: AuthArgs,
     args: SendEventToDeviceReqArgs,
@@ -123,7 +124,8 @@ const MAX_EVENT_LIMIT: usize = 1000;
 /// can replace the dehydrated device.
 ///
 /// [MSC3814]: https://github.com/matrix-org/matrix-spec-proposals/pull/3814
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn for_dehydrated(
     _aa: AuthArgs,
     args: DehydratedDeviceEventsReqArgs,
@@ -150,7 +152,8 @@ pub(super) async fn for_dehydrated(
 /// just returned.
 ///
 /// [MSC3814]: https://github.com/matrix-org/matrix-spec-proposals/pull/3814
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn for_dehydrated_legacy(
     _aa: AuthArgs,
     args: DehydratedDeviceEventsReqArgs,

@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, btree_map};
 
 use reqwest::Url;
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
@@ -42,7 +43,8 @@ pub fn directory_request(origin: &str, room_alias: &RoomAliasId) -> SendResult<S
 // }
 
 /// Response type for the `get_room_information` endpoint.
-#[derive(ToSchema, Serialize, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Deserialize, Debug)]
 
 pub struct RoomInfoResBody {
     /// Room ID mapped to queried alias.
@@ -85,25 +87,31 @@ pub fn profile_request(origin: &str, args: ProfileReqArgs) -> SendResult<SendReq
 }
 
 /// Request type for the `get_profile_information` endpoint.
-
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct ProfileReqArgs {
     /// User ID to query.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub user_id: OwnedUserId,
 
     /// Profile field to query.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub field: Option<ProfileFieldName>,
 }
 
 /// Response type for the `get_profile_information` endpoint.
-#[derive(ToSchema, Serialize, Deserialize, Default, Debug, Clone)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Deserialize, Default, Debug, Clone)]
 pub struct ProfileResBody {
     /// The profile fields in the response.
     #[serde(flatten)]
-    #[salvo(schema(value_type = Object, additional_properties = true))]
+    #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object, additional_properties = true)))]
     data: BTreeMap<String, JsonValue>,
 }
 
@@ -180,10 +188,16 @@ impl Extend<ProfileFieldValue> for ProfileResBody {
 
 /// Request parameters for the MSC4495 presence recipients query.
 #[cfg(feature = "unstable-msc4495")]
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct PresenceRecipientsReqArgs {
     /// The local user whose current recipients are requested.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub user_id: OwnedUserId,
 }
 
@@ -211,7 +225,8 @@ pub fn presence_recipients_request(
 
 /// Response body for the MSC4495 presence recipients query.
 #[cfg(feature = "unstable-msc4495")]
-#[derive(ToSchema, Serialize, Deserialize, Debug, Clone)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct PresenceRecipientsResBody {
     /// The stream ID of the current recipient set.
     pub stream_id: i64,
@@ -258,11 +273,11 @@ impl IntoIterator for ProfileResBody {
 // };
 
 /// Request type for the `get_custom_information` endpoint.
-
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct CustomReqBody {
     /// The type of query to make.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
     pub query_type: String,
 
     /// The query parameters.
@@ -270,8 +285,9 @@ pub struct CustomReqBody {
 }
 
 /// Response type for the `get_custom_information` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
-#[salvo(schema(value_type = Object))]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
+#[cfg_attr(feature = "openapi", salvo(schema(value_type = Object)))]
 pub struct CustomResBody(
     /// The body of the response.
     pub JsonValue,

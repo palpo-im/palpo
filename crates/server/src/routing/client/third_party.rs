@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use salvo::oapi::extract::*;
+use salvo::extract::*;
 use salvo::prelude::*;
 
 use crate::core::third_party::*;
@@ -70,7 +70,8 @@ fn encode_query_value(value: &str) -> String {
 ///
 /// Fetches metadata about all third party protocols supported by the homeserver.
 /// Forwards requests to all registered appservices that declare protocols.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn protocols(_aa: AuthArgs) -> JsonResult<ProtocolsResBody> {
     let mut result = BTreeMap::new();
 
@@ -107,7 +108,8 @@ async fn protocols(_aa: AuthArgs) -> JsonResult<ProtocolsResBody> {
 /// # `GET /_matrix/client/v3/thirdparty/protocol/{protocol}`
 ///
 /// Fetches metadata about a specific third party protocol.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn get_protocol(_aa: AuthArgs, protocol: PathParam<String>) -> JsonResult<ProtocolResBody> {
     let protocol_id = protocol.into_inner();
 
@@ -139,7 +141,8 @@ async fn get_protocol(_aa: AuthArgs, protocol: PathParam<String>) -> JsonResult<
 /// # `GET /_matrix/client/v3/thirdparty/location`
 ///
 /// Retrieve third party locations from a Matrix room alias.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn locations(_aa: AuthArgs, req: &mut Request) -> JsonResult<LocationsResBody> {
     let alias = req
         .query::<String>("alias")
@@ -178,7 +181,8 @@ async fn locations(_aa: AuthArgs, req: &mut Request) -> JsonResult<LocationsResB
 /// # `GET /_matrix/client/v3/thirdparty/location/{protocol}`
 ///
 /// Retrieve Matrix portal rooms that lead to the matched third party location.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn protocol_locations(
     _aa: AuthArgs,
     protocol: PathParam<String>,
@@ -228,7 +232,8 @@ async fn protocol_locations(
 /// # `GET /_matrix/client/v3/thirdparty/user`
 ///
 /// Retrieve third party users from a Matrix User ID.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn users(_aa: AuthArgs, req: &mut Request) -> JsonResult<UsersResBody> {
     let userid = req
         .query::<String>("userid")
@@ -267,7 +272,8 @@ async fn users(_aa: AuthArgs, req: &mut Request) -> JsonResult<UsersResBody> {
 /// # `GET /_matrix/client/v3/thirdparty/user/{protocol}`
 ///
 /// Retrieve Matrix users bridged to the matched third party users.
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn protocol_users(
     _aa: AuthArgs,
     protocol: PathParam<String>,

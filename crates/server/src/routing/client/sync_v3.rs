@@ -41,7 +41,8 @@ use crate::{AuthArgs, DepotExt, JsonResult, json_ok};
 ///
 /// - Sync is handled in an async task, multiple requests from the same device with the same
 /// `since` will be cached
-#[endpoint]
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub(super) async fn sync_events_v3(
     _aa: AuthArgs,
     args: sync_events::v3::SyncEventsReqArgs,

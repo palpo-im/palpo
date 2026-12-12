@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use reqwest::Url;
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -33,20 +34,28 @@ pub fn content_request(origin: &str, args: ContentReqArgs) -> SendResult<SendReq
 }
 
 /// Request type for the `get_media_content` endpoint.
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct ContentReqArgs {
     /// The server name from the mxc:// URI (the authoritory component).
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub server_name: OwnedServerName,
 
     /// The media ID from the mxc:// URI (the path component).
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub media_id: String,
 
     /// Whether to fetch media deemed remote.
     ///
     /// Used to prevent routing loops. Defaults to `true`.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(
         default = "crate::serde::default_true",
         skip_serializing_if = "crate::serde::is_true"
@@ -58,7 +67,7 @@ pub struct ContentReqArgs {
     /// uploaded.
     ///
     /// The default value is 20 seconds.
-    #[salvo(parameter(parameter_in = Query, value_type = u64))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query, value_type = u64)))]
     #[serde(
         with = "crate::serde::duration::ms",
         default = "crate::client::media::default_download_timeout",
@@ -71,28 +80,37 @@ pub struct ContentReqArgs {
     ///
     /// Unless explicitly set to `true`, the server must return the media
     /// content itself.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(default, skip_serializing_if = "crate::serde::is_default")]
     pub allow_redirect: bool,
 }
 
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct ContentWithFileNameReqArgs {
     /// The server name from the mxc:// URI (the authoritory component).
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub server_name: OwnedServerName,
 
     /// The media ID from the mxc:// URI (the path component).
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub media_id: String,
 
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub filename: String,
 
     /// Whether to fetch media deemed remote.
     ///
     /// Used to prevent routing loops. Defaults to `true`.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(
         default = "crate::serde::default_true",
         skip_serializing_if = "crate::serde::is_true"
@@ -104,7 +122,7 @@ pub struct ContentWithFileNameReqArgs {
     /// uploaded.
     ///
     /// The default value is 20 seconds.
-    #[salvo(parameter(parameter_in = Query, value_type = u64))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query, value_type = u64)))]
     #[serde(
         with = "crate::serde::duration::ms",
         default = "crate::client::media::default_download_timeout",
@@ -117,7 +135,7 @@ pub struct ContentWithFileNameReqArgs {
     ///
     /// Unless explicitly set to `true`, the server must return the media
     /// content itself.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(default, skip_serializing_if = "crate::serde::is_default")]
     pub allow_redirect: bool,
 }
@@ -188,7 +206,6 @@ pub struct ContentWithFileNameReqArgs {
 /// `/v3/` ([spec])
 ///
 /// [spec]: https://spec.matrix.org/latest/client-server-api/#post_matrixmediav3upload
-
 // const METADATA: Metadata = metadata! {
 //     method: POST,
 //     rate_limited: true,
@@ -198,24 +215,30 @@ pub struct ContentWithFileNameReqArgs {
 //         1.1 => "/_matrix/media/v3/upload",
 //     }
 // };
-
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct CreateContentReqArgs {
     /// The name of the file being uploaded.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filename: Option<String>,
 
     /// The content type of the file being uploaded.
     #[serde(rename = "content-type")]
-    #[salvo(parameter(parameter_in = Header))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Header)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "header"))))]
     pub content_type: Option<String>,
 
     /// Should the server return a blurhash or not.
     ///
     /// This uses the unstable prefix in
     /// [MSC2448](https://github.com/matrix-org/matrix-spec-proposals/pull/2448).
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(
         default,
         skip_serializing_if = "crate::serde::is_default",
@@ -225,7 +248,8 @@ pub struct CreateContentReqArgs {
 }
 
 /// Response type for the `create_media_content` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct CreateContentResBody {
     /// The MXC URI for the uploaded content.
     pub content_uri: OwnedMxcUri,
@@ -263,14 +287,22 @@ impl CreateContentResBody {
 // };
 
 /// Request type for the `create_content_async` endpoint.
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct UploadContentReqArgs {
     /// The server name from the mxc:// URI (the authoritory component).
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub server_name: OwnedServerName,
 
     /// The media ID from the mxc:// URI (the path component).
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub media_id: String,
 
     /// The file contents to upload.
@@ -278,11 +310,13 @@ pub struct UploadContentReqArgs {
     // pub file: Vec<u8>,
 
     /// The content type of the file being uploaded.
-    #[salvo(rename="content-type", parameter(parameter_in = Header))]
+    #[serde(rename = "content-type")]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Header)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "header"))))]
     pub content_type: Option<String>,
 
     /// The name of the file being uploaded.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub filename: Option<String>,
     // TODO: How does this and msc2448 (blurhash) interact?
@@ -304,24 +338,33 @@ pub struct UploadContentReqArgs {
 // };
 
 /// Request type for the `get_media_content_as_filename` endpoint.
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct ContentAsFileNameReqArgs {
     /// The server name from the mxc:// URI (the authoritory component).
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub server_name: OwnedServerName,
 
     /// The media ID from the mxc:// URI (the path component).
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub media_id: String,
 
     /// The filename to return in the `Content-Disposition` header.
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub filename: String,
 
     /// Whether to fetch media deemed remote.
     ///
     /// Used to prevent routing loops. Defaults to `true`.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(
         default = "crate::serde::default_true",
         skip_serializing_if = "crate::serde::is_true"
@@ -333,7 +376,7 @@ pub struct ContentAsFileNameReqArgs {
     /// uploaded.
     ///
     /// The default value is 20 seconds.
-    #[salvo(parameter(parameter_in = Query, value_type = u64))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query, value_type = u64)))]
     #[serde(
         with = "crate::serde::duration::ms",
         default = "crate::client::media::default_download_timeout",
@@ -346,7 +389,7 @@ pub struct ContentAsFileNameReqArgs {
     ///
     /// Unless explicitly set to `true`, the server must return the media
     /// content itself.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(default, skip_serializing_if = "crate::serde::is_default")]
     pub allow_redirect: bool,
 }

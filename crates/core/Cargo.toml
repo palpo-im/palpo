@@ -11,6 +11,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
+openapi = ["salvo/oapi"]
 unstable-msc4563 = []
 html = []
 markdown = ["dep:pulldown-cmark"]
@@ -130,7 +131,7 @@ html5ever = { workspace = true }
 hmac = { workspace = true }
 http = { workspace = true }
 http-auth = { workspace = true }
-indexmap = { workspace = true }
+indexmap = { workspace = true, features = ["serde"] }
 itertools = { workspace = true }
 js_option = { workspace = true }
 js_int = { version = "0.2.2", features = ["serde"], optional = true }
@@ -151,7 +152,7 @@ rand = { workspace = true }
 # redis = { workspace = true }
 regex = { workspace = true }
 reqwest = { workspace = true, features = ["json"] }
-salvo = { workspace = true, features = ["jwt-auth", "oapi", "proxy", "serve-static", "sse", "size-limiter"] }
+salvo = { workspace = true, features = ["jwt-auth", "proxy", "serve-static", "sse", "size-limiter"] }
 sanitize-filename = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_html_form = { workspace = true }

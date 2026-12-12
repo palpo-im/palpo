@@ -4,6 +4,7 @@
 /// `/v3/` ([spec])
 ///
 /// [spec]: https://spec.matrix.org/latest/client-server-api/#get_matrixclientv3roomsroomidaliases
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -30,7 +31,8 @@ use crate::{OwnedRoomAliasId, OwnedRoomId, OwnedServerName};
 // }
 
 /// Response type for the `aliases` endpoint.
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct AliasesResBody {
     /// The server's local aliases on the room.
     pub aliases: Vec<OwnedRoomAliasId>,
@@ -69,8 +71,8 @@ impl AliasesResBody {
 // }
 
 /// Response type for the `get_alias` endpoint.
-
-#[derive(ToSchema, Serialize, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Deserialize, Debug)]
 pub struct AliasResBody {
     /// The room ID for this room alias.
     pub room_id: OwnedRoomId,
@@ -102,8 +104,8 @@ impl AliasResBody {
 // };
 
 /// Request type for the `create_alias` endpoint.
-
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 pub struct SetAliasReqBody {
     // /// The room alias to set.
     // #[salvo(parameter(parameter_in = Path))]

@@ -6,7 +6,7 @@
 //! "server notices room". The endpoint finds or creates a shared room between
 //! the server user and the target user, then sends the event there.
 
-use salvo::oapi::extract::*;
+use salvo::extract::*;
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::value::to_raw_value;
@@ -32,7 +32,8 @@ pub fn router() -> Router {
     Router::new().push(Router::with_path("v1/send_server_notice").post(send_server_notice))
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Deserialize)]
 pub struct SendServerNoticeReqBody {
     /// The Matrix user ID to send the notice to
     pub user_id: String,
@@ -46,7 +47,8 @@ pub struct SendServerNoticeReqBody {
     pub state_key: Option<String>,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Serialize)]
 pub struct SendServerNoticeResponse {
     /// The event ID of the sent notice
     pub event_id: String,
@@ -56,7 +58,8 @@ pub struct SendServerNoticeResponse {
 ///
 /// Send a server notice to a user.
 /// Finds a shared room between the server user and target user, then sends the event.
-#[endpoint(operation_id = "send_server_notice")]
+#[cfg_attr(feature = "openapi", endpoint(operation_id = "send_server_notice"))]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn send_server_notice(
     body: JsonBody<SendServerNoticeReqBody>,
 ) -> JsonResult<SendServerNoticeResponse> {

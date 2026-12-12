@@ -1,3 +1,4 @@
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToParameters;
 use serde::Deserialize;
 
@@ -46,13 +47,20 @@ impl AuthedInfo {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, ToParameters)]
-#[salvo(parameters(default_parameter_in = Query))]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "openapi", salvo(parameters(default_parameter_in = Query)))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
 pub struct AuthArgs {
     pub user_id: Option<String>,
     pub device_id: Option<String>,
     pub access_token: Option<String>,
-    #[salvo(parameter(parameter_in = Header))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Header)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "header"))))]
     pub authorization: Option<String>,
 
     #[serde(default = "default_false")]

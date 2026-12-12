@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, btree_map};
 use std::ops::Deref;
 
+#[cfg(feature = "openapi")]
 use salvo::oapi::ToSchema;
 use serde::{Deserialize, Serialize};
 
@@ -25,7 +26,8 @@ use crate::macros::EventContent;
 ///
 /// [`OriginalSyncPollStartEvent::compile_results()`]: super::start::OriginalSyncPollStartEvent::compile_results
 /// [`UnstablePollEndEventContent`]: super::unstable_end::UnstablePollEndEventContent
-#[derive(ToSchema, Clone, Debug, Serialize, Deserialize, EventContent)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize, EventContent)]
 #[palpo_event(type = "m.poll.end", kind = MessageLike)]
 pub struct PollEndEventContent {
     /// The text representation of the results.
@@ -79,7 +81,8 @@ impl PollEndEventContent {
 /// A block for the results of a poll.
 ///
 /// This is a map of answer ID to number of votes.
-#[derive(ToSchema, Clone, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PollResultsContentBlock(BTreeMap<String, u64>);
 
 impl PollResultsContentBlock {

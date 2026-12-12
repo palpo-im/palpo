@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 
 use reqwest::Url;
+#[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize, Serializer};
@@ -38,22 +39,28 @@ pub fn public_rooms_request(origin: &str, body: PublicRoomsReqBody) -> SendResul
 
 /// Query parameters for the federation GET directory endpoint. Unlike the
 /// client GET endpoint, federation supports selecting an appservice network.
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct PublicRoomsReqArgs {
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub limit: Option<usize>,
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub since: Option<String>,
     #[serde(default)]
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub include_all_networks: bool,
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     pub third_party_instance_id: Option<String>,
 }
 
 /// Request type for the `get_filtered_public_rooms` endpoint.
-
-#[derive(ToSchema, Deserialize, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Debug)]
 pub struct PublicRoomsReqBody {
     /// Limit for the number of results to return.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -89,8 +96,8 @@ crate::json_body_modifier!(PublicRoomsReqBody);
 // };
 
 /// Response type for the `discover_homeserver` endpoint.
-
-#[derive(ToSchema, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Debug)]
 pub struct ServerResBody {
     /// The server name to delegate server-server communications to, with
     /// optional port.
@@ -131,8 +138,8 @@ pub fn remote_server_keys_batch_request(
 }
 
 /// Request type for the `fetch_remote_server_keys_batch` endpoint.
-
-#[derive(ToSchema, Deserialize, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Debug)]
 pub struct RemoteServerKeysBatchReqBody {
     /// The query criteria.
     ///
@@ -149,7 +156,8 @@ pub struct RemoteServerKeysBatchReqBody {
 crate::json_body_modifier!(RemoteServerKeysBatchReqBody);
 
 /// Response type for the `fetch_remote_server_keys_batch` endpoint.
-#[derive(ToSchema, Serialize, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Deserialize, Debug)]
 
 pub struct RemoteServerKeysBatchResBody {
     /// The queried server's keys, signed by the notary server.
@@ -190,10 +198,17 @@ pub fn remote_server_keys_request(
 }
 
 /// Request type for the `fetch_remote_server_keys` endpoint.
-#[derive(ToParameters, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToParameters))]
+#[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
+#[cfg_attr(
+    not(feature = "openapi"),
+    salvo(extract(default_source(from = "query")))
+)]
+#[derive(Deserialize, Debug)]
 pub struct RemoteServerKeysReqArgs {
     /// The server's DNS name to query
-    #[salvo(parameter(parameter_in = Path))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Path)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "param"))))]
     pub server_name: OwnedServerName,
 
     /// A millisecond POSIX timestamp in milliseconds indicating when the
@@ -202,13 +217,14 @@ pub struct RemoteServerKeysReqArgs {
     ///
     /// If not supplied, the current time as determined by the receiving server
     /// is used.
-    #[salvo(parameter(parameter_in = Query))]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Query)))]
     #[serde(default = "UnixMillis::now")]
     pub minimum_valid_until_ts: UnixMillis,
 }
 
 /// Response type for the `fetch_remote_server_keys` endpoint.
-#[derive(ToSchema, Deserialize, Serialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Serialize, Debug)]
 
 pub struct RemoteServerKeysResBody {
     /// The queried server's keys, signed by the notary server.
@@ -238,7 +254,8 @@ impl RemoteServerKeysResBody {
 // };
 
 /// Response type for the `get_server_version` endpoint.
-#[derive(ToSchema, Serialize, Default, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Default, Debug)]
 
 pub struct ServerVersionResBody {
     /// Information about the homeserver implementation
@@ -267,7 +284,8 @@ impl ServerVersionResBody {
 // };
 
 /// Response type for the `get_server_versions` endpoint.
-#[derive(ToSchema, Serialize, Default, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Serialize, Default, Debug)]
 
 pub struct ServerVersionsResBody {
     /// A list of Matrix Server API protocol versions supported by the
@@ -302,7 +320,8 @@ pub fn server_keys_request(origin: &str) -> SendResult<SendRequest> {
 }
 
 /// Response type for the `get_server_keys` endpoint.
-#[derive(ToSchema, Deserialize, Debug)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Deserialize, Debug)]
 
 pub struct ServerKeysResBody(
     /// Queried server key, signed by the notary server.
