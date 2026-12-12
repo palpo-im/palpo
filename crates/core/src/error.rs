@@ -281,10 +281,7 @@ impl fmt::Display for UnknownVersionError {
 
 impl StdError for UnknownVersionError {}
 
-/// An error that happens when an incorrect amount of arguments have been passed to [`PathBuilder`]
-/// parts formatting.
-///
-/// [`PathBuilder`]: super::path_builder::PathBuilder
+/// An endpoint received the wrong number of path arguments.
 #[derive(Debug)]
 pub struct IncorrectArgumentCount {
     /// The expected amount of arguments.
