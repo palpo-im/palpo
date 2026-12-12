@@ -1,4 +1,5 @@
-use salvo::prelude::*;
+#[cfg(feature = "openapi")]
+use salvo::prelude::endpoint;
 
 use crate::core::client::rtc::transports::{RtcTransportsResBody, StableRtcTransportsResBody};
 use crate::{AuthArgs, JsonResult, MatrixError, config, json_ok};

@@ -4,7 +4,9 @@ use std::string::FromUtf8Error;
 
 use async_trait::async_trait;
 use palpo_core::MatrixError;
-use salvo::http::{Method, StatusCode, StatusError};
+#[cfg(feature = "openapi")]
+use salvo::http::StatusError;
+use salvo::http::{Method, StatusCode};
 #[cfg(feature = "openapi")]
 use salvo::oapi::{self, EndpointOutRegister, ToSchema};
 use salvo::prelude::{Depot, Request, Response, Writer};
