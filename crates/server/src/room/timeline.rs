@@ -1141,7 +1141,13 @@ async fn lookup_existing_transaction_pdu(
     {
         return Ok(Some((get_pdu(&event_id).await?, false)));
     }
-    let redacts_target = pdu_builder_redacts_id(pdu_builder, room_version);
+    // Only /redact includes the target in its URL. A retry of /send with a
+    // changed redaction body still identifies the original transaction.
+    let redacts_target = if endpoint.starts_with("room/redact/") {
+        pdu_builder_redacts_id(pdu_builder, room_version)
+    } else {
+        None
+    };
     if let Some(event_id) = data::room::transaction_id::find_published_transaction_event(
         txn_id,
         sender,
@@ -1202,7 +1208,11 @@ pub(crate) async fn build_and_append_pdu_with_transaction(
     state_lock: &RoomMutexGuard,
     transaction: Option<(&str, &TransactionId, Option<&DeviceId>)>,
 ) -> AppResult<SnPduEvent> {
-    if let Some((endpoint, _, device_id)) = transaction {
+    if let Some((endpoint, txn_id, device_id)) = transaction {
+        pdu_builder.unsigned.insert(
+            "transaction_id".to_owned(),
+            serde_json::value::to_raw_value(txn_id)?,
+        );
         pdu_builder.transaction_endpoint = Some(endpoint.to_owned());
         pdu_builder.transaction_device = device_id.map(ToOwned::to_owned);
     }
