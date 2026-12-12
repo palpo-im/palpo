@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::macros::config_example;
 
-#[config_example(filename = "palpo-example.toml", section = "url_preview")]
+#[config_example(section = "url_preview")]
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct UrlPreviewConfig {
     /// Ordered MSC4417 application-service providers. Empty disables delegation.

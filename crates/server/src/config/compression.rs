@@ -2,7 +2,7 @@ use serde::Deserialize;
 
 use crate::macros::config_example;
 
-#[config_example(filename = "palpo-example.toml", section = "compression")]
+#[config_example(section = "compression")]
 #[derive(Clone, Debug, Deserialize, Default)]
 pub struct CompressionConfig {
     /// Set this to true for palpo to compress HTTP response bodies using

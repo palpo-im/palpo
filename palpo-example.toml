@@ -1,11 +1,8 @@
 ### Palpo Configuration
 ###
-### THIS FILE IS GENERATED. CHANGES/CONTRIBUTIONS IN THE REPO WILL BE
-### OVERWRITTEN!
-###
-### You should rename this file before configuring your server. Changes to
-### documentation and defaults can be contributed in source code at
-### crate/server/config/server.rs. This file is generated when building.
+### This example includes manually maintained deployment settings.
+### Print the annotated Rust configuration fields with
+### cargo run -p palpo --example config_reference
 ###
 ### Any values pre-populated are the default values for said config option.
 ###
@@ -584,10 +581,6 @@
 #
 # startup_netburst_keep = 50
 
-# This item is undocumented. Please contribute documentation for it.
-#
-# http_client =
-
 # Toggles ignore checking/validating TLS certificates
 #
 # This applies to everything, including URL previews, federation requests,
@@ -603,10 +596,6 @@
 # setting a non-zero value.
 #
 # sender_workers = 0
-
-# This item is undocumented. Please contribute documentation for it.
-#
-# delegated_auth =
 
 # [tls]
 
@@ -930,7 +919,7 @@
 #
 # denied_servers = []
 
-# [client]
+# [http_client]
 
 # Well-known resolution connection timeout.
 #

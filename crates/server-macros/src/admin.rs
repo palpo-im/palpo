@@ -1,4 +1,4 @@
-use proc_macro::{Span, TokenStream};
+use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{ToTokens, quote};
 use syn::{Error, Fields, Ident, ItemEnum, Meta, Variant};
@@ -36,7 +36,7 @@ pub(super) fn command_dispatch(item: ItemEnum, _args: &[Meta]) -> Result<TokenSt
 fn dispatch_arm(v: &Variant) -> Result<TokenStream2> {
     let name = &v.ident;
     let target = camel_to_snake_string(&format!("{name}"));
-    let handler = Ident::new(&target, Span::call_site().into());
+    let handler = Ident::new(&target, name.span());
     let res = match &v.fields {
         Fields::Named(fields) => {
             let field = fields.named.iter().filter_map(|f| f.ident.as_ref());
@@ -48,15 +48,15 @@ fn dispatch_arm(v: &Variant) -> Result<TokenStream2> {
             }
         }
         Fields::Unnamed(fields) => {
-            let Some(ref field) = fields.unnamed.first() else {
-                return Err(Error::new(
-                    Span::call_site().into(),
-                    "One unnamed field required",
+            if fields.unnamed.len() != 1 {
+                return Err(Error::new_spanned(
+                    fields,
+                    "expected exactly one subcommand",
                 ));
-            };
+            }
             quote! {
-                #name ( #field ) => {
-                    Box::pin(#handler::process(#field, context)).await
+                #name(payload) => {
+                    Box::pin(#handler::process(payload, context)).await
                 }
             }
         }
@@ -70,4 +70,30 @@ fn dispatch_arm(v: &Variant) -> Result<TokenStream2> {
     };
 
     Ok(res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dispatch_binds_a_value_independent_of_the_payload_type() {
+        let v: Variant = syn::parse_quote!(Room(crate::commands::RoomCommand<String>));
+        let tokens = dispatch_arm(&v).unwrap();
+        let _: syn::Arm = syn::parse2(tokens.clone()).unwrap();
+        assert_eq!(
+            tokens.to_string(),
+            quote! {
+                Room(payload) => { Box::pin(room::process(payload, context)).await }
+            }
+            .to_string()
+        );
+    }
+
+    #[test]
+    fn rejects_tuple_commands_with_the_wrong_arity() {
+        for v in [syn::parse_quote!(Room()), syn::parse_quote!(Room(A, B))] {
+            assert!(dispatch_arm(&v).is_err());
+        }
+    }
 }

@@ -3,7 +3,7 @@ use serde::Deserialize;
 use crate::core::serde::default_true;
 use crate::macros::config_example;
 
-#[config_example(filename = "palpo-example.toml", section = "admin")]
+#[config_example(section = "admin")]
 #[derive(Clone, Debug, Deserialize)]
 pub struct AdminConfig {
     /// Controls whether admin room notices like account registrations, password

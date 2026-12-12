@@ -1,21 +1,18 @@
 use std::collections::HashSet;
 use std::fmt::Write as _;
-use std::fs::OpenOptions;
-use std::io::Write as _;
 
 use proc_macro::TokenStream;
-use proc_macro2::{Span, TokenStream as TokenStream2};
+use proc_macro2::TokenStream as TokenStream2;
 use quote::{ToTokens, quote};
 use syn::parse::Parser;
 use syn::punctuated::Punctuated;
-use syn::spanned::Spanned;
 use syn::{
-    Error, Expr, ExprLit, Field, Fields, FieldsNamed, ItemStruct, Lit, Meta, MetaList,
-    MetaNameValue, Type, TypePath,
+    Expr, ExprLit, Field, Fields, FieldsNamed, ItemStruct, Lit, Meta, MetaList, MetaNameValue,
+    Type, TypePath,
 };
 
 use crate::Result;
-use crate::utils::{get_simple_settings, is_cargo_build, is_cargo_test};
+use crate::utils::get_simple_settings;
 
 const UNDOCUMENTED: &str = "# This item is undocumented. Please contribute documentation for it.";
 
@@ -23,8 +20,7 @@ const HIDDEN: &[&str] = &["default", "display"];
 
 #[allow(clippy::needless_pass_by_value)]
 pub(super) fn generate_example(input: ItemStruct, args: &[Meta]) -> Result<TokenStream> {
-    let write = is_cargo_build() && !is_cargo_test();
-    let additional = generate_example_inner(&input, args, write)?;
+    let additional = generate_example_inner(&input, args);
 
     Ok([input.to_token_stream(), additional]
         .into_iter()
@@ -32,19 +28,12 @@ pub(super) fn generate_example(input: ItemStruct, args: &[Meta]) -> Result<Token
         .into())
 }
 
-#[allow(clippy::needless_pass_by_value)]
-#[allow(unused_variables)]
-fn generate_example_inner(input: &ItemStruct, args: &[Meta], write: bool) -> Result<TokenStream2> {
+fn generate_example_inner(input: &ItemStruct, args: &[Meta]) -> TokenStream2 {
     let settings = get_simple_settings(args);
-
-    let section = settings.get("section");
-
-    let filename = settings.get("filename").ok_or_else(|| {
-        Error::new(
-            args[0].span(),
-            "missing required 'filename' attribute argument",
-        )
-    })?;
+    let mut example = settings.get("header").cloned().unwrap_or_default();
+    if let Some(section) = settings.get("section") {
+        writeln!(example, "\n# [{section}]").expect("writing into a String");
+    }
 
     let undocumented = settings
         .get("undocumented")
@@ -55,34 +44,6 @@ fn generate_example_inner(input: &ItemStruct, args: &[Meta], write: bool) -> Res
         .map_or("", String::as_str)
         .split(' ')
         .collect();
-
-    let fopts = OpenOptions::new()
-        .write(true)
-        .create(section.is_none())
-        .truncate(section.is_none())
-        .append(section.is_some())
-        .clone();
-
-    let mut file = write
-        .then(|| {
-            fopts.open(filename).map_err(|e| {
-                let msg = format!("Failed to open file for config generation: {e}");
-                Error::new(Span::call_site(), msg)
-            })
-        })
-        .transpose()?;
-
-    if let Some(file) = file.as_mut() {
-        if let Some(header) = settings.get("header") {
-            file.write_all(header.as_bytes())
-                .expect("written to config file");
-        }
-
-        if let Some(section) = section {
-            file.write_fmt(format_args!("\n# [{section}]\n"))
-                .expect("written to config file");
-        }
-    }
 
     let mut summary: Vec<TokenStream2> = Vec::new();
     if let Fields::Named(FieldsNamed { named, .. }) = &input.fields {
@@ -95,9 +56,9 @@ fn generate_example_inner(input: &ItemStruct, args: &[Meta], write: bool) -> Res
                 continue;
             }
 
-            let Some(type_name) = get_type_name(field) else {
+            if get_type_name(field).is_none() {
                 continue;
-            };
+            }
 
             let doc = get_doc_comment(field)
                 .unwrap_or_else(|| undocumented.into())
@@ -120,13 +81,7 @@ fn generate_example_inner(input: &ItemStruct, args: &[Meta], write: bool) -> Res
                 default
             };
 
-            if let Some(file) = file.as_mut() {
-                file.write_fmt(format_args!("\n{doc}"))
-                    .expect("written to config file");
-
-                file.write_fmt(format_args!("# {ident} ={default}\n"))
-                    .expect("written to config file");
-            }
+            writeln!(example, "\n{doc}# {ident} ={default}").expect("writing into a String");
 
             let display = get_doc_comment_line(field, "display");
             let display_directive = |key| {
@@ -152,15 +107,17 @@ fn generate_example_inner(input: &ItemStruct, args: &[Meta], write: bool) -> Res
         }
     }
 
-    if let Some(file) = file.as_mut()
-        && let Some(footer) = settings.get("footer")
-    {
-        file.write_all(footer.as_bytes())
-            .expect("written to config file");
+    if let Some(footer) = settings.get("footer") {
+        example.push_str(footer);
     }
 
     let struct_name = &input.ident;
-    let display = quote! {
+    quote! {
+        impl #struct_name {
+            #[doc(hidden)]
+            pub const CONFIG_EXAMPLE: &'static str = #example;
+        }
+
         impl std::fmt::Display for #struct_name {
             fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 writeln!(out, "| name | value |")?;
@@ -169,9 +126,7 @@ fn generate_example_inner(input: &ItemStruct, args: &[Meta], write: bool) -> Res
                 Ok(())
             }
         }
-    };
-
-    Ok(display)
+    }
 }
 
 fn get_default(field: &Field) -> Option<String> {

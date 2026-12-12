@@ -3,7 +3,7 @@ use serde::Deserialize;
 use crate::core::serde::default_true;
 use crate::macros::config_example;
 
-#[config_example(filename = "palpo-example.toml", section = "read_receipt")]
+#[config_example(section = "read_receipt")]
 #[derive(Clone, Debug, Deserialize)]
 pub struct ReadReceiptConfig {
     /// Allow receiving incoming read receipts from remote servers.

@@ -5,7 +5,7 @@ use super::RateLimitConfig;
 use crate::core::serde::default_true;
 use crate::macros::config_example;
 
-#[config_example(filename = "palpo-example.toml", section = "media")]
+#[config_example(section = "media")]
 #[derive(Clone, Debug, Deserialize)]
 pub struct MediaConfig {
     /// Enable the legacy unauthenticated Matrix media repository endpoints.
