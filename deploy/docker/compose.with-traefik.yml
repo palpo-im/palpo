@@ -25,7 +25,6 @@ services:
 
       TRAEFIK_ENTRYPOINTS_WEBSECURE: true
       TRAEFIK_ENTRYPOINTS_WEBSECURE_ADDRESS: ":443"
-      TRAEFIK_ENTRYPOINTS_WEBSECURE_HTTP_TLS_CERTRESOLVER: letsencrypt
       #TRAEFIK_ENTRYPOINTS_WEBSECURE_HTTP_MIDDLEWARES: secureHeaders@file # 如果要启用 STS
 
       TRAEFIK_CERTIFICATESRESOLVERS_LETSENCRYPT: true
@@ -48,7 +47,8 @@ configs:
             entryPoints:
               - websecure
             service: palpo
-            tls: {}
+            tls:
+              certResolver: letsencrypt
         services:
           palpo:
             loadBalancer:

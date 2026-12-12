@@ -29,6 +29,8 @@ expects an existing `traefik` network and a `letsencrypt` certificate resolver.
 Use the same file selection for subsequent commands. To check a configuration
 without starting services, replace `up -d` with `config --quiet`.
 PostgreSQL is available on the internal network at `postgres:5432`.
+Use a Palpo image that creates `/var/palpo/space` as the `palpo` user
+before mounting a fresh volume. An older image may leave it owned by root.
 
 ## Upgrading
 

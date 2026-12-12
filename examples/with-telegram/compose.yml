@@ -46,8 +46,6 @@ services:
     depends_on:
       palpo:
         condition: service_healthy
-    ports:
-      - 29317:29317
     networks:
       - internal
 

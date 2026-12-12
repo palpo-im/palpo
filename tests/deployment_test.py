@@ -53,8 +53,15 @@ class DeploymentTests(unittest.TestCase):
         self.assertIn('root "/var/palpo/space"', kdl)
         service = model["services"]["palpo"]
         self.assertEqual(service["depends_on"]["postgres"]["condition"], "service_healthy")
-        self.assertIn("@postgres:5432/", service["environment"]["PALPO_DB__URL"])
+        postgres = model["services"]["postgres"]
+        self.assertNotIn("ports", postgres)
+        self.assertEqual(set(postgres["networks"]), {"internal"})
+        db = postgres["environment"]
+        self.assertEqual(db["POSTGRES_PASSWORD"], "fixture")
+        self.assertEqual(service["environment"]["PALPO_DB__URL"],
+                         f"postgres://{db['POSTGRES_USER']}:fixture@postgres:5432/{db['POSTGRES_DB']}")
         self.assertIn("internal", service["networks"])
+        self.assertIn("/var/lib/postgresql", [mount["target"] for mount in postgres["volumes"]])
         mounts = {mount["target"]: mount for mount in service["volumes"]}
         storage = mounts[config["storage"]["root"]]
         self.assertEqual(storage["type"], "volume")
@@ -66,7 +73,9 @@ class DeploymentTests(unittest.TestCase):
     def test_proxy_overlays(self):
         local = compose(DEPLOY)
         self.check_storage(DEPLOY, local)
-        self.assertEqual(local["services"]["palpo"]["ports"][0]["target"], 8008)
+        port, = local["services"]["palpo"]["ports"]
+        self.assertEqual((port["host_ip"], port["published"], port["target"]),
+                         ("127.0.0.1", "8008", 8008))
         for overlay, network in (("with-caddy", "ingress"), ("with-traefik", "proxy"),
                                  ("for-traefik", "traefik")):
             with self.subTest(overlay=overlay):
@@ -79,16 +88,31 @@ class DeploymentTests(unittest.TestCase):
                 if overlay == "for-traefik":
                     port = palpo["labels"]["traefik.http.services.palpo.loadbalancer.server.port"]
                     self.assertEqual(port, "8008")
+                    self.assertTrue(model["networks"][network]["external"])
+                    self.assertEqual(palpo["labels"]["traefik.docker.network"], network)
                 else:
+                    proxy = model["services"][overlay.removeprefix("with-")]
+                    self.assertIn(network, proxy["networks"])
                     self.assertIn("palpo:8008", json.dumps(model["configs"]))
+                    self.assertIn("matrix.example.test", json.dumps(model["configs"]))
+                    if overlay == "with-traefik":
+                        self.assertIn("certResolver: letsencrypt", model["configs"]["dynamic.yml"]["content"])
+                        email = proxy["environment"]["TRAEFIK_CERTIFICATESRESOLVERS_LETSENCRYPT_ACME_EMAIL"]
+                        self.assertEqual(email, "admin@example.test")
 
     @unittest.skipUnless(shutil.which("docker"), "needs Docker Compose")
     def test_telegram(self):
         directory = EXAMPLES / "with-telegram"
         model = compose(directory)
         self.check_storage(directory, model)
-        port = model["services"]["palpo"]["ports"][0]
-        self.assertEqual((port["published"], port["target"]), ("6006", 8008))
+        port, = model["services"]["palpo"]["ports"]
+        self.assertEqual((port["host_ip"], port["published"], port["target"]),
+                         ("127.0.0.1", "6006", 8008))
+        bridge = model["services"]["mautrix-telegram"]
+        self.assertNotIn("ports", bridge)
+        self.assertIn("internal", bridge["networks"])
+        registration = directory / "appservices/telegram-registration.yaml"
+        self.assertIn("http://mautrix-telegram:29317", registration.read_text(encoding="utf-8"))
         self.assertIn("http://palpo:8008", (directory / "README.md").read_text(encoding="utf-8"))
 
 
