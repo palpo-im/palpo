@@ -42,7 +42,6 @@ pub fn send_message_request(
 }
 
 /// Request type for the `send_transaction_message` endpoint.
-
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[derive(Deserialize, Serialize, Debug)]
 pub struct SendMessageReqBody {

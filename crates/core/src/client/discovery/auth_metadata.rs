@@ -24,7 +24,6 @@ mod serde;
 // };
 
 /// Response type for the `client_well_known` endpoint.
-
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[derive(Serialize, Debug)]
 pub struct AuthMetadtaResBody {

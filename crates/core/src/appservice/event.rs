@@ -51,7 +51,6 @@ pub fn push_events_request(
     crate::sending::put(url).stuff(body)
 }
 /// Request type for the `push_events` endpoint.
-
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[derive(Deserialize, Serialize, Debug)]
 pub struct PushEventsReqBody {

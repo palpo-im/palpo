@@ -47,7 +47,6 @@ pub struct RoomAccountDataResBody(
 /// `/v3/` ([spec])
 ///
 /// [spec]: https://spec.matrix.org/latest/client-server-api/#put_matrixclientv3useruser_idaccount_datatype
-
 // const METADATA: Metadata = metadata! {
 //     method: PUT,
 //     rate_limited: false,
@@ -57,7 +56,6 @@ pub struct RoomAccountDataResBody(
 //         1.1 => "/_matrix/client/v3/user/:user_id/account_data/:event_type",
 //     }
 // };
-
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[derive(Deserialize, Debug)]
 #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object)))]
@@ -69,7 +67,6 @@ pub struct SetGlobalAccountDataReqBody(
 );
 
 /// Request type for the `set_room_account_data` endpoint.
-
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[derive(Deserialize, Debug)]
 pub struct SetRoomAccountDataReqBody {

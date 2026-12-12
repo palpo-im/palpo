@@ -27,7 +27,6 @@ use crate::{OwnedRoomId, OwnedServerName, OwnedServerSigningKeyId, OwnedUserId};
 // };
 
 /// Request type for the `bind_callback` endpoint.
-
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[derive(Deserialize, Debug)]
 pub struct BindCallbackReqBody {

@@ -85,7 +85,6 @@ impl<'de> Deserialize<'de> for DeviceIdOrAllDevices {
 /// `/v3/` ([spec])
 ///
 /// [spec]: https://spec.matrix.org/latest/client-server-api/#put_matrixclientv3sendtodeviceeventtypetxnid
-
 // const METADATA: Metadata = metadata! {
 //     method: PUT,
 //     rate_limited: false,
@@ -95,7 +94,6 @@ impl<'de> Deserialize<'de> for DeviceIdOrAllDevices {
 //         1.1 => "/_matrix/client/v3/sendToDevice/:event_type/:txn_id",
 //     }
 // };
-
 #[cfg_attr(feature = "openapi", derive(ToParameters))]
 #[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
 #[cfg_attr(

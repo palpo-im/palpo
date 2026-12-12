@@ -187,7 +187,6 @@ pub struct ThirdPartyIdentifier {
 // };
 
 /// Response type for the `get_protocols` endpoint.
-
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[derive(Serialize, Default, Debug)]
 

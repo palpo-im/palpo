@@ -26,7 +26,6 @@ use crate::{Direction, OwnedEventId, OwnedRoomId};
 
 /// Request type for the `get_relating_events_with_rel_type_and_event_type`
 /// endpoint.
-
 #[cfg_attr(feature = "openapi", derive(ToParameters))]
 #[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
 #[cfg_attr(

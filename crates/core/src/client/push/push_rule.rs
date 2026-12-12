@@ -72,7 +72,6 @@ impl RulesResBody {
 /// user ID. `/v3/` ([spec])
 ///
 /// [spec]: https://spec.matrix.org/latest/client-server-api/#put_matrixclientv3pushrulesscopekindruleid
-
 // const METADATA: Metadata = metadata! {
 //     method: PUT,
 //     rate_limited: true,
@@ -82,21 +81,17 @@ impl RulesResBody {
 //         1.1 => "/_matrix/client/v3/pushrules/:scope/:kind/:rule_id",
 //     }
 // };
-
 // /// Request type for the `set_pushrule` endpoint.
 // #[derive(ToSchema, Deserialize, Debug)]
 // pub struct SetRuleReqBody {
 //     /// The scope to set the rule in.
 //     pub scope: RuleScope,
-
 //     /// The rule.
 //     pub rule: NewPushRule,
-
 //     /// Use 'before' with a rule_id as its value to make the new rule the
 //     /// next-most important rule with respect to the given user defined rule.
 //     #[serde(default)]
 //     pub before: Option<String>,
-
 //     /// This makes the new rule the next-less important rule relative to the
 //     /// given user defined rule.
 //     #[serde(default)]
@@ -196,7 +191,6 @@ pub struct ConditionalReqBody {
 // };
 
 /// Request type for the `set_pushrule_enabled` endpoint.
-
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[derive(Deserialize, Debug)]
 pub struct SetRuleEnabledReqBody {
@@ -233,7 +227,6 @@ pub struct SetRuleEnabledReqBody {
 // };
 
 /// Request type for the `get_pushrule_enabled` endpoint.
-
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[derive(Deserialize, Debug)]
 pub struct RuleEnabledReqBody {
@@ -392,7 +385,6 @@ impl RuleActionsResBody {
 // };
 
 /// Request type for the `set_pushrule_actions` endpoint.
-
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[derive(Deserialize, Debug)]
 pub struct SetRuleActionsReqBody {

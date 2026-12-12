@@ -127,7 +127,6 @@ pub fn query_keys_request(origin: &str, body: QueryKeysReqBody) -> SendResult<Se
 }
 
 /// Request type for the `get_keys` endpoint.
-
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[derive(Deserialize, Serialize, Debug)]
 pub struct QueryKeysReqBody {

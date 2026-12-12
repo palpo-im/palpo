@@ -156,7 +156,6 @@ pub struct TokenViaEmailReqBody {
 }
 
 /// Response type for the `request_3pid_management_token_via_email` endpoint.
-
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[derive(Serialize, Debug)]
 pub struct TokenViaEmailResBody {
@@ -214,7 +213,6 @@ pub struct TokenViaMsisdnReqBody {
 }
 
 /// Response type for the `request_3pid_management_token_via_msisdn` endpoint.
-
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[derive(Serialize, Debug)]
 pub struct TokenViaMsisdnResBody {

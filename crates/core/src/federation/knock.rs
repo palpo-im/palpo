@@ -140,7 +140,6 @@ pub struct SendKnockReqArgs {
 }
 
 /// Request type for the `send_knock` endpoint.
-
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[derive(Serialize, Deserialize, Debug)]
 #[cfg_attr(feature = "openapi", salvo(schema(value_type = Object)))]

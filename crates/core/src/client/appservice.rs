@@ -25,7 +25,6 @@ use crate::room::Visibility;
 // };
 
 /// Request type for the `request_ping` endpoint.
-
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[derive(Deserialize, Debug)]
 pub struct PingReqBody {
@@ -43,7 +42,6 @@ pub struct PingReqBody {
 }
 
 /// Response type for the `request_ping` endpoint.
-
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[derive(Serialize, Debug)]
 pub struct PingResBody {
@@ -80,7 +78,6 @@ impl PingResBody {
 // };
 
 /// Request type for the `set_room_visibility` endpoint.
-
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[derive(Deserialize, Debug)]
 pub struct UpdateRoomReqBody {

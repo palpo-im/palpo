@@ -326,7 +326,6 @@ impl RoomEventResBody {
 // };
 
 /// Request type for the `report_content` endpoint.
-
 #[cfg_attr(feature = "openapi", derive(ToParameters))]
 #[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
 #[cfg_attr(
@@ -473,7 +472,6 @@ fn default_limit() -> usize {
     10
 }
 /// Response type for the `get_context` endpoint.
-
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[derive(Serialize, Default, Debug)]
 pub struct ContextResBody {

@@ -199,17 +199,13 @@ impl StateEventsResBody {
 // pub struct SendStateEventReqBody {
 //     // /// The room to set the state in.
 //     // pub room_id: OwnedRoomId,
-
 //     // /// The type of event to send.
 //     // pub event_type: StateEventType,
-
 //     /// The state_key for the state to send.
 //     pub state_key: Option<String>,
-
 //     /// The event content to send.
 //     #[salvo(schema(value_type = Object, additional_properties = true))]
 //     pub body: RawJson<AnyStateEventContent>,
-
 //     /// Timestamp to use for the `origin_server_ts` of the event.
 //     ///
 //     /// This is called [timestamp massaging] and can only be used by Appservices.

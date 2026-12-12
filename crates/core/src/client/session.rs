@@ -796,7 +796,6 @@ pub struct CustomLoginType {
 // };
 
 /// Request type for the `login` endpoint.
-
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[derive(Deserialize, Debug)]
 pub struct TokenReqBody {

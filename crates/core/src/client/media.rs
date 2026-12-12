@@ -112,7 +112,6 @@ impl ConfigResBody {
 // };
 
 /// Request type for the `get_media_preview` endpoint.
-
 #[cfg_attr(feature = "openapi", derive(ToParameters))]
 #[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
 #[cfg_attr(

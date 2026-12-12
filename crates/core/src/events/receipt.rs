@@ -203,7 +203,6 @@ impl<'de> Deserialize<'de> for ReceiptThread {
 }
 
 /// The content for "m.receipt" Edu.
-
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[derive(Deserialize, Serialize, Clone, Debug)]
 #[serde(transparent)]

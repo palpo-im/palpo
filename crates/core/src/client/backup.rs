@@ -172,7 +172,6 @@ pub struct EncryptedSessionData {
 //     }
 // };
 /// Response type for the `add_backup_keys_for_room` endpoint.
-
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[derive(Serialize, Debug)]
 pub struct ModifyKeysResBody {
@@ -246,7 +245,6 @@ pub struct CreateVersionReqBody(
 );
 
 /// Response type for the `create_backup_version` endpoint.
-
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[derive(Serialize, Debug)]
 pub struct CreateVersionResBody {
@@ -386,7 +384,6 @@ pub struct KeysForRoomReqArgs {
 // };
 
 /// Response type for the `get_backup_info` endpoint.
-
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[derive(Serialize, Debug)]
 pub struct VersionResBody {
@@ -548,7 +545,6 @@ impl AddKeysForRoomReqBody {
 // };
 
 /// Request type for the `get_backup_keys_for_session` endpoint.
-
 #[cfg_attr(feature = "openapi", derive(ToParameters))]
 #[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
 #[cfg_attr(
@@ -612,7 +608,6 @@ pub struct KeysForSessionReqArgs {
 // }
 
 /// Response type for the `get_backup_keys` endpoint.
-
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[derive(Serialize, Debug)]
 pub struct KeysResBody {

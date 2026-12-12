@@ -4,8 +4,9 @@
 //! MSC4560 permits optional access-token authentication and requires rate
 //! limiting. These types alone do not install a server route.
 
+use salvo::http::StatusCode;
 #[cfg(feature = "openapi")]
-use salvo::prelude::*;
+use salvo::oapi::{ToParameters, ToSchema};
 use serde::{Deserialize, Serialize};
 
 use crate::events::AnyStrippedStateEvent;

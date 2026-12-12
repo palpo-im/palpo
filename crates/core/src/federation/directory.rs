@@ -59,7 +59,6 @@ pub struct PublicRoomsReqArgs {
 }
 
 /// Request type for the `get_filtered_public_rooms` endpoint.
-
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[derive(Deserialize, Serialize, Debug)]
 pub struct PublicRoomsReqBody {
@@ -97,7 +96,6 @@ crate::json_body_modifier!(PublicRoomsReqBody);
 // };
 
 /// Response type for the `discover_homeserver` endpoint.
-
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[derive(Serialize, Debug)]
 pub struct ServerResBody {
@@ -140,7 +138,6 @@ pub fn remote_server_keys_batch_request(
 }
 
 /// Request type for the `fetch_remote_server_keys_batch` endpoint.
-
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[derive(Deserialize, Serialize, Debug)]
 pub struct RemoteServerKeysBatchReqBody {

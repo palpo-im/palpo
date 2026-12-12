@@ -207,7 +207,6 @@ pub struct ContentWithFileNameReqArgs {
 /// `/v3/` ([spec])
 ///
 /// [spec]: https://spec.matrix.org/latest/client-server-api/#post_matrixmediav3upload
-
 // const METADATA: Metadata = metadata! {
 //     method: POST,
 //     rate_limited: true,
@@ -217,7 +216,6 @@ pub struct ContentWithFileNameReqArgs {
 //         1.1 => "/_matrix/media/v3/upload",
 //     }
 // };
-
 #[cfg_attr(feature = "openapi", derive(ToParameters))]
 #[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
 #[cfg_attr(

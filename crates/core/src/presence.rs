@@ -40,7 +40,6 @@ impl Default for &'_ PresenceState {
 }
 
 /// The content for "m.presence" Edu.
-
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct PresenceContent {
@@ -57,7 +56,6 @@ impl PresenceContent {
 }
 
 /// An update to the presence of a user.
-
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct PresenceUpdate {

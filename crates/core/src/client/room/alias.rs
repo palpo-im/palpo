@@ -71,7 +71,6 @@ impl AliasesResBody {
 // }
 
 /// Response type for the `get_alias` endpoint.
-
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[derive(Serialize, Deserialize, Debug)]
 pub struct AliasResBody {
@@ -105,7 +104,6 @@ impl AliasResBody {
 // };
 
 /// Request type for the `create_alias` endpoint.
-
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[derive(Deserialize, Debug)]
 pub struct SetAliasReqBody {

@@ -121,7 +121,6 @@ pub struct DeleteDevicesReqBody {
 // }
 
 /// Response type for the `get_device` endpoint.
-
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[derive(Serialize, Debug)]
 
@@ -150,7 +149,6 @@ impl DeviceResBody {
 // };
 
 /// Response type for the `get_devices` endpoint.
-
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[derive(Serialize, Debug)]
 pub struct DevicesResBody {

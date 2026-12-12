@@ -85,7 +85,6 @@ fn default_limit() -> usize {
     10
 }
 /// Response type for the `get_context` endpoint.
-
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[derive(Serialize, Default, Debug)]
 pub struct ContextResBody {

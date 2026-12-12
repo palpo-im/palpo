@@ -87,7 +87,6 @@ pub fn profile_request(origin: &str, args: ProfileReqArgs) -> SendResult<SendReq
 }
 
 /// Request type for the `get_profile_information` endpoint.
-
 #[cfg_attr(feature = "openapi", derive(ToParameters))]
 #[cfg_attr(not(feature = "openapi"), derive(salvo::prelude::Extractible))]
 #[cfg_attr(
@@ -274,7 +273,6 @@ impl IntoIterator for ProfileResBody {
 // };
 
 /// Request type for the `get_custom_information` endpoint.
-
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[derive(Deserialize, Debug)]
 pub struct CustomReqBody {

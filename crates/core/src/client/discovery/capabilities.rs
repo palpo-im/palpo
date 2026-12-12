@@ -37,7 +37,6 @@ use crate::{PrivOwnedStr, RoomVersionId};
 // };
 
 /// Response type for the `get_capabilities` endpoint.
-
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[derive(Serialize, Debug)]
 pub struct CapabilitiesResBody {
