@@ -1,8 +1,9 @@
 # Audited Complement fixture compatibility
 
 These patches apply only to the pinned Complement revision in
-`.github/workflows/complement.yml`. CI checks patch applicability before applying
-them, then runs the runner unit tests. Do not silently rebase patches when
+`.github/workflows/complement.yml`. The [preparation script](../prepare.sh)
+checks that revision against the suite baseline, applies each patch to the
+index in order and runs the runner unit tests. Do not silently rebase patches when
 updating Complement: review the upstream behavior first.
 
 ## device-list-signed-keys.patch

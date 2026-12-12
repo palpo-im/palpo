@@ -24,12 +24,12 @@
 #   TEST_TIMEOUT   Go test timeout (default: 90m)
 #   ALLOWED_SKIPS  Newline-separated exact subtest names accepted by the results
 #                  gate. Defaults only to the documented to-device exclusions.
-# Requires Go, Docker, Python 3 and a Complement checkout at the revision used
+# Requires Go, Docker, Python 3, Git, jq and a Complement checkout at the revision used
 # by .github/workflows/complement.yml.
 
 set -euo pipefail
 
-COMPLEMENT_SRC="${1:?Path to Complement source is required}"
+source_dir="${1:?Path to Complement source is required}"
 RESULTS_DIR="${2:?Directory for test results is required}"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 CASES="$SCRIPT_DIR/complement/mixed-cases.txt"
@@ -46,12 +46,22 @@ TEST_TIMEOUT="${TEST_TIMEOUT:-90m}"
 
 mapfile -t test_packages < <(awk '!/^#/ && NF == 2 {print "./" $1}' "$CASES" | sort -u)
 
+mkdir -p "$RESULTS_DIR"
+for direction in synapse-palpo palpo-synapse; do
+    if [[ "$DIRECTION" == both || "$DIRECTION" == "$direction" ]]; then
+        mkdir -p "$RESULTS_DIR/$direction"
+        printf '125\n' > "$RESULTS_DIR/$direction/exit-code"
+        : > "$RESULTS_DIR/$direction/results.jsonl"
+    fi
+done
+: > "$RESULTS_DIR/fixture.txt"
+source "$SCRIPT_DIR/complement/prepare.sh"
+prepare_local_complement "$source_dir" "$RESULTS_DIR/fixture.txt"
+
 # Keep Palpo-specific coverage in this repository, rather than relying on
 # unmerged upstream Complement changes. Copy only our dedicated package.
 mkdir -p "$COMPLEMENT_SRC/tests/palpo_mixed"
 cp "$SCRIPT_DIR"/complement/mixed/*_test.go "$COMPLEMENT_SRC/tests/palpo_mixed/"
-
-mkdir -p "$RESULTS_DIR"
 
 combine_skip() {
     local base="$1"
@@ -86,11 +96,6 @@ run_direction() {
     local effective_skip
 
     effective_skip="$(combine_skip "$TEST_SKIP" "$direction_skip")"
-
-    mkdir -p "$dir"
-    # Invalidate an earlier run before any operation that could fail.
-    printf '125\n' > "$dir/exit-code"
-    : > "$dir/results.jsonl"
 
     # The default run must execute every manifest entry. TEST_FILTER overrides
     # are diagnostic runs, and must not be described as full coverage.
