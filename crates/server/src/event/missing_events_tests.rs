@@ -659,6 +659,39 @@ async fn recovery_cases() {
         );
     }
 
+    // A repeat send_join must reuse authorized redactions and also recover
+    // pending imports without reinstating the original topic.
+    for (pending, body) in [
+        (false, &imported_state),
+        (true, &imported_state),
+        (true, &original),
+    ] {
+        diesel::update(events::table.find(&imported_id))
+            .set(events::soft_failed.eq(pending))
+            .execute(&mut crate::data::db())
+            .await
+            .unwrap();
+        crate::event::handler::process_join_response_pdu(
+            REMOTE.try_into().unwrap(),
+            &imported_id,
+            &room_id,
+            &RoomVersionId::V11,
+            body.clone(),
+        )
+        .await
+        .unwrap();
+        let stored = crate::room::timeline::get_pdu(&imported_id).await.unwrap();
+        assert!(stored.is_outlier && !stored.soft_failed && !stored.rejected());
+        assert_eq!(stored.event_sn, imported.event_sn);
+        assert_eq!(
+            crate::room::timeline::get_pdu_json(&imported_id)
+                .await
+                .unwrap()
+                .unwrap(),
+            local_body
+        );
+    }
+
     // With the sentinel transport denied, those paths retain a recoverable
     // outlier instead of returning the new live 503 or permanently rejecting it.
     let backfill = child(

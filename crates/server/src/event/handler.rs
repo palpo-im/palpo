@@ -54,6 +54,29 @@ pub(crate) async fn process_incoming_pdu(
     .await
 }
 
+// A retry may only reuse a body and authorization verdict from this room.
+// None means the normal first-import path must verify and store the event.
+async fn cached_join_pending(room_id: &RoomId, event_id: &EventId) -> AppResult<Option<bool>> {
+    let cached = events::table
+        .inner_join(event_datas::table.on(event_datas::event_id.eq(events::id)))
+        .filter(events::id.eq(event_id))
+        .filter(events::room_id.eq(room_id))
+        .filter(event_datas::room_id.eq(room_id))
+        .select((
+            events::is_rejected,
+            events::rejection_reason.is_not_null(),
+            events::soft_failed,
+        ))
+        .first::<(bool, bool, bool)>(&mut crate::data::db())
+        .await
+        .optional()?;
+    match cached {
+        Some((false, false, pending)) => Ok(Some(pending)),
+        Some(_) => Err(AppError::internal("rejected send_join event")),
+        None => Ok(None),
+    }
+}
+
 /// Validate and store a successful send_join response as outliers. Historical
 /// auth-chain memberships must not change current membership or frame state;
 /// force_state publishes the returned state before append_pdu publishes our join.
@@ -94,12 +117,14 @@ async fn process_incoming_pdu_inner(
 
     // State snapshots refer to event_points.event_sn. Retry outliers in place
     // so a second send_join can resolve the existing snapshot against the new one.
-    if diesel_exists!(
-        events::table
-            .filter(events::id.eq(event_id))
-            .filter(events::is_outlier.eq(false)),
-        &mut crate::data::db()
-    )? {
+    if !joining
+        && diesel_exists!(
+            events::table
+                .filter(events::id.eq(event_id))
+                .filter(events::is_outlier.eq(false)),
+            &mut crate::data::db()
+        )?
+    {
         return Ok(());
     }
 
@@ -128,8 +153,29 @@ async fn process_incoming_pdu_inner(
     if sender.server_name().ne(remote_server) {
         handler::acl_check(sender.server_name(), room_id).await?;
     }
-    // 1. Skip the PDU if we already have it as a timeline event
-    if timeline::get_non_outlier_pdu(event_id).await?.is_some() {
+    if joining {
+        if let Some(pending) = cached_join_pending(room_id, event_id).await? {
+            if pending {
+                // A repeated join may return a signed redaction or the original.
+                // Recheck auth without replacing the locally stored body.
+                process_to_outlier_pdu_for_state(
+                    remote_server,
+                    event_id,
+                    room_id,
+                    room_version_id,
+                    value,
+                )
+                .await?
+                .ok_or_else(|| AppError::internal("unverified send_join retry"))?
+                .save_for_snapshot()
+                .await?;
+                if cached_join_pending(room_id, event_id).await? != Some(false) {
+                    return Err(AppError::internal("unresolved send_join retry"));
+                }
+            }
+            return Ok(());
+        }
+    } else if timeline::get_non_outlier_pdu(event_id).await?.is_some() {
         return Ok(());
     }
 
