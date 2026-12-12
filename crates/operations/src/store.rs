@@ -332,6 +332,38 @@ mod tests {
     }
 
     #[test]
+    fn failed_migration_rolls_back_archive_schema_and_legacy_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollback.sqlite");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE state(id INTEGER PRIMARY KEY, body TEXT NOT NULL);
+             CREATE TRIGGER refuse_update BEFORE UPDATE ON state
+             BEGIN SELECT RAISE(ABORT,'fixture'); END;",
+        )
+        .unwrap();
+        let legacy = json!({
+            "version":1, "audit":[{"action":"initial"}],
+            "accountAccess":{"requests":{"a":{"status":"expired"}}}
+        });
+        db.execute("INSERT INTO state VALUES(1, ?1)", [legacy.to_string()])
+            .unwrap();
+        drop(db);
+        assert!(Store::open(&path).is_err());
+        let db = Connection::open(&path).unwrap();
+        assert_eq!(Store::load(&db).unwrap(), legacy);
+        let created: usize = db.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE name IN ('account_archive', 'account_audit')",
+            [], |row| row.get(0)
+        ).unwrap();
+        assert_eq!(created, 0);
+        db.execute("DROP TRIGGER refuse_update", []).unwrap();
+        drop(db);
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.request("a").unwrap()["status"], "expired");
+    }
+
+    #[test]
     fn v1_migration_preserves_receipts_audits_and_pending_result_messages() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("legacy.sqlite");

@@ -731,6 +731,41 @@ async fn registration_timeout_budget_switches_to_proof_only_and_keeps_receipts_r
 }
 
 #[tokio::test]
+async fn registration_cannot_complete_if_the_request_expires_during_uiaa() {
+    let f = Fixture::prepared().await;
+    let row = f.pending("alice").await;
+    let id = row["id"].as_str().unwrap();
+    f.server
+        .lock()
+        .unwrap()
+        .event(f.decision(&row, "approve"), "@admin:example.test");
+    accounts::tick(&f.app).await.unwrap();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    f.server.lock().unwrap().pause_registration = Some((started.clone(), release.clone()));
+    let app = f.app.clone();
+    let worker = tokio::spawn(async move { accounts::tick(&app).await });
+    tokio::time::timeout(std::time::Duration::from_secs(3), started.notified())
+        .await
+        .unwrap();
+    f.app
+        .store
+        .lock()
+        .await
+        .transaction(|s| {
+            s["accountAccess"]["requests"][id]["expiresAt"] = json!(now_ms() - 1);
+            Ok(())
+        })
+        .unwrap();
+    release.notify_one();
+    worker.await.unwrap().unwrap();
+    let done = f.row(id).await;
+    assert_eq!(done["status"], "expired");
+    assert!(done["password"].is_null());
+    assert_eq!(f.server.lock().unwrap().registration_calls, 1);
+}
+
+#[tokio::test]
 async fn signup_rejection_expiry_and_history_upgrade_preserve_terminal_decisions() {
     let mut f = Fixture::prepared().await;
     let row = f.pending("alice").await;

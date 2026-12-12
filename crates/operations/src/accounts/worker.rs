@@ -413,11 +413,11 @@ async fn provision(
         return Err(fail(403, "account_approver_revoked"));
     }
     let mut body = json!({"username":row["username"],"password":c.unseal(row)?,"device_id":device,"initial_device_display_name":"Palpo account registration"});
-    app.store.lock().await.transaction(|s| {
-        s["accountAccess"]["requests"][id]["attempted"] = json!(true);
-        s["accountAccess"]["requests"][id]["status"] = json!("registering");
-        Ok(())
-    })?;
+    // A long batch or a slow authority check can carry an approval past its
+    // deadline. Recheck at the point of dispatch, including after UIAA.
+    if !authorize_attempt(app, id, row).await? {
+        return Ok(());
+    }
     let (mut status, mut result) = app.matrix.register(&body).await?;
     if status == 401 {
         let session = result["session"]
@@ -443,6 +443,9 @@ async fn provision(
         room(app, c, room_id).await?;
         if !admin(app, c, row["decidedBy"].as_str().unwrap_or_default()).await? {
             return Err(fail(403, "account_approver_revoked"));
+        }
+        if !authorize_attempt(app, id, row).await? {
+            return Ok(());
         }
         (status, result) = app.matrix.register(&body).await?;
     }
@@ -488,6 +491,33 @@ async fn provision(
         )
         .await;
     Ok(())
+}
+
+async fn authorize_attempt(app: &App, id: &str, approval: &Value) -> Result<bool> {
+    app.store.lock().await.transaction(|state| {
+        let current = &mut state["accountAccess"]["requests"][id];
+        if !matches!(current["status"].as_str(), Some("approved" | "registering"))
+            || current["decisionEventId"] != approval["decisionEventId"]
+        {
+            return Err(fail(409, "account_decision_changed"));
+        }
+        let now = now_ms();
+        if current["expiresAt"]
+            .as_u64()
+            .is_none_or(|deadline| deadline <= now)
+        {
+            let outcome = if approval["attempted"] == true {
+                "registration_unconfirmed"
+            } else {
+                "expired"
+            };
+            finish(state, id, outcome, now)?;
+            return Ok(false);
+        }
+        current["attempted"] = json!(true);
+        current["status"] = json!("registering");
+        Ok(true)
+    })
 }
 
 /// One serialized pass. Every external effect has a stable identity and every

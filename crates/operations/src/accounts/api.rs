@@ -286,6 +286,10 @@ impl App {
         if !worker::admin(self, config, identity.user.as_str()).await? {
             return Err(fail(403, "account_approver_required"));
         }
+        // The worker can now replace a card during the Matrix checks above.
+        if self.store.lock().await.request(&query.request_id)?["sourceEventId"] != event {
+            return Err(fail(409, "account_source_changed"));
+        }
         Ok(
             json!({"v":1,"requestId":query.request_id,"account":identity.user,"roomId":room,"eventId":event}),
         )
