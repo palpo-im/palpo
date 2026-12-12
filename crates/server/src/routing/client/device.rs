@@ -604,11 +604,15 @@ mod device_update_ownership_tests {
     #[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL"]
     async fn database_device_metadata_updates_are_scoped_to_the_owner() {
         use crate::data::schema::outgoing_requests;
-        use crate::data::user::device::{DeviceSelection, remove_devices_matching};
-
         crate::test_database::init();
-        let alice = UserId::parse("@q08alice:ownership.example").unwrap();
-        let bob = UserId::parse("@q08bob:ownership.example").unwrap();
+        crate::config::CONFIG.get_or_init(|| {
+            serde_json::from_value(serde_json::json!({
+                "server_name":"ownership.example", "db":{"url":"unused-test-config"}
+            }))
+            .unwrap()
+        });
+        let alice = UserId::parse(format!("@q08alice:{}", crate::config::server_name())).unwrap();
+        let bob = UserId::parse(format!("@q08bob:{}", crate::config::server_name())).unwrap();
         for owner in [&alice, &bob] {
             data::user::create_user(&data::user::NewDbUser {
                 id: owner.clone(),
@@ -668,7 +672,7 @@ mod device_update_ownership_tests {
             .await
             .unwrap();
         let targets = [shared.clone(), "ZZ_MISSING".into()];
-        let error = remove_devices_matching(&alice, DeviceSelection::Required(&targets), &[], &[])
+        let error = crate::user::remove_required_devices(&alice, &targets)
             .await
             .unwrap_err();
         assert!(error.is_not_found());
@@ -684,17 +688,39 @@ mod device_update_ownership_tests {
                 .unwrap(),
             initial
         );
+        // No sending guard is needed to commit a deletion. Each target must
+        // have exactly one durable EDU and no extra Flush row.
         let remote = crate::core::ServerName::parse("q08-remote.example").unwrap();
+        let room = crate::core::room_id!("!q08:ownership.example");
+        diesel::insert_into(room_users::table)
+            .values(data::room::NewDbRoomUser {
+                event_id: crate::core::event_id!("$q08-join").to_owned(),
+                event_sn: data::next_sn().await.unwrap(),
+                room_id: room.to_owned(),
+                room_server_id: None,
+                user_id: alice.clone(),
+                user_server_id: alice.server_name().to_owned(),
+                sender_id: alice.clone(),
+                membership: "join".into(),
+                forgotten: false,
+                display_name: None,
+                avatar_url: None,
+                state_data: None,
+                created_at: UnixMillis::now(),
+            })
+            .execute(&mut data::db())
+            .await
+            .unwrap();
+        data::room::add_joined_server(room, &remote).await.unwrap();
         let targets = [shared.clone(), shared.clone()];
-        let removed = remove_devices_matching(
-            &alice,
-            DeviceSelection::Required(&targets),
-            &[],
-            std::slice::from_ref(&remote),
-        )
-        .await
-        .unwrap();
-        assert_eq!(removed.as_slice(), std::slice::from_ref(&shared));
+        crate::user::remove_required_devices(&alice, &targets)
+            .await
+            .unwrap();
+        assert!(
+            !data::user::device::is_device_exists(&alice, &shared)
+                .await
+                .unwrap()
+        );
         assert!(data::user::device::get_device(&bob, &shared).await.is_ok());
         assert!(
             data::user::key::device_list_stream_id(&alice)
