@@ -10,7 +10,12 @@ appservice_registration_dir "appservices"
 
 // The local address that the server listens on.
 listeners {
-    - address="0.0.0.0:6006"
+    - address="0.0.0.0:8008"
+}
+
+storage {
+    backend "fs"
+    root "/var/palpo/space"
 }
 
 logger {
@@ -34,44 +39,4 @@ well_known {
     // If you want to override these defaults, uncomment and edit the following lines accordingly:
     server "127.0.0.1:6006"
     client "http://127.0.0.1:6006"
-}
-
-turn {
-    secret "REPLACE_WITH_STRONG_TURN_SECRET"
-    allow_guests true
-    uris {
-        - "turn:127.0.0.1?transport=udp"
-        - "turn:127.0.0.1?transport=tcp"
-    }
-}
-
-oidc {
-    enable true
-    enable_pkce true
-    session_timeout 1800
-    require_email_verified false
-    allow_registration true
-    default_provider "github"
-    user_prefix ""
-
-    providers {
-        google {
-            issuer "https://accounts.google.com"
-            client_id "your-google-client-id.apps.googleusercontent.com"
-            client_secret "GOCSPX-your-google-client-secret"
-            redirect_uri "https://your-server.com/_matrix/client/oidc/callback"
-        }
-
-        github {
-            issuer "https://github.com"
-            client_id "your-github-oauth-app-id"
-            client_secret "your-github-oauth-app-secret"
-            redirect_uri "https://your-server.com/_matrix/client/oidc/callback"
-            scopes {
-                - "read:user"
-                - "user:email"
-            }
-            display_name "Sign in with GitHub"
-        }
-    }
 }

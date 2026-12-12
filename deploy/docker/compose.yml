@@ -3,8 +3,6 @@ services:
     hostname: postgres
     image: postgres:18
     restart: always
-    ports:
-      - 127.0.0.1:5432:5432
     volumes:
       - ./data/pgsql:/var/lib/postgresql
     environment:
@@ -21,15 +19,12 @@ services:
 
   palpo:
     image: ghcr.io/palpo-im/palpo:latest
-    ports:
-      - 8008:8008
-      - 8448:8448
     environment:
       PALPO_CONFIG: '/var/palpo/palpo.toml'
       PALPO_DB__URL: postgres://palpo:${PALPO_POSTGRES_PASSWORD:?set PALPO_POSTGRES_PASSWORD in deploy/docker/.env}@postgres:5432/palpo
     volumes:
-      - $PWD/palpo.toml:/var/palpo/palpo.toml
-      - $PWD/data/media:/var/palpo/media
+      - ./palpo.toml:/var/palpo/palpo.toml:ro
+      - palpo-space:/var/palpo/space
     depends_on:
       postgres:
         condition: service_healthy
@@ -40,3 +35,6 @@ services:
 networks:
   internal:
     attachable: true
+
+volumes:
+  palpo-space:

@@ -42,6 +42,10 @@ trusted_servers = ["matrix.org"]
 # The local address that the server listens on.
 address = "0.0.0.0:8008"
 
+[storage]
+backend = "fs"
+root = "/var/palpo/space"
+
 [presence]
 allow_local = true
 

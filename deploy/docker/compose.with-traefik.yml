@@ -1,43 +1,10 @@
-# palpo - Traefik 反向代理之后
-
 services:
-  postgres:
-    hostname: postgres
-    image: postgres:18
-    restart: always
-    volumes:
-      - ./data/pgsql:/var/lib/postgresql
-    environment:
-      POSTGRES_PASSWORD: ${PALPO_POSTGRES_PASSWORD:?set PALPO_POSTGRES_PASSWORD in deploy/docker/.env}
-      POSTGRES_USER: palpo
-      POSTGRES_DB: palpo
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U palpo"]
-      interval: 5s
-      timeout: 5s
-      retries: 5
-    networks:
-      - proxy
-
   palpo:
-    image: ghcr.io/palpo-im/palpo:latest
-    hostname: palpo
-    restart: unless-stopped
-    volumes:
-      - db:/var/lib/palpo
-      - ./palpo.toml:/var/palpo/palpo.toml:ro
     networks:
       - proxy
-    environment:
-      PALPO_CONFIG: "/var/palpo/palpo.toml"
-      PALPO_DB__URL: postgres://palpo:${PALPO_POSTGRES_PASSWORD:?set PALPO_POSTGRES_PASSWORD in deploy/docker/.env}@postgres:5432/palpo
-    depends_on:
-      postgres:
-        condition: service_healthy
 
   traefik:
     image: "traefik:latest"
-    container_name: "traefik"
     restart: "unless-stopped"
     ports:
       - "80:80"
@@ -45,44 +12,27 @@ services:
     networks:
       - proxy
     volumes:
-      - "/var/run/docker.sock:/var/run/docker.sock:z"
       - "acme:/etc/traefik/acme"
-      #- "./traefik_config:/etc/traefik:z"
-    labels:
-      - "traefik.enable=true"
-
-      # 中间件重定向
-      - "traefik.http.middlewares.redirect-to-https.redirectscheme.scheme=https"
-      # 全局重定向到 https
-      - "traefik.http.routers.redirs.rule=hostregexp(`{host:.+}`)"
-      - "traefik.http.routers.redirs.entrypoints=web"
-      - "traefik.http.routers.redirs.middlewares=redirect-to-https"
 
     configs:
       - source: dynamic.yml
         target: /etc/traefik/dynamic.yml
 
     environment:
-      TRAEFIK_LOG_LEVEL: DEBUG
       TRAEFIK_ENTRYPOINTS_WEB: true
       TRAEFIK_ENTRYPOINTS_WEB_ADDRESS: ":80"
       TRAEFIK_ENTRYPOINTS_WEB_HTTP_REDIRECTIONS_ENTRYPOINT_TO: websecure
 
       TRAEFIK_ENTRYPOINTS_WEBSECURE: true
       TRAEFIK_ENTRYPOINTS_WEBSECURE_ADDRESS: ":443"
-      TRAEFIK_ENTRYPOINTS_WEBSECURE_HTTP_TLS_CERTRESOLVER: letsencrypt
       #TRAEFIK_ENTRYPOINTS_WEBSECURE_HTTP_MIDDLEWARES: secureHeaders@file # 如果要启用 STS
 
       TRAEFIK_CERTIFICATESRESOLVERS_LETSENCRYPT: true
-      TRAEFIK_CERTIFICATESRESOLVERS_LETSENCRYPT_ACME_EMAIL: # 设置您希望接收证书过期电子邮件的邮箱
+      TRAEFIK_CERTIFICATESRESOLVERS_LETSENCRYPT_ACME_EMAIL: ${ACME_EMAIL:?set ACME_EMAIL}
       TRAEFIK_CERTIFICATESRESOLVERS_LETSENCRYPT_ACME_KEYTYPE: EC384
       TRAEFIK_CERTIFICATESRESOLVERS_LETSENCRYPT_ACME_HTTPCHALLENGE: true
       TRAEFIK_CERTIFICATESRESOLVERS_LETSENCRYPT_ACME_HTTPCHALLENGE_ENTRYPOINT: web
       TRAEFIK_CERTIFICATESRESOLVERS_LETSENCRYPT_ACME_STORAGE: "/etc/traefik/acme/acme.json"
-
-      TRAEFIK_PROVIDERS_DOCKER: true
-      TRAEFIK_PROVIDERS_DOCKER_ENDPOINT: "unix:///var/run/docker.sock"
-      TRAEFIK_PROVIDERS_DOCKER_EXPOSEDBYDEFAULT: false
 
       TRAEFIK_PROVIDERS_FILE: true
       TRAEFIK_PROVIDERS_FILE_FILENAME: "/etc/traefik/dynamic.yml"
@@ -93,11 +43,12 @@ configs:
       http:
         routers:
           palpo:
-            rule: "Host(`your_domain.com`)"
+            rule: "Host(`${PALPO_HOST:?set PALPO_HOST}`)"
             entryPoints:
               - websecure
             service: palpo
-            tls: {}
+            tls:
+              certResolver: letsencrypt
         services:
           palpo:
             loadBalancer:
@@ -125,7 +76,6 @@ configs:
             minVersion: VersionTLS12
 
 volumes:
-  db:
   acme:
 
 networks:

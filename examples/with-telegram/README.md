@@ -2,11 +2,18 @@
 
 This example runs `postgres`, `palpo`, and `mautrix-telegram` in the same Docker Compose network.
 
+For an existing installation, [back up media before replacing containers](../../deploy/docker/README.md#upgrading).
+The PostgreSQL 18 mount also moved to `/var/lib/postgresql`. Back up the live
+database and restore it into the new cluster before starting Palpo.
+
 ## 1. Go to the example directory
 
 ```bash
 cd examples/with-telegram
+test -e .env || cp .env.example .env
 ```
+
+Set `PALPO_POSTGRES_PASSWORD` in `.env` to a long random hex value.
 
 ## 2. Generate appservice tokens
 
@@ -45,7 +52,7 @@ Set these key fields:
 
 ```yaml
 homeserver:
-  address: http://palpo:6006
+  address: http://palpo:8008
   domain: "127.0.0.1:6006"
 
 appservice:
