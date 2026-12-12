@@ -1065,7 +1065,7 @@ pub async fn build_and_append_pdu(
     room_version: &RoomVersionId,
     state_lock: &RoomMutexGuard,
 ) -> AppResult<SnPduEvent> {
-    build_and_append_pdu_with_transaction(
+    match build_and_append_pdu_with_transaction(
         pdu_builder,
         sender,
         room_id,
@@ -1073,7 +1073,28 @@ pub async fn build_and_append_pdu(
         state_lock,
         None,
     )
-    .await
+    .await?
+    {
+        AppendOutcome::Event(pdu) => Ok(*pdu),
+        AppendOutcome::Receipt(_) => Err(AppError::internal(
+            "unexpected receipt without a transaction",
+        )),
+    }
+}
+
+/// A transaction may outlive the history containing its event.
+pub(crate) enum AppendOutcome {
+    Event(Box<SnPduEvent>),
+    Receipt(OwnedEventId),
+}
+
+impl AppendOutcome {
+    pub(crate) fn into_event_id(self) -> OwnedEventId {
+        match self {
+            Self::Event(event) => event.pdu.event_id,
+            Self::Receipt(id) => id,
+        }
+    }
 }
 
 const MAX_REMOTE_POLICY_APPEND_ATTEMPTS: usize = 4;
@@ -1087,7 +1108,7 @@ struct PendingRemotePolicy {
 }
 
 enum AppendPhase {
-    Done((SnPduEvent, bool)),
+    Done((AppendOutcome, bool)),
     NeedsRemotePolicy(Box<PendingRemotePolicy>),
 }
 
@@ -1126,7 +1147,7 @@ async fn lookup_existing_transaction_pdu(
     room_id: &RoomId,
     room_version: &RoomVersionId,
     transaction: Option<(&str, &TransactionId, Option<&DeviceId>)>,
-) -> AppResult<Option<(SnPduEvent, bool)>> {
+) -> AppResult<Option<(AppendOutcome, bool)>> {
     let Some((endpoint, txn_id, device_id)) = transaction else {
         return Ok(None);
     };
@@ -1139,7 +1160,13 @@ async fn lookup_existing_transaction_pdu(
     )
     .await?
     {
-        return Ok(Some((get_pdu(&event_id).await?, false)));
+        // Purging history intentionally leaves completed receipts intact. Repair
+        // missing federation deliveries only while the payload is still available.
+        let retained = diesel_exists!(
+            event_datas::table.filter(event_datas::event_id.eq(&event_id)),
+            &mut data::db()
+        )?;
+        return Ok(Some((AppendOutcome::Receipt(event_id), retained)));
     }
     // Only /redact includes the target in its URL. A retry of /send with a
     // changed redaction body still identifies the original transaction.
@@ -1168,7 +1195,7 @@ async fn lookup_existing_transaction_pdu(
             endpoint,
         )
         .await?;
-        return Ok(Some((get_pdu(&event_id).await?, true)));
+        return Ok(Some((AppendOutcome::Receipt(event_id), true)));
     }
     Ok(None)
 }
@@ -1207,7 +1234,7 @@ pub(crate) async fn build_and_append_pdu_with_transaction(
     room_version: &RoomVersionId,
     state_lock: &RoomMutexGuard,
     transaction: Option<(&str, &TransactionId, Option<&DeviceId>)>,
-) -> AppResult<SnPduEvent> {
+) -> AppResult<AppendOutcome> {
     if let Some((endpoint, txn_id, device_id)) = transaction {
         pdu_builder.unsigned.insert(
             "transaction_id".to_owned(),
@@ -1271,7 +1298,10 @@ pub(crate) async fn build_and_append_pdu_with_transaction(
                 {
                     record_transaction_pdu(sender, room_id, &curr_state.event_id, transaction)
                         .await?;
-                    return Ok(AppendPhase::Done((curr_state, false)));
+                    return Ok(AppendPhase::Done((
+                        AppendOutcome::Event(Box::new(curr_state)),
+                        transaction.is_some(),
+                    )));
                 }
 
                 let snapshot = snapshot_room_append_cursor(room_id).await?;
@@ -1306,7 +1336,10 @@ pub(crate) async fn build_and_append_pdu_with_transaction(
                     PduBuilder::save_as_outlier(pdu, pdu_json, sender).await?;
                 append_pdu_fenced(&pdu, pdu_json, state_lock).await?;
                 record_transaction_pdu(sender, room_id, &pdu.event_id, transaction).await?;
-                Ok(AppendPhase::Done((pdu, true)))
+                Ok(AppendPhase::Done((
+                    AppendOutcome::Event(Box::new(pdu)),
+                    true,
+                )))
             })
             .await?;
 
@@ -1357,7 +1390,7 @@ pub(crate) async fn build_and_append_pdu_with_transaction(
                     PduBuilder::save_as_outlier(pending.pdu, pending.pdu_json, sender).await?;
                 append_pdu_fenced(&pdu, pdu_json, state_lock).await?;
                 record_transaction_pdu(sender, room_id, &pdu.event_id, transaction).await?;
-                Ok(Some((pdu, true)))
+                Ok(Some((AppendOutcome::Event(Box::new(pdu)), true)))
             })
             .await?;
 
@@ -1367,7 +1400,7 @@ pub(crate) async fn build_and_append_pdu_with_transaction(
         }
     }
 
-    let (pdu, appended) = resolved.ok_or_else(|| {
+    let (outcome, deliver) = resolved.ok_or_else(|| {
         AppError::internal(
             "room state changed concurrently during policy signing; retry event send",
         )
@@ -1378,12 +1411,16 @@ pub(crate) async fn build_and_append_pdu_with_transaction(
     // next event.
     // A completed client receipt can survive a failed federation enqueue.
     // Retry delivery of the same PDU; federation deduplicates its event ID.
-    if appended || transaction.is_some() {
+    if deliver {
+        let event_id = match &outcome {
+            AppendOutcome::Event(pdu) => &pdu.event_id,
+            AppendOutcome::Receipt(id) => id,
+        };
         let servers = super::participating_servers(room_id, false).await?;
-        crate::sending::send_pdu_servers(servers.into_iter(), &pdu.event_id).await?;
+        crate::sending::send_pdu_servers(servers.into_iter(), event_id).await?;
     }
 
-    Ok(pdu)
+    Ok(outcome)
 }
 
 /// Creates and appends a PDU even when an equivalent state event is already

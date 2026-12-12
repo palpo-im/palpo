@@ -412,10 +412,9 @@ pub(super) async fn send_message(
         Some((&endpoint, &args.txn_id, authed.device_id())),
     )
     .await?
-    .pdu
-    .event_id;
+    .into_event_id();
 
-    json_ok(SendMessageResBody::new((*event_id).to_owned()))
+    json_ok(SendMessageResBody::new(event_id))
 }
 
 /// #POST /_matrix/client/r0/rooms/{room_id}/send/{event_type}

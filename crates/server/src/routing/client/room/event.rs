@@ -407,10 +407,8 @@ pub(super) async fn send_redact(
         Some((&endpoint, &args.txn_id, authed.device_id())),
     )
     .await?
-    .pdu
-    .event_id;
+    .into_event_id();
 
-    let event_id = (*event_id).to_owned();
     json_ok(RedactEventResBody { event_id })
 }
 
@@ -1032,5 +1030,33 @@ mod transaction_tests {
             metadata["transaction_endpoint"],
             format!("room/redact/{target}")
         );
+
+        // A receipt must remain usable even after the original message and
+        // its queued delivery have been removed. Later redactions moved the tip.
+        let room_id = crate::core::RoomId::parse(room).unwrap();
+        crate::data::room::timeline::purge_room_history(&room_id, i64::MAX)
+            .await
+            .unwrap();
+        let remaining = event_datas::table
+            .filter(event_datas::event_id.eq(target))
+            .count()
+            .get_result::<i64>(&mut crate::data::db())
+            .await
+            .unwrap();
+        assert_eq!(remaining, 0, "the original payload should be purged");
+        diesel::delete(outgoing_requests::table.filter(outgoing_requests::pdu_id.eq(target)))
+            .execute(&mut crate::data::db())
+            .await
+            .unwrap();
+        let (status, replay) = request(&service, send("after purge")).await;
+        assert_eq!(status, Some(StatusCode::OK), "{replay}");
+        assert_eq!(replay["event_id"], original.as_str());
+        let queued = outgoing_requests::table
+            .filter(outgoing_requests::pdu_id.eq(target))
+            .count()
+            .get_result::<i64>(&mut crate::data::db())
+            .await
+            .unwrap();
+        assert_eq!(queued, 0, "purged events cannot be delivered");
     }
 }
