@@ -311,11 +311,9 @@ pub struct UploadContentReqArgs {
     // pub file: Vec<u8>,
 
     /// The content type of the file being uploaded.
-    #[cfg_attr(feature = "openapi", salvo(rename="content-type", parameter(parameter_in = Header)))]
-    #[cfg_attr(
-        not(feature = "openapi"),
-        salvo(extract(source(from = "header"), rename = "content-type"))
-    )]
+    #[serde(rename = "content-type")]
+    #[cfg_attr(feature = "openapi", salvo(parameter(parameter_in = Header)))]
+    #[cfg_attr(not(feature = "openapi"), salvo(extract(source(from = "header"))))]
     pub content_type: Option<String>,
 
     /// The name of the file being uploaded.
