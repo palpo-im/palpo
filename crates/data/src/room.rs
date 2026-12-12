@@ -987,44 +987,8 @@ pub async fn ensure_state_field_id(event_ty: &StateEventType, state_key: &str) -
     if let Some(id) = id {
         Ok(id)
     } else {
-        room_state_fields::table
-            .filter(room_state_fields::event_ty.eq(event_ty))
-            .filter(room_state_fields::state_key.eq(state_key))
-            .select(room_state_fields::id)
-            .first::<i64>(&mut crate::db())
-            .await
-            .map_err(Into::into)
-    }
-}
-
-/// The `(event_ty, state_key)` state field, creating it if missing.
-pub async fn ensure_state_field(
-    event_ty: &StateEventType,
-    state_key: &str,
-) -> DataResult<DbRoomStateField> {
-    let id = diesel::insert_into(room_state_fields::table)
-        .values((
-            room_state_fields::event_ty.eq(event_ty),
-            room_state_fields::state_key.eq(state_key),
-        ))
-        .on_conflict_do_nothing()
-        .returning(room_state_fields::id)
-        .get_result::<i64>(&mut crate::db())
-        .await
-        .optional()?;
-    if let Some(id) = id {
-        room_state_fields::table
-            .find(id)
-            .first::<DbRoomStateField>(&mut crate::db())
-            .await
-            .map_err(Into::into)
-    } else {
-        room_state_fields::table
-            .filter(room_state_fields::event_ty.eq(event_ty))
-            .filter(room_state_fields::state_key.eq(state_key))
-            .first::<DbRoomStateField>(&mut crate::db())
-            .await
-            .map_err(Into::into)
+        // A separate statement can see the winner after a concurrent insert commits.
+        get_state_field_id(event_ty, state_key).await
     }
 }
 

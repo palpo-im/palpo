@@ -2,7 +2,7 @@ use serde::Deserialize;
 
 use crate::macros::config_example;
 
-#[config_example(filename = "palpo-example.toml", section = "blurhash")]
+#[config_example(section = "blurhash")]
 #[derive(Clone, Debug, Deserialize)]
 pub struct BlurhashConfig {
     /// blurhash x component, 4 is recommended by https://blurha.sh/

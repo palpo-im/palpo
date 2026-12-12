@@ -58,8 +58,8 @@ impl UserId {
         if id_str.starts_with('@') {
             Self::parse(id)
         } else {
-            let _ = localpart_is_fully_conforming(id_str)?;
-            Ok(Self::from_borrowed_unchecked(&format!("@{id_str}:{server_name}")).to_owned())
+            palpo_identifiers_validation::localpart_is_backwards_compatible(id_str)?;
+            Self::parse(format!("@{id_str}:{server_name}"))
         }
     }
 
@@ -78,8 +78,6 @@ impl UserId {
     /// Returns an `Err` for invalid user IDs, `Ok(false)` for historical user IDs
     /// and `Ok(true)` for fully conforming user IDs.
     fn validate_fully_conforming(&self) -> Result<bool, IdParseError> {
-        // Since the length check can be disabled with `compat-arbitrary-length-ids`, check it again
-        // here.
         if self.as_bytes().len() > MAX_BYTES {
             return Err(IdParseError::MaximumLengthExceeded);
         }
@@ -204,23 +202,24 @@ mod tests {
         assert!(!user_id.is_historical());
     }
 
-    // #[cfg(not(feature = "compat-user-id"))]
-    // #[test]
-    // fn invalid_user_id() {
-    //     let localpart = "τ";
-    //     let user_id = "@τ:example.com";
-    //     let server_name = server_name!("example.com");
-
-    //     <&UserId>::try_from(user_id).unwrap_err();
-    //     UserId::parse_with_server_name(user_id, server_name).unwrap_err();
-    //     UserId::parse_with_server_name(localpart, server_name).unwrap_err();
-    //     UserId::parse_with_server_name_rc(user_id, server_name).unwrap_err();
-    //     UserId::parse_with_server_name_rc(localpart, server_name).unwrap_err();
-    //     UserId::parse_with_server_name_arc(user_id, server_name).unwrap_err();
-    //     UserId::parse_with_server_name_arc(localpart, server_name).unwrap_err();
-    //     UserId::parse_rc(user_id).unwrap_err();
-    //     UserId::parse_arc(user_id).unwrap_err();
-    // }
+    #[test]
+    fn full_and_split_ids_have_the_same_byte_limit() {
+        let server = server_name!("example.com");
+        let budget = super::MAX_BYTES - server.as_str().len() - 2;
+        for bytes in [budget - 1, budget, budget + 1] {
+            let local = format!("τ{}", "a".repeat(bytes - "τ".len()));
+            let full = format!("@{local}:{server}");
+            let split = UserId::parse_with_server_name(local, server);
+            assert_eq!(split.is_ok(), bytes <= budget);
+            assert_eq!(split, UserId::parse(full));
+        }
+        for bad in ["a\0b", "@a\0b:example.com"] {
+            assert_eq!(
+                UserId::parse_with_server_name(bad, server).unwrap_err(),
+                IdParseError::InvalidCharacters
+            );
+        }
+    }
 
     #[test]
     fn definitely_invalid_user_id() {
@@ -322,15 +321,6 @@ mod tests {
         assert_eq!(user_id.as_str(), "@carl:example.com:5000");
         assert!(!user_id.is_historical());
     }
-
-    // #[test]
-    // #[cfg(not(feature = "compat-user-id"))]
-    // fn invalid_characters_in_user_id_localpart() {
-    //     assert_eq!(
-    //         <&UserId>::try_from("@te\nst:example.com").unwrap_err(),
-    //         IdParseError::InvalidCharacters
-    //     );
-    // }
 
     #[test]
     fn missing_user_id_sigil() {

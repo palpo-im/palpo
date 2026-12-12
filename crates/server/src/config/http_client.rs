@@ -2,7 +2,7 @@ use serde::Deserialize;
 
 use crate::macros::config_example;
 
-#[config_example(filename = "palpo-example.toml", section = "client")]
+#[config_example(section = "http_client")]
 #[derive(Clone, Debug, Deserialize)]
 pub struct HttpClientConfig {
     /// Well-known resolution connection timeout.

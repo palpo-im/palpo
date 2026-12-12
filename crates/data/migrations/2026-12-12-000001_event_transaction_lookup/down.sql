@@ -1,0 +1,1 @@
+DROP INDEX CONCURRENTLY IF EXISTS event_datas_transaction_lookup_idx;

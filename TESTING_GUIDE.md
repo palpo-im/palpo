@@ -85,7 +85,7 @@ cargo test --no-fail-fast
 ### Running Complement Tests
 
 **Prerequisites**:
-1. Install Docker
+1. Install Docker, Go, Git, Bash and jq
 2. Clone Complement repository
 
 ```bash
@@ -97,8 +97,8 @@ bash ./tests/complement.sh ../complement test.log test.jsonl
 ```
 
 **Test Process**:
-1. Build base Docker image (`complement-palpo-base`)
-2. Build test Docker image (`complement-palpo-test`)
+1. Apply the audited suite patches to the pinned revision in a temporary clone
+2. Build `complement-palpo-test` with the same Dockerfile as CI
 3. Run Go test suite
 4. Generate test logs (`test.log`) and result files (`test.jsonl`)
 
@@ -312,7 +312,7 @@ brew services start postgresql
 
 ```bash
 # Clean old images
-docker rmi complement-palpo-base complement-palpo-test
+docker rmi complement-palpo-test
 
 # Re-run test script (will automatically rebuild)
 bash ./tests/complement.sh ../complement test.log test.jsonl

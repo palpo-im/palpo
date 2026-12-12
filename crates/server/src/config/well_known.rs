@@ -16,7 +16,7 @@ use crate::macros::config_example;
 /// - `/.well-known/matrix/client` - Client discovery for homeserver API
 ///
 /// For more information, see the Matrix specification on server discovery.
-#[config_example(filename = "palpo-example.toml", section = "well_known")]
+#[config_example(section = "well_known")]
 #[derive(Clone, Debug, Deserialize, Default)]
 pub struct WellKnownConfig {
     /// Client discovery endpoint (/.well-known/matrix/client)

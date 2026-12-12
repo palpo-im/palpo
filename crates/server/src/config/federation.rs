@@ -5,7 +5,7 @@ use crate::core::ServerName;
 use crate::core::serde::default_true;
 use crate::macros::config_example;
 
-#[config_example(filename = "palpo-example.toml", section = "federation")]
+#[config_example(section = "federation")]
 #[derive(Clone, Debug, Deserialize)]
 pub struct FederationConfig {
     /// Controls whether federation is allowed or not. It is not recommended to

@@ -402,8 +402,6 @@ pub(super) async fn send_redact(
             event_type: TimelineEventType::RoomRedaction,
             content: to_raw_value(&content).expect("event is valid, we just created it"),
             redacts,
-            unsigned: [("transaction_id".to_owned(), to_raw_value(&args.txn_id)?)].into(),
-            transaction_device: authed.device_id().map(ToOwned::to_owned),
             ..Default::default()
         },
         authed.user_id(),
@@ -413,10 +411,8 @@ pub(super) async fn send_redact(
         Some((&endpoint, &args.txn_id, authed.device_id())),
     )
     .await?
-    .pdu
-    .event_id;
+    .into_event_id();
 
-    let event_id = (*event_id).to_owned();
     json_ok(RedactEventResBody { event_id })
 }
 
@@ -787,15 +783,66 @@ mod transaction_tests {
             .execute(&mut crate::data::db())
             .await
             .unwrap();
-        let (status, message) = request(
-            &service,
-            TestClient::put(format!(
-                "http://localhost/rooms/{room}/send/m.room.message/shared"
-            ))
-            .json(&json!({"msgtype":"m.text","body":"target"})),
-        )
-        .await;
+        // Fail the receipt after /send publishes, then retry with a different body.
+        // Both retries must recover the original event from trusted metadata.
+        let send_url = format!("http://localhost/rooms/{room}/send/m.room.message/shared");
+        let send =
+            |body: &str| TestClient::put(&send_url).json(&json!({"msgtype":"m.text","body":body}));
+        crate::data::checkout()
+            .await
+            .unwrap()
+            .batch_execute(
+                "CREATE FUNCTION fail_send_receipt() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN
+                     IF NEW.endpoint = 'room/send/m.room.message' AND NEW.txn_id = 'shared' THEN
+                         RAISE EXCEPTION 'injected send receipt failure';
+                     END IF;
+                     RETURN NEW;
+                 END $$;
+                 CREATE TRIGGER fail_send_receipt BEFORE INSERT ON event_idempotents
+                 FOR EACH ROW EXECUTE FUNCTION fail_send_receipt();",
+            )
+            .await
+            .unwrap();
+        let failed = request(&service, send("target")).await;
+        assert_eq!(
+            failed.0,
+            Some(StatusCode::INTERNAL_SERVER_ERROR),
+            "{failed:?}"
+        );
+        crate::data::checkout()
+            .await
+            .unwrap()
+            .batch_execute(
+                "DROP TRIGGER fail_send_receipt ON event_idempotents;
+                 DROP FUNCTION fail_send_receipt();",
+            )
+            .await
+            .unwrap();
+        let original = events::table
+            .filter(events::room_id.eq(room))
+            .filter(events::ty.eq("m.room.message"))
+            .filter(events::is_outlier.eq(false))
+            .select(events::id)
+            .first::<crate::core::OwnedEventId>(&mut crate::data::db())
+            .await
+            .unwrap();
+        let ((status, message), (other_status, other)) = tokio::join!(
+            request(&service, send("changed")),
+            request(&service, send("another retry"))
+        );
         assert_eq!(status, Some(StatusCode::OK), "{message}");
+        assert_eq!(other_status, Some(StatusCode::OK), "{other}");
+        assert_eq!(message["event_id"], original.as_str());
+        assert_eq!(other["event_id"], original.as_str());
+        let messages = events::table
+            .filter(events::room_id.eq(room))
+            .filter(events::ty.eq("m.room.message"))
+            .count()
+            .get_result::<i64>(&mut crate::data::db())
+            .await
+            .unwrap();
+        assert_eq!(messages, 1, "send retries must not append another PDU");
         let target = message["event_id"].as_str().unwrap();
         let url = format!("http://localhost/rooms/{room}/redact/{target}/shared");
         let (first, second) = tokio::join!(
@@ -988,5 +1035,33 @@ mod transaction_tests {
             metadata["transaction_endpoint"],
             format!("room/redact/{target}")
         );
+
+        // A receipt must remain usable even after the original message and
+        // its queued delivery have been removed. Later redactions moved the tip.
+        let room_id = crate::core::RoomId::parse(room).unwrap();
+        crate::data::room::timeline::purge_room_history(&room_id, i64::MAX)
+            .await
+            .unwrap();
+        let remaining = event_datas::table
+            .filter(event_datas::event_id.eq(target))
+            .count()
+            .get_result::<i64>(&mut crate::data::db())
+            .await
+            .unwrap();
+        assert_eq!(remaining, 0, "the original payload should be purged");
+        diesel::delete(outgoing_requests::table.filter(outgoing_requests::pdu_id.eq(target)))
+            .execute(&mut crate::data::db())
+            .await
+            .unwrap();
+        let (status, replay) = request(&service, send("after purge")).await;
+        assert_eq!(status, Some(StatusCode::OK), "{replay}");
+        assert_eq!(replay["event_id"], original.as_str());
+        let queued = outgoing_requests::table
+            .filter(outgoing_requests::pdu_id.eq(target))
+            .count()
+            .get_result::<i64>(&mut crate::data::db())
+            .await
+            .unwrap();
+        assert_eq!(queued, 0, "purged events cannot be delivered");
     }
 }

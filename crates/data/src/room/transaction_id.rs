@@ -223,9 +223,10 @@ pub async fn find_published_transaction_event(
     }
     Ok(diesel::sql_query(
         "SELECT e.id AS event_id FROM events e JOIN event_datas d ON d.event_id = e.id \
-         WHERE e.room_id = $1 AND e.sender_id = $2 AND e.ty = $3 \
+         WHERE e.room_id = $1 AND d.room_id = $1 AND e.sender_id = $2 AND e.ty = $3 \
          AND NOT e.is_outlier AND NOT e.is_rejected AND NOT e.soft_failed \
          AND d.internal_metadata->>'transaction_user' = $2 \
+         AND md5(d.internal_metadata->>'transaction_id') = md5($4) \
          AND d.internal_metadata->>'transaction_id' = $4 \
          AND d.internal_metadata->>'transaction_endpoint' = $7 \
          AND (d.internal_metadata->>'transaction_device') IS NOT DISTINCT FROM $5 \

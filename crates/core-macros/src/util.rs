@@ -56,14 +56,19 @@ pub(crate) fn m_prefix_name_to_type_name(name: &LitStr) -> syn::Result<Ident> {
         )
     })?;
 
-    let s: String = name
-        .strip_suffix(".*")
-        .unwrap_or(name)
-        .split(&['.', '_'] as &[char])
-        .map(|s| s.chars().next().unwrap().to_uppercase().to_string() + &s[1..])
-        .collect();
-
-    Ok(Ident::new(&s, span))
+    let mut ident = String::new();
+    for part in name.strip_suffix(".*").unwrap_or(name).split(['.', '_']) {
+        let mut chars = part.chars();
+        let first = chars
+            .next()
+            .ok_or_else(|| syn::Error::new(span, "empty event name segment"))?;
+        ident.extend(first.to_uppercase());
+        ident.push_str(chars.as_str());
+    }
+    let mut parsed = syn::parse_str::<Ident>(&ident)
+        .map_err(|_| syn::Error::new(span, "event type needs an explicit Rust identifier"))?;
+    parsed.set_span(span);
+    Ok(parsed)
 }
 
 /// Wrapper around [`syn::Field`] that emits the field without its visibility,
@@ -425,5 +430,21 @@ pub(crate) trait ParseNestedMetaExt {
 impl ParseNestedMetaExt for ParseNestedMeta<'_> {
     fn has_value(&self) -> bool {
         !self.input.is_empty() && !self.input.peek(syn::Token![,])
+    }
+}
+
+#[cfg(test)]
+mod event_name_tests {
+    use super::*;
+
+    #[test]
+    fn converts_segments_without_slicing_utf8_bytes() {
+        let parse =
+            |name| m_prefix_name_to_type_name(&LitStr::new(name, proc_macro2::Span::call_site()));
+        assert_eq!(parse("m.room.foo_bar.*").unwrap(), "RoomFooBar");
+        assert_eq!(parse("m.écho").unwrap(), "Écho");
+        for invalid in ["m.", "m..foo", "m.foo__bar", "m.1x", "m.foo-bar"] {
+            assert!(parse(invalid).is_err(), "{invalid}");
+        }
     }
 }

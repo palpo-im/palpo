@@ -483,10 +483,6 @@
 //
 // startup_netburst_keep 50
 
-// This item is undocumented. Please contribute documentation for it.
-//
-// http_client false
-
 // Toggles ignore checking/validating TLS certificates.
 // This should NOT be used in production.
 //
@@ -598,10 +594,11 @@
 //     // Settings for the primary database. Default reads env var PALPO_DB_URL.
 //     // url "postgres://..."
 //
-//     // pool_size 10
-//     // tcp_timeout 10
-//     // connection_timeout 10
-//     // statement_timeout 10
+//     // pool_size 24
+//     // Timeouts are in milliseconds.
+//     // tcp_timeout 10000
+//     // connection_timeout 30000
+//     // statement_timeout 30000
 //     // enforce_tls false
 // }
 
@@ -619,7 +616,7 @@
 //     // allow_inbound_profile_lookup true
 // }
 
-// client {
+// http_client {
 //     // Well-known resolution connection timeout.
 //     // well_known_conn_timeout 6000
 //

@@ -1,24 +1,4 @@
 services:
-  # postgres:
-  #   hostname: postgres
-  #   image: postgres:18
-  #   restart: always
-  #   ports:
-  #     - 5432:5432
-  #   volumes:
-  #     - ./data/pgsql:/var/lib/postgresql/data
-  #   environment:
-  #     POSTGRES_PASSWORD: ${PALPO_POSTGRES_PASSWORD:?set PALPO_POSTGRES_PASSWORD in examples/with-feishu/.env}
-  #     POSTGRES_USER: postgres
-  #     POSTGRES_DB: palpo_local
-  #   healthcheck:
-  #     test: ["CMD-SHELL", "pg_isready -U postgres"]
-  #     interval: 5s
-  #     timeout: 5s
-  #     retries: 5
-  #   networks:
-  #     - internal
-
   matrix-bridge-feishu:
     image: ghcr.io/palpo-im/matrix-bridge-feishu:main
     restart: unless-stopped
@@ -36,6 +16,3 @@ services:
       # MATRIX_BRIDGE_FEISHU_PROVISIONING_READ_TOKEN: "read_token"
       # MATRIX_BRIDGE_FEISHU_PROVISIONING_WRITE_TOKEN: "write_token"
       # MATRIX_BRIDGE_FEISHU_PROVISIONING_DELETE_TOKEN: "delete_token"
-    # depends_on:
-    #   postgres:
-    #     condition: service_healthy

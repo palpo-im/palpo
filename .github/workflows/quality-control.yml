@@ -233,6 +233,12 @@ jobs:
             routing::client::room::state::state_snapshot_tests::review_state_gets_share_departure_snapshot_and_rejoin_boundary
             routing::client::media::upload_tests::http_reserved_media_enforces_owner_and_safe_download_headers
             media::upload::tests::review_reserved_upload_serializes_and_recovers_storage_and_db_failures
+            media::thumbnail_publication_tests::storage_failure_and_missing_legacy_thumbnail_can_be_retried
+            media::thumbnail_publication_tests::stale_winner_is_repaired_and_delayed_local_publication_does_not_resurrect_media
+            media::deletion_tests::deletion_removes_objects_and_retains_metadata_until_storage_succeeds
+            media::deletion_tests::deletion_waits_for_cross_instance_thumbnail_publication
+            routing::client::media::thumbnail_key_tests::concurrent_normalized_thumbnails_reuse_the_same_origin_and_dimensions
+            routing::client::appservice::tests::bridge_ping_uses_matrix_endpoint
             server_key::validity::tests::review_event_verification_enforces_cached_key_expiry
             server_key::validity::tests::review_local_retired_key_obeys_event_expiry_without_refresh
             server_key::validity::tests::review_event_cache_refreshes_from_programmable_notary

@@ -1,39 +1,14 @@
-//! Information about the build related to Cargo. This is a frontend interface
-//! informed by proc-macros that capture raw information at build time which is
-//! further processed at runtime either during static initialization or as
-//! necessary.
+//! Admin build metadata. Cargo tracks changes to the included manifests.
 
 use std::sync::OnceLock;
 
 use cargo_toml::{DepsSet, Manifest};
 
 use crate::AppResult;
-use crate::macros::cargo_manifest;
 
-// Raw captures of the cargo manifest for each crate. This is provided by a
-// proc-macro at build time since the source directory and the cargo toml's may
-// not be present during execution.
+const WORKSPACE_MANIFEST: &str = include_str!("../../../../Cargo.toml");
+const SERVER_MANIFEST: &str = include_str!("../../Cargo.toml");
 
-#[cargo_manifest]
-const WORKSPACE_MANIFEST: &'static str = ();
-#[cargo_manifest(crate = "macros")]
-const MACROS_MANIFEST: &'static str = ();
-#[cargo_manifest(crate = "core")]
-const CORE_MANIFEST: &'static str = ();
-#[cargo_manifest(crate = "database")]
-const DATABASE_MANIFEST: &'static str = ();
-#[cargo_manifest(crate = "service")]
-const SERVICE_MANIFEST: &'static str = ();
-#[cargo_manifest(crate = "admin")]
-const ADMIN_MANIFEST: &'static str = ();
-#[cargo_manifest(crate = "router")]
-const ROUTER_MANIFEST: &'static str = ();
-#[cargo_manifest(crate = "main")]
-const MAIN_MANIFEST: &'static str = ();
-
-/// Processed list of features across all project crates. This is generated from
-/// the data in the MANIFEST strings and contains all possible project features.
-/// For *enabled* features see the info::rustc module instead.
 static FEATURES: OnceLock<Vec<String>> = OnceLock::new();
 
 /// Processed list of dependencies. This is generated from the data captured in
@@ -51,35 +26,12 @@ pub fn dependencies() -> &'static DepsSet {
     })
 }
 
-/// List of all possible features for the project. For *enabled* features in
-/// this build see the companion function in info::rustc.
+/// Available server features use the same scope as the enabled rustc flags.
 pub fn features() -> &'static Vec<String> {
     FEATURES.get_or_init(|| {
-        init_features().unwrap_or_else(|e| panic!("Failed initialize features: {e}"))
+        let manifest = Manifest::from_str(SERVER_MANIFEST).expect("valid server Cargo.toml");
+        manifest.features.into_keys().collect()
     })
-}
-
-fn init_features() -> AppResult<Vec<String>> {
-    let mut features = Vec::new();
-    append_features(&mut features, WORKSPACE_MANIFEST)?;
-    append_features(&mut features, MACROS_MANIFEST)?;
-    append_features(&mut features, CORE_MANIFEST)?;
-    append_features(&mut features, DATABASE_MANIFEST)?;
-    append_features(&mut features, SERVICE_MANIFEST)?;
-    append_features(&mut features, ADMIN_MANIFEST)?;
-    append_features(&mut features, ROUTER_MANIFEST)?;
-    append_features(&mut features, MAIN_MANIFEST)?;
-    features.sort();
-    features.dedup();
-
-    Ok(features)
-}
-
-fn append_features(features: &mut Vec<String>, manifest: &str) -> AppResult<()> {
-    let manifest = Manifest::from_str(manifest)?;
-    features.extend(manifest.features.keys().cloned());
-
-    Ok(())
 }
 
 fn init_dependencies() -> AppResult<DepsSet> {
@@ -92,4 +44,15 @@ fn init_dependencies() -> AppResult<DepsSet> {
         .clone();
 
     Ok(deps_set)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reports_server_features_and_workspace_dependencies() {
+        assert!(features().iter().any(|feature| feature == "sync-v4"));
+        assert!(dependencies().contains_key("palpo-core"));
+    }
 }

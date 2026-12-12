@@ -411,8 +411,7 @@ impl EventTypes {
             )
         })?;
 
-        Ok(m_prefix_name_to_type_name(&stable_type.source)
-            .expect("we already checked that the event type is stable"))
+        m_prefix_name_to_type_name(&stable_type.source)
     }
 }
 

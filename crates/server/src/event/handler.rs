@@ -54,6 +54,66 @@ pub(crate) async fn process_incoming_pdu(
     .await
 }
 
+// Only local verification may set this server-side metadata. Redaction of a
+// v8 restricted join removes the authorizing user from its signed content.
+pub(super) fn verified_member() -> diesel::expression::SqlLiteral<diesel::sql_types::Bool> {
+    diesel::dsl::sql(
+        "COALESCE(event_datas.internal_metadata ->> 'member_authorized' = 'true', false)",
+    )
+}
+
+pub(super) async fn remember_member_auth(pdu: &SnPduEvent) -> AppResult<()> {
+    if pdu.event_ty == TimelineEventType::RoomMember && !pdu.soft_failed && !pdu.rejected() {
+        use diesel::sql_types::{Json, Nullable};
+        let metadata = diesel::dsl::sql::<Nullable<Json>>(
+            r#"(COALESCE(internal_metadata::jsonb, '{}'::jsonb) || '{"member_authorized":true}'::jsonb)::json"#,
+        );
+        diesel::update(
+            event_datas::table
+                .filter(event_datas::event_id.eq(&pdu.event_id))
+                .filter(event_datas::room_id.eq(&pdu.room_id)),
+        )
+        .set(event_datas::internal_metadata.eq(metadata))
+        .execute(&mut crate::data::db())
+        .await?;
+    }
+    Ok(())
+}
+
+enum JoinCache {
+    Missing,
+    Accepted,
+    Recheck,
+}
+
+// Non-participating servers retain signed member outliers before checking
+// room authorization. Even a clear soft_failed flag is provisional there.
+async fn join_cache(room_id: &RoomId, event_id: &EventId) -> AppResult<JoinCache> {
+    let cached = events::table
+        .inner_join(event_datas::table.on(event_datas::event_id.eq(events::id)))
+        .filter(events::id.eq(event_id))
+        .filter(events::room_id.eq(room_id))
+        .filter(event_datas::room_id.eq(room_id))
+        .select((
+            events::is_rejected.or(events::rejection_reason.is_not_null()),
+            events::soft_failed,
+            events::is_outlier,
+            events::ty
+                .eq("m.room.member")
+                .and(diesel::dsl::not(verified_member())),
+        ))
+        .first::<(bool, bool, bool, bool)>(&mut crate::data::db())
+        .await
+        .optional()?;
+    match cached {
+        None => Ok(JoinCache::Missing),
+        Some((true, ..)) => Err(AppError::internal("rejected send_join event")),
+        Some((false, pending, true, member)) if pending || member => Ok(JoinCache::Recheck),
+        Some((false, true, ..)) => Err(AppError::internal("soft-failed timeline event")),
+        Some(_) => Ok(JoinCache::Accepted),
+    }
+}
+
 /// Validate and store a successful send_join response as outliers. Historical
 /// auth-chain memberships must not change current membership or frame state;
 /// force_state publishes the returned state before append_pdu publishes our join.
@@ -94,12 +154,14 @@ async fn process_incoming_pdu_inner(
 
     // State snapshots refer to event_points.event_sn. Retry outliers in place
     // so a second send_join can resolve the existing snapshot against the new one.
-    if diesel_exists!(
-        events::table
-            .filter(events::id.eq(event_id))
-            .filter(events::is_outlier.eq(false)),
-        &mut crate::data::db()
-    )? {
+    if !joining
+        && diesel_exists!(
+            events::table
+                .filter(events::id.eq(event_id))
+                .filter(events::is_outlier.eq(false)),
+            &mut crate::data::db()
+        )?
+    {
         return Ok(());
     }
 
@@ -115,6 +177,17 @@ async fn process_incoming_pdu_inner(
     // 1.3.1 Check room ACL on origin field/server
     handler::acl_check(remote_server, room_id).await?;
 
+    // A current sender ACL cannot retroactively invalidate accepted history.
+    // The participating server itself is always checked above.
+    let cached = if joining {
+        join_cache(room_id, event_id).await?
+    } else {
+        JoinCache::Missing
+    };
+    if matches!(cached, JoinCache::Accepted) {
+        return Ok(());
+    }
+
     // 1.3.2 Check room ACL on sender's server name
     let sender: OwnedUserId = serde_json::from_value(
         value
@@ -128,8 +201,32 @@ async fn process_incoming_pdu_inner(
     if sender.server_name().ne(remote_server) {
         handler::acl_check(sender.server_name(), room_id).await?;
     }
-    // 1. Skip the PDU if we already have it as a timeline event
-    if timeline::get_non_outlier_pdu(event_id).await?.is_some() {
+    if matches!(cached, JoinCache::Recheck) {
+        let retry = process_to_outlier_pdu_for_state(
+            remote_server,
+            event_id,
+            room_id,
+            room_version_id,
+            value,
+        )
+        .await?
+        .ok_or_else(|| AppError::internal("unverified send_join retry"))?;
+        retry.save_for_snapshot().await?;
+        // The persisted verdict may differ from the local check after a race.
+        if !diesel_exists!(
+            events::table
+                .filter(events::id.eq(event_id))
+                .filter(events::room_id.eq(room_id))
+                .filter(events::soft_failed.eq(false))
+                .filter(events::is_rejected.eq(false))
+                .filter(events::rejection_reason.is_null()),
+            &mut crate::data::db()
+        )? {
+            return Err(AppError::internal("unresolved send_join retry"));
+        }
+        return Ok(());
+    }
+    if !joining && timeline::get_non_outlier_pdu(event_id).await?.is_some() {
         return Ok(());
     }
 
@@ -139,7 +236,11 @@ async fn process_incoming_pdu_inner(
         room_id,
         room_version_id,
         value,
-        joining,
+        if joining {
+            OutlierSource::Join
+        } else {
+            OutlierSource::Incoming
+        },
     )
     .await?
     else {
@@ -168,6 +269,7 @@ async fn process_incoming_pdu_inner(
     // 8. if not timeline event: stop
     if !is_timeline_event {
         if joining && !incoming_pdu.soft_failed {
+            remember_member_auth(&incoming_pdu).await?;
             let rules = crate::room::get_version_rules(room_version_id)?;
             if let Some(before) = resolve_state_at_incoming(&incoming_pdu, &rules).await? {
                 let mut compressed = CompressedState::new();
@@ -354,7 +456,44 @@ pub async fn process_to_outlier_pdu(
     room_version: &RoomVersionId,
     value: CanonicalJsonObject,
 ) -> AppResult<Option<OutlierPdu>> {
-    process_to_outlier_pdu_inner(remote_server, event_id, room_id, room_version, value, false).await
+    process_to_outlier_pdu_inner(
+        remote_server,
+        event_id,
+        room_id,
+        room_version,
+        value,
+        OutlierSource::Incoming,
+    )
+    .await
+}
+
+/// Verify and prepare a state/auth PDU fetched via `/state` for outlier storage,
+/// including while a remote join is still in flight and the server is not yet
+/// marked joined in `room_joined_servers`.
+#[tracing::instrument(skip_all)]
+pub(super) async fn process_to_outlier_pdu_for_state(
+    remote_server: &ServerName,
+    event_id: &EventId,
+    room_id: &RoomId,
+    room_version: &RoomVersionId,
+    value: CanonicalJsonObject,
+) -> AppResult<Option<OutlierPdu>> {
+    process_to_outlier_pdu_inner(
+        remote_server,
+        event_id,
+        room_id,
+        room_version,
+        value,
+        OutlierSource::Snapshot,
+    )
+    .await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutlierSource {
+    Incoming,
+    Join,
+    Snapshot,
 }
 
 async fn process_to_outlier_pdu_inner(
@@ -363,7 +502,7 @@ async fn process_to_outlier_pdu_inner(
     room_id: &RoomId,
     room_version: &RoomVersionId,
     mut value: CanonicalJsonObject,
-    joining: bool,
+    source: OutlierSource,
 ) -> AppResult<Option<OutlierPdu>> {
     if let Some((room_id, event_sn, event_data)) = event_datas::table
         .filter(event_datas::event_id.eq(event_id))
@@ -432,14 +571,15 @@ async fn process_to_outlier_pdu_inner(
                 Err(_) => return Err(MatrixError::invalid_param("redaction failed").into()),
             };
 
-            // Skip the PDU if it is redacted and we already have it as an outlier event
-            if timeline::get_pdu_json(event_id).await?.is_some() {
+            // Snapshot retries update only the verdict for a cached PDU.
+            if source != OutlierSource::Snapshot
+                && timeline::get_pdu_json(event_id).await?.is_some()
+            {
                 return Err(MatrixError::invalid_param(
                     "event was redacted and we already knew about it",
                 )
                 .into());
             }
-
             obj
         }
         Ok(Verified::All) => value,
@@ -466,8 +606,8 @@ async fn process_to_outlier_pdu_inner(
     incoming_pdu.check_dag_bounds()?;
     check_room_id(room_id, &incoming_pdu)?;
 
-    let server_joined =
-        joining || crate::room::is_server_joined(crate::config::server_name(), room_id).await?;
+    let server_joined = source != OutlierSource::Incoming
+        || crate::room::is_server_joined(crate::config::server_name(), room_id).await?;
     if !server_joined {
         if let Some(_state_key) = incoming_pdu.state_key.as_deref()
             && incoming_pdu.event_ty == TimelineEventType::RoomMember
@@ -489,14 +629,16 @@ async fn process_to_outlier_pdu_inner(
     }
 
     let mut soft_failed = false;
-    let (_, missing_prev_event_ids) =
-        timeline::get_may_missing_pdus(room_id, &incoming_pdu.prev_events).await?;
-    if !missing_prev_event_ids.is_empty() {
-        warn!(
-            "process event to outlier missing prev events {}: {:?}",
-            incoming_pdu.event_id, missing_prev_event_ids
-        );
-        soft_failed = true;
+    if source != OutlierSource::Snapshot {
+        let (_, missing_prev_event_ids) =
+            timeline::get_may_missing_pdus(room_id, &incoming_pdu.prev_events).await?;
+        if !missing_prev_event_ids.is_empty() {
+            warn!(
+                "process event to outlier missing prev events {}: {:?}",
+                incoming_pdu.event_id, missing_prev_event_ids
+            );
+            soft_failed = true;
+        }
     }
     // A rejected predecessor does not reject its descendants. State resolution
     // uses the state before rejected predecessors without applying their updates, so
@@ -555,14 +697,32 @@ async fn process_to_outlier_pdu_inner(
 
     let mut authorised = false;
     if incoming_pdu.rejection_reason.is_none() {
-        // Remember whether soft_failed was already set due to missing prev/auth
-        // events. We must NOT clear it just because the auth check happened to
-        // succeed against the state available locally: clearing it would cause
-        // process_incoming() to skip the
-        // /get_missing_events fetch and we'd never pull in the missing parts
-        // of the DAG.
-        let was_soft_failed = soft_failed;
-        if let Err(e) = auth_check(&incoming_pdu, &version_rules, None).await {
+        // Only /state supplies outliers without the timeline between them.
+        // Live and send_join processing must still recover missing predecessors.
+        let result = if source == OutlierSource::Snapshot {
+            if soft_failed || auth_events.values().any(|auth| auth.soft_failed) {
+                return Err(AppError::internal("incomplete snapshot auth chain"));
+            }
+            let before = match resolve_state_at_incoming(&incoming_pdu, &version_rules).await? {
+                Some(before) => before,
+                None => {
+                    // Use the signed auth references, never the peer's state at
+                    // a later event. This authorizes outlier storage only.
+                    let mut declared = IndexMap::new();
+                    for ((ty, key), auth) in &auth_events {
+                        declared.insert(
+                            state::ensure_field_id(ty, key).await?,
+                            auth.event_id.clone(),
+                        );
+                    }
+                    declared
+                }
+            };
+            auth_check(&incoming_pdu, &version_rules, Some(&before)).await
+        } else {
+            auth_check(&incoming_pdu, &version_rules, None).await
+        };
+        if let Err(e) = result {
             match e {
                 AppError::State(StateError::Forbidden(brief) | StateError::AuthEvent(brief)) => {
                     incoming_pdu.rejection_reason = Some(brief);
@@ -571,9 +731,8 @@ async fn process_to_outlier_pdu_inner(
                     soft_failed = true;
                 }
             }
-        } else if !was_soft_failed {
-            soft_failed = false;
-            authorised = true;
+        } else {
+            authorised = !soft_failed;
         }
     }
 
@@ -1044,14 +1203,24 @@ pub async fn auth_check(
             };
 
             match state_at_incoming_event.get(&state_key_id) {
+                Some(event_id) if *event_id == incoming_pdu.event_id => {
+                    // Never allow an event to authorise against an after-state
+                    // snapshot containing itself, and do not silently coerce that
+                    // bad snapshot into `Leave` -> permanent `Forbidden`.
+                    warn!(
+                        "resolved state before {} unexpectedly contains the event itself",
+                        incoming_pdu.event_id
+                    );
+                    Err(StateError::NotFound(event_id.clone()))
+                }
                 Some(event_id) => match timeline::get_pdu(event_id).await {
-                    Ok(pdu) => Ok(pdu.into_inner()),
+                    Ok(pdu) if !pdu.rejected() && pdu.room_id == incoming_pdu.room_id => {
+                        Ok(pdu.into_inner())
+                    }
+                    Ok(_) => Err(StateError::NotFound(event_id.clone())),
                     Err(e) => {
-                        warn!("failed to get pdu for state resolution: {}", e);
-                        Err(StateError::other(format!(
-                            "failed to get pdu for state resolution: {}",
-                            e
-                        )))
+                        warn!("failed to get pdu {event_id} for state resolution: {}", e);
+                        Err(StateError::NotFound(event_id.clone()))
                     }
                 },
                 None => {
@@ -1060,10 +1229,13 @@ pub async fn auth_check(
                         let create_id =
                             EventId::parse(format!("${}", incoming_pdu.room_id.strip_sigil()))
                                 .map_err(|_| StateError::other("invalid v12 room id"))?;
-                        return timeline::get_pdu(&create_id)
+                        let create = timeline::get_pdu(&create_id)
                             .await
-                            .map(|e| e.into_inner())
-                            .map_err(|_| StateError::other("missing create event"));
+                            .map_err(|_| StateError::NotFound(create_id.clone()))?;
+                        if create.rejected() || create.room_id != incoming_pdu.room_id {
+                            return Err(StateError::NotFound(create_id));
+                        }
+                        return Ok(create.into_inner());
                     }
                     // Absence in the resolved event-time state is authoritative.
                     // Substituting current state would apply later memberships or

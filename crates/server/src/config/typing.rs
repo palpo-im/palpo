@@ -3,7 +3,7 @@ use serde::Deserialize;
 use crate::core::serde::default_true;
 use crate::macros::config_example;
 
-#[config_example(filename = "palpo-example.toml", section = "typing")]
+#[config_example(section = "typing")]
 #[derive(Clone, Debug, Deserialize)]
 pub struct TypingConfig {
     /// Allow incoming typing updates from federation.

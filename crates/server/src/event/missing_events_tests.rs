@@ -585,12 +585,25 @@ async fn recovery_cases() {
             .unwrap(),
         0
     );
+    // The resident may supply only the signed redaction, both on join and
+    // on retry. Its cached body must not suppress outlier reauthorization.
+    let rules = crate::room::get_version_rules(&RoomVersionId::V11).unwrap();
+    let original = imported_state;
+    let imported_state =
+        crate::core::serde::canonical_json::redact(original.clone(), &rules.redaction, None)
+            .unwrap();
+    assert!(matches!(
+        crate::server_key::verify_event(&imported_state, &RoomVersionId::V11)
+            .await
+            .unwrap(),
+        crate::core::signatures::Verified::Signatures
+    ));
     crate::event::handler::process_join_response_pdu(
         REMOTE.try_into().unwrap(),
         &imported_id,
         &room_id,
         &RoomVersionId::V11,
-        imported_state,
+        imported_state.clone(),
     )
     .await
     .unwrap();
@@ -603,6 +616,167 @@ async fn recovery_cases() {
     );
     assert_eq!(imported.event_ty.to_string(), "m.room.topic");
     assert_eq!(imported.state_key.as_deref(), Some(""));
+
+    // /state supplies auth ancestry, not the historical messages between state
+    // events. A pending send_join outlier can be authorized without publishing it.
+    let local_body = crate::room::timeline::get_pdu_json(&imported_id)
+        .await
+        .unwrap()
+        .unwrap();
+    for body in [&imported_state, &original] {
+        // The second retry receives a hash-valid original after a local
+        // redaction. Reauthorization must not restore the removed content.
+        diesel::update(events::table.find(&imported_id))
+            .set((events::is_redacted.eq(true), events::soft_failed.eq(true)))
+            .execute(&mut crate::data::db())
+            .await
+            .unwrap();
+        let recovered = crate::event::fetching::process_state_response(
+            REMOTE.try_into().unwrap(),
+            &room_id,
+            &RoomVersionId::V11,
+            &OwnedEventId::try_from("$snapshot-after-import").unwrap(),
+            crate::core::federation::event::RoomStateResBody {
+                auth_chain: Vec::new(),
+                pdus: vec![serde_json::value::to_raw_value(body).unwrap()],
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(recovered.state_events.values().next(), Some(&imported_id));
+        let stored = crate::room::timeline::get_pdu(&imported_id).await.unwrap();
+        assert!(
+            stored.is_outlier && !stored.soft_failed && !stored.rejected() && !stored.is_backfill
+        );
+        assert_eq!(stored.event_sn, imported.event_sn);
+
+        assert_eq!(
+            crate::room::timeline::get_pdu_json(&imported_id)
+                .await
+                .unwrap()
+                .unwrap(),
+            local_body
+        );
+    }
+
+    // A repeat send_join must reuse authorized redactions and also recover
+    // pending imports without reinstating the original topic.
+    for (pending, body) in [
+        (false, &imported_state),
+        (true, &imported_state),
+        (true, &original),
+    ] {
+        diesel::update(events::table.find(&imported_id))
+            .set(events::soft_failed.eq(pending))
+            .execute(&mut crate::data::db())
+            .await
+            .unwrap();
+        crate::event::handler::process_join_response_pdu(
+            REMOTE.try_into().unwrap(),
+            &imported_id,
+            &room_id,
+            &RoomVersionId::V11,
+            body.clone(),
+        )
+        .await
+        .unwrap();
+        let stored = crate::room::timeline::get_pdu(&imported_id).await.unwrap();
+        assert!(stored.is_outlier && !stored.soft_failed && !stored.rejected());
+        assert_eq!(stored.event_sn, imported.event_sn);
+        assert_eq!(
+            crate::room::timeline::get_pdu_json(&imported_id)
+                .await
+                .unwrap()
+                .unwrap(),
+            local_body
+        );
+    }
+
+    // Successful join authorization survives redaction. A repeat import
+    // uses the local verdict even if the original content is unavailable.
+    let (_, mut profile) = PduBuilder {
+        event_type: "m.room.member".into(),
+        state_key: Some("@alice:missing.example".to_owned()),
+        content: serde_json::value::to_raw_value(
+            &json!({"membership":"join","displayname":"profile"}),
+        )
+        .unwrap(),
+        ..Default::default()
+    }
+    .hash_sign(
+        &UserId::parse("@alice:missing.example").unwrap(),
+        &room_id,
+        &RoomVersionId::V11,
+    )
+    .await
+    .unwrap();
+    profile.remove("event_id");
+    let profile_id = crate::event::gen_event_id(&profile, &RoomVersionId::V11).unwrap();
+    crate::event::handler::process_join_response_pdu(
+        REMOTE.try_into().unwrap(),
+        &profile_id,
+        &room_id,
+        &RoomVersionId::V11,
+        profile.clone(),
+    )
+    .await
+    .unwrap();
+    let marked = event_datas::table
+        .find(&profile_id)
+        .select(crate::event::handler::verified_member())
+        .first::<bool>(&mut crate::data::db())
+        .await
+        .unwrap();
+    assert!(marked);
+    let redacted =
+        crate::core::serde::canonical_json::redact(profile, &rules.redaction, None).unwrap();
+    crate::event::handler::process_join_response_pdu(
+        REMOTE.try_into().unwrap(),
+        &profile_id,
+        &room_id,
+        &RoomVersionId::V11,
+        redacted,
+    )
+    .await
+    .unwrap();
+
+    // A signed pre-join membership outlier has no room-auth verdict yet.
+    // Replaying its ID cannot legitimize a v11 membership lacking create.
+    let mut provisional = original.clone();
+    provisional.insert("type".into(), "m.room.member".to_owned().into());
+    provisional.insert(
+        "state_key".into(),
+        "@alice:missing.example".to_owned().into(),
+    );
+    provisional.insert(
+        "content".into(),
+        crate::core::serde::to_canonical_value(json!({"membership":"join"})).unwrap(),
+    );
+    provisional.insert(
+        "auth_events".into(),
+        crate::core::serde::to_canonical_value(json!([])).unwrap(),
+    );
+    crate::server_key::hash_and_sign_event(&mut provisional, &RoomVersionId::V11).unwrap();
+    let id = crate::event::gen_event_id(&provisional, &RoomVersionId::V11).unwrap();
+    let mut cached = provisional.clone();
+    cached.insert("event_id".into(), id.to_string().into());
+    let mut member = outlier(
+        PduEvent::from_json_value(&room_id, &id, serde_json::to_value(&cached).unwrap()).unwrap(),
+    );
+    member.soft_failed = false;
+    member.json_data = cached;
+    member.save_to_database(false).await.unwrap();
+    assert!(
+        crate::event::handler::process_join_response_pdu(
+            REMOTE.try_into().unwrap(),
+            &id,
+            &room_id,
+            &RoomVersionId::V11,
+            provisional,
+        )
+        .await
+        .is_err()
+    );
 
     // With the sentinel transport denied, those paths retain a recoverable
     // outlier instead of returning the new live 503 or permanently rejecting it.
@@ -720,6 +894,7 @@ async fn signed_pending(
 
 async fn pending_state_cases() {
     let room_id = setup_room().await;
+    fetched_state_cases(&room_id).await;
     let remote = REMOTE.try_into().unwrap();
     let missing_auth: OwnedEventId = "$unavailable-auth-B".try_into().unwrap();
     let state_ids_event: OwnedEventId = "$snapshot-predecessor".try_into().unwrap();
@@ -905,4 +1080,78 @@ async fn pending_state_cases() {
             .unwrap(),
         MissingEventsRecovery::Incomplete
     );
+}
+
+async fn fetched_state_cases(room: &RoomId) {
+    use crate::core::federation::event::RoomStateResBody;
+    use crate::event::fetching::process_state_response;
+
+    let origin = REMOTE.try_into().unwrap();
+    let target: OwnedEventId = "$snapshot-target".try_into().unwrap();
+    let (pdu, mut json) = PduBuilder {
+        event_type: "m.room.topic".into(),
+        state_key: Some(String::new()),
+        content: serde_json::value::to_raw_value(&json!({"topic":"fetched topic"})).unwrap(),
+        ..Default::default()
+    }
+    .hash_sign(
+        &UserId::parse("@alice:missing.example").unwrap(),
+        room,
+        &RoomVersionId::V11,
+    )
+    .await
+    .unwrap();
+    json.remove("event_id");
+    let response = |value: &crate::core::serde::CanonicalJsonObject| RoomStateResBody {
+        auth_chain: vec![],
+        pdus: vec![serde_json::value::to_raw_value(value).unwrap()],
+    };
+    let fetch =
+        async |body| process_state_response(origin, room, &RoomVersionId::V11, &target, body).await;
+
+    // A peer returning after-state cannot supply the event as its own predecessor.
+    assert!(
+        process_state_response(
+            origin,
+            room,
+            &RoomVersionId::V11,
+            &pdu.event_id,
+            response(&json)
+        )
+        .await
+        .is_err()
+    );
+    assert!(!crate::room::timeline::has_pdu(&pdu.event_id).await);
+
+    // A new, signed event with a rejected auth reference is persisted for DAG
+    // recovery, but cannot become state, including when it is already cached.
+    let mut refused = child(&pdu, "$refused-auth", &[]);
+    refused.policy_refused = true;
+    let (refused, ..) = refused.save_to_database(true).await.unwrap();
+    assert!(refused.rejected());
+    let mut rejected = json.clone();
+    rejected.insert(
+        "auth_events".into(),
+        crate::core::serde::to_canonical_value([&refused.event_id]).unwrap(),
+    );
+    crate::server_key::hash_and_sign_event(&mut rejected, &RoomVersionId::V11).unwrap();
+    let rejected_id = crate::event::gen_event_id(&rejected, &RoomVersionId::V11).unwrap();
+    assert!(fetch(response(&rejected)).await.is_err());
+    assert!(
+        crate::room::timeline::get_pdu(&rejected_id)
+            .await
+            .unwrap()
+            .rejected()
+    );
+    assert!(fetch(response(&rejected)).await.is_err());
+
+    let snapshot = fetch(response(&json)).await.unwrap();
+    assert_eq!(snapshot.state_events.values().next(), Some(&pdu.event_id));
+    // A payload may disappear while its events row remains. A partial snapshot
+    // must not succeed just because this topic isn't read during membership auth.
+    diesel::delete(event_datas::table.filter(event_datas::event_id.eq(&pdu.event_id)))
+        .execute(&mut crate::data::db())
+        .await
+        .unwrap();
+    assert!(fetch(response(&json)).await.is_err());
 }

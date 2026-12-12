@@ -2,7 +2,7 @@ use serde::Deserialize;
 
 use crate::macros::config_example;
 
-#[config_example(filename = "palpo-example.toml", section = "delayed_events")]
+#[config_example(section = "delayed_events")]
 #[derive(Clone, Debug, Deserialize)]
 pub struct DelayedEventsConfig {
     /// Allow scheduling MSC4140 delayed events.

@@ -17,32 +17,23 @@ mod server;
 pub use server::*;
 mod admin;
 pub use admin::*;
-// mod appservice;
-// pub use appservice::*;
 mod jwt;
 pub use jwt::*;
 mod blurhash;
 pub use blurhash::*;
-// mod cache;
-// pub use cache::*;
 mod compression;
 pub use compression::*;
-mod db;
-pub use db::*;
+
 mod delayed_event;
 pub use delayed_event::*;
 #[cfg(feature = "unstable-msc1763")]
 mod retention;
 #[cfg(feature = "unstable-msc1763")]
 pub use retention::*;
-// mod dns;
-// pub use dns::*;
 mod federation;
 pub use federation::*;
 mod http_client;
 pub use http_client::*;
-// mod ldap;
-// pub use ldap::*;
 mod logger;
 pub use logger::*;
 mod media;
@@ -75,6 +66,7 @@ pub use registration_email::*;
 use crate::core::client::discovery::capabilities::RoomVersionStability;
 use crate::core::identifiers::*;
 use crate::core::signatures::Ed25519KeyPair;
+pub use crate::data::DbConfig;
 use crate::{AppError, AppResult};
 
 pub static CONFIG: OnceLock<ServerConfig> = OnceLock::new();
@@ -215,6 +207,13 @@ fn kdl_value_to_json(value: &KdlValue) -> serde_json::Value {
     }
 }
 
+fn with_database_fallback(file: Figment, url: Option<String>) -> Figment {
+    match url {
+        Some(url) => file.join(figment::providers::Serialized::default("db.url", url)),
+        None => file,
+    }
+}
+
 pub fn init(config_path: impl AsRef<Path>) {
     let config_path = config_path.as_ref();
     if !config_path.exists() {
@@ -222,8 +221,7 @@ pub fn init(config_path: impl AsRef<Path>) {
     }
 
     let file_conf = figment_from_path(config_path);
-    let raw_conf = file_conf
-        .clone()
+    let raw_conf = with_database_fallback(file_conf.clone(), std::env::var("PALPO_DB_URL").ok())
         .merge(Env::prefixed("PALPO_").global())
         .merge(Env::prefixed("PALPO_").split("__").global());
     let conf = match raw_conf.extract::<ServerConfig>() {
@@ -683,6 +681,55 @@ mod tests {
     fn unknown_toml_keys(toml: &str) -> Vec<String> {
         let file_conf = Figment::new().merge(Toml::string(toml));
         unknown_config_keys(&file_conf, &file_conf).expect("config should deserialize")
+    }
+
+    #[test]
+    fn database_defaults_and_fallback_are_shared_with_the_pool() {
+        let parse = |source: &str, fallback: Option<&str>| {
+            let file = Figment::new().merge(Toml::string(source));
+            let merged = super::with_database_fallback(file.clone(), fallback.map(str::to_owned));
+            assert!(unknown_config_keys(&file, &merged).unwrap().is_empty());
+            merged.extract::<ServerConfig>().unwrap().db
+        };
+        let defaults = crate::data::DbConfig::default();
+        assert_eq!(parse("server_name = 'example.org'", None), defaults);
+        assert_eq!(
+            parse("[db]\npool_size = 24", Some("fallback")).url,
+            "fallback"
+        );
+        let configured = parse(
+            "[db]\nurl = 'explicit'\npool_size = 9\ncoordination_pool_size = 3",
+            Some("fallback"),
+        );
+        assert_eq!(
+            configured,
+            crate::data::DbConfig {
+                url: "explicit".to_owned(),
+                pool_size: 9,
+                coordination_pool_size: Some(3),
+                ..defaults
+            }
+        );
+        let round_trip: crate::data::DbConfig =
+            serde_json::from_value(serde_json::to_value(&configured).unwrap()).unwrap();
+        assert_eq!(round_trip, configured);
+    }
+
+    #[test]
+    fn documented_http_client_section_sets_the_timeout() {
+        let reference = super::HttpClientConfig::CONFIG_EXAMPLE;
+        assert!(reference.contains("# [http_client]"));
+        let file = Figment::new().merge(Toml::string(
+            "server_name = 'example.org'\n[http_client]\nwell_known_timeout = 321",
+        ));
+        assert!(unknown_config_keys(&file, &file).unwrap().is_empty());
+        assert_eq!(
+            file.extract::<ServerConfig>()
+                .unwrap()
+                .http_client
+                .well_known_timeout,
+            321
+        );
     }
 
     #[test]

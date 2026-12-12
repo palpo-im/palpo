@@ -211,7 +211,7 @@ impl PreparedResources {
         if let Some(configured_keypair) = &conf.keypair {
             config::prepare_configured_keypair(configured_keypair)?;
         }
-        let db_conf = conf.db.clone().into_data_db_config();
+        let db_conf = conf.db.clone();
         let storage_conf = conf.storage.clone();
         let (database, storage) = tokio::task::spawn_blocking(move || -> AppResult<_> {
             let storage = storage::PreparedStorage::prepare(&storage_conf)?;

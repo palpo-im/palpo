@@ -149,7 +149,6 @@ pub mod media_preview_config;
 #[cfg(feature = "unstable-msc4171")]
 pub mod member_hints;
 pub mod message;
-// pub mod pdu;
 pub mod policy;
 #[cfg(feature = "unstable-msc3381")]
 pub mod poll;

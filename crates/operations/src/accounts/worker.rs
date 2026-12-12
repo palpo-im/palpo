@@ -118,7 +118,7 @@ async fn initialize(app: &App, c: &Configuration) -> Result<()> {
     if allowed.is_empty() {
         return Err(fail(403, "account_admin_unavailable"));
     }
-    let state = app.store.lock().await.read()?;
+    let state = app.store.lock().await.working_state()?;
     if state["accountAccess"]["roomId"].is_null() {
         let local = format!(
             "palpo_account_approvals_{}",
@@ -146,7 +146,7 @@ async fn initialize(app: &App, c: &Configuration) -> Result<()> {
             Ok(())
         })?;
     }
-    let state = app.store.lock().await.read()?;
+    let state = app.store.lock().await.working_state()?;
     let id = room_id(&state)?;
     let events = room(app, c, id).await?;
     if state["accountAccess"]["historyUpgrade"].is_null()
@@ -167,7 +167,7 @@ async fn initialize(app: &App, c: &Configuration) -> Result<()> {
             Ok(())
         })?;
     }
-    let current = app.store.lock().await.read()?;
+    let current = app.store.lock().await.working_state()?;
     if current["accountAccess"]["historyUpgrade"]["pending"] == true {
         app.matrix
             .segments(
@@ -203,7 +203,10 @@ async fn initialize(app: &App, c: &Configuration) -> Result<()> {
                 let id = id
                     .as_str()
                     .ok_or_else(|| fail(503, "invalid_account_state"))?;
-                let r = &mut s["accountAccess"]["requests"][id];
+                let Some(r) = s["accountAccess"]["requests"].get_mut(id) else {
+                    // A previous worker pass may already have archived it.
+                    continue;
+                };
                 if r["status"] != "pending" {
                     continue;
                 }
@@ -224,10 +227,7 @@ async fn initialize(app: &App, c: &Configuration) -> Result<()> {
             Ok(())
         })?;
     }
-    app.store.lock().await.transaction(|s| {
-        s["accountAccess"]["rustReady"] = json!(true);
-        Ok(())
-    })
+    Ok(())
 }
 
 fn card(c: &Configuration, row: &Value) -> Result<Value> {
@@ -298,8 +298,13 @@ async fn notify(app: &App, c: &Configuration, id: &str, row: &Value, room_id: &s
     };
     let event = send(app, c, room_id, id, &kind, &card(c, row)?).await?;
     app.store.lock().await.transaction(|s| {
-        s["accountAccess"]["requests"][id]["sourceEventId"] = json!(event);
-        s["accountAccess"]["requests"][id]["status"] = json!("pending");
+        let row = &mut s["accountAccess"]["requests"][id];
+        row["sourceEventId"] = json!(event);
+        row["status"] = json!("pending");
+        let fields = row.as_object_mut().unwrap();
+        fields.remove("retryCount");
+        fields.remove("nextAttemptAt");
+        fields.remove("lastError");
         Ok(())
     })
 }
@@ -314,7 +319,7 @@ async fn decide(app: &App, c: &Configuration, room_id: &str, event: &Value) -> R
     let Some(id) = response["request_id"].as_str().filter(|s| hex_id(s, 32)) else {
         return Ok(());
     };
-    let state = app.store.lock().await.read()?;
+    let state = app.store.lock().await.working_state()?;
     let row = &state["accountAccess"]["requests"][id];
     if row["status"] != "pending" {
         return Ok(());
@@ -396,16 +401,23 @@ async fn provision(
             .await
             .transaction(|s| finish(s, id, "name_unavailable", now_ms()));
     }
+    if row["status"] == "reconciling" {
+        return app
+            .store
+            .lock()
+            .await
+            .transaction(|s| finish(s, id, "registration_unconfirmed", now_ms()));
+    }
     room(app, c, room_id).await?;
     if !admin(app, c, row["decidedBy"].as_str().unwrap_or_default()).await? {
         return Err(fail(403, "account_approver_revoked"));
     }
     let mut body = json!({"username":row["username"],"password":c.unseal(row)?,"device_id":device,"initial_device_display_name":"Palpo account registration"});
-    app.store.lock().await.transaction(|s| {
-        s["accountAccess"]["requests"][id]["attempted"] = json!(true);
-        s["accountAccess"]["requests"][id]["status"] = json!("registering");
-        Ok(())
-    })?;
+    // A long batch or a slow authority check can carry an approval past its
+    // deadline. Recheck at the point of dispatch, including after UIAA.
+    if !authorize_attempt(app, id, row).await? {
+        return Ok(());
+    }
     let (mut status, mut result) = app.matrix.register(&body).await?;
     if status == 401 {
         let session = result["session"]
@@ -431,6 +443,9 @@ async fn provision(
         room(app, c, room_id).await?;
         if !admin(app, c, row["decidedBy"].as_str().unwrap_or_default()).await? {
             return Err(fail(403, "account_approver_revoked"));
+        }
+        if !authorize_attempt(app, id, row).await? {
+            return Ok(());
         }
         (status, result) = app.matrix.register(&body).await?;
     }
@@ -478,17 +493,47 @@ async fn provision(
     Ok(())
 }
 
+async fn authorize_attempt(app: &App, id: &str, approval: &Value) -> Result<bool> {
+    app.store.lock().await.transaction(|state| {
+        let current = &mut state["accountAccess"]["requests"][id];
+        if !matches!(current["status"].as_str(), Some("approved" | "registering"))
+            || current["decisionEventId"] != approval["decisionEventId"]
+        {
+            return Err(fail(409, "account_decision_changed"));
+        }
+        let now = now_ms();
+        if current["expiresAt"]
+            .as_u64()
+            .is_none_or(|deadline| deadline <= now)
+        {
+            let outcome = if approval["attempted"] == true {
+                "registration_unconfirmed"
+            } else {
+                "expired"
+            };
+            finish(state, id, outcome, now)?;
+            return Ok(false);
+        }
+        current["attempted"] = json!(true);
+        current["status"] = json!("registering");
+        Ok(true)
+    })
+}
+
 /// One serialized pass. Every external effect has a stable identity and every
 /// accepted decision is committed before registration. Secrets never enter logs.
 pub async fn tick(app: &App) -> Result<()> {
     let Some(c) = &app.accounts else {
         return Ok(());
     };
-    let _queue = app.mutation.lock().await;
+    // Only workers need to serialize. The worker is the sole owner of changes
+    // to existing requests. New submissions are atomic insertions by fresh ID.
+    let _worker = app.account_worker.lock().await;
     let result = run(app, c).await;
+    *app.last_account_pass.lock().unwrap() =
+        result.as_ref().ok().map(|_| std::time::Instant::now());
     if let Err(error) = &result {
         app.store.lock().await.transaction(|s| {
-            s["accountAccess"]["rustReady"] = json!(false);
             s["accountAccess"]["lastError"] = json!(error.code);
             Ok(())
         })?;
@@ -496,13 +541,13 @@ pub async fn tick(app: &App) -> Result<()> {
     result
 }
 async fn run(app: &App, c: &Configuration) -> Result<()> {
-    // Live credentials and room privacy are revalidated on every pass.
-    initialize(app, c).await?;
     app.store
         .lock()
         .await
         .transaction(|s| expire(s, now_ms()))?;
-    let state = app.store.lock().await.read()?;
+    // Expiration must continue even if the homeserver is offline.
+    initialize(app, c).await?;
+    let state = app.store.lock().await.working_state()?;
     let room_id = room_id(&state)?;
     room(app, c, room_id).await?;
     let ids: Vec<String> = state["accountAccess"]["requests"]
@@ -513,7 +558,7 @@ async fn run(app: &App, c: &Configuration) -> Result<()> {
             r["nextAttemptAt"].as_u64().is_none_or(|n| n <= now_ms())
                 && (matches!(
                     r["status"].as_str(),
-                    Some("notification_pending" | "approved" | "registering")
+                    Some("notification_pending" | "approved" | "registering" | "reconciling")
                 ) || terminal(r)
                     && r["sourceEventId"].is_string()
                     && r["resultEventId"].is_null())
@@ -522,47 +567,20 @@ async fn run(app: &App, c: &Configuration) -> Result<()> {
         .map(|(id, _)| id.clone())
         .collect();
     for id in ids {
-        let result=async {
-            let row=app.store.lock().await.read()?["accountAccess"]["requests"][&id].clone();
-            if row["status"]=="notification_pending" {notify(app,c,&id,&row,room_id).await?;}
-            if matches!(row["status"].as_str(),Some("approved"|"registering")){provision(app,c,&id,&row,room_id).await?;}
-            let row=app.store.lock().await.read()?["accountAccess"]["requests"][&id].clone();
-            if terminal(&row) && row["sourceEventId"].is_string() && row["resultEventId"].is_null() {
-                room(app, c, room_id).await?;
-                let event=send(app,c,room_id,&id,"result",&json!({"msgtype":"m.notice","body":format!("{}: {}.",row["userId"].as_str().unwrap_or_default(),row["status"].as_str().unwrap_or_default().replace('_'," ")),"m.relates_to":{"m.in_reply_to":{"event_id":row["sourceEventId"]}}})).await?;
-                app.store.lock().await.transaction(|s|{s["accountAccess"]["requests"][&id]["resultEventId"]=json!(event);Ok(())})?;
-            }
-            Ok::<(),crate::Error>(())
-        }.await;
-        app.store.lock().await.transaction(|s| match &result {
-            Err(e) if matches!(e.code, "M_EXCLUSIVE" | "M_INVALID_USERNAME") => {
-                finish(s, &id, "name_unavailable", now_ms())
-            }
-            Err(e) => {
-                let row = &mut s["accountAccess"]["requests"][&id];
-                let n = row["retryCount"].as_u64().unwrap_or(0).saturating_add(1);
-                row["lastError"] = json!(e.code);
-                row["retryCount"] = json!(n);
-                row["nextAttemptAt"] =
-                    json!(now_ms() + 60000_u64.min(2500 * (1 << n.saturating_sub(1).min(5))));
-                Ok(())
-            }
-            Ok(()) => {
-                let row = s["accountAccess"]["requests"][&id].as_object_mut().unwrap();
-                row.remove("nextAttemptAt");
-                row.remove("retryCount");
-                row.remove("lastError");
-                Ok(())
-            }
-        })?;
+        let row = &state["accountAccess"]["requests"][&id];
+        if let Err(error) = process_request(app, c, &id, row, room_id).await {
+            app.store
+                .lock()
+                .await
+                .transaction(|state| record_failure(state, &id, error.code, now_ms()))?;
+        }
     }
-    let current = app.store.lock().await.read()?;
     let batch = app
         .matrix
         .forward_messages(
             room_id,
             &c.bot_token,
-            current["accountAccess"]["cursor"].as_str(),
+            state["accountAccess"]["cursor"].as_str(),
         )
         .await?;
     let events = batch["chunk"]
@@ -582,4 +600,124 @@ async fn run(app: &App, c: &Configuration) -> Result<()> {
         s["accountAccess"]["lastError"] = Value::Null;
         Ok(())
     })
+}
+
+async fn process_request(
+    app: &App,
+    c: &Configuration,
+    id: &str,
+    row: &Value,
+    room_id: &str,
+) -> Result<()> {
+    let updated;
+    let row = match row["status"].as_str() {
+        Some("notification_pending") => return notify(app, c, id, row, room_id).await,
+        Some("approved" | "registering" | "reconciling") => {
+            provision(app, c, id, row, room_id).await?;
+            updated = app.store.lock().await.request(id)?;
+            &updated
+        }
+        _ => row,
+    };
+    if terminal(row) && row["sourceEventId"].is_string() && row["resultEventId"].is_null() {
+        room(app, c, room_id).await?;
+        let notice = json!({
+            "msgtype":"m.notice",
+            "body":format!("{}: {}.", row["userId"].as_str().unwrap_or_default(),
+                row["status"].as_str().unwrap_or_default().replace('_'," ")),
+            "m.relates_to":{"m.in_reply_to":{"event_id":row["sourceEventId"]}}
+        });
+        let event = send(app, c, room_id, id, "result", &notice).await?;
+        app.store.lock().await.transaction(|s| {
+            s["accountAccess"]["requests"][id]["resultEventId"] = json!(event);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+const MAX_FAILURES: u64 = 8;
+
+// v1 retried indefinitely. Apply the budget to failures already recorded on
+// disk before the first v2 worker pass can dispatch another registration.
+pub(crate) fn migrate_failures(state: &mut Value, now: u64) -> Result<()> {
+    let mut exhausted = Vec::new();
+    let Some(requests) = state
+        .pointer_mut("/accountAccess/requests")
+        .and_then(Value::as_object_mut)
+    else {
+        return Ok(());
+    };
+    for (id, row) in requests {
+        let count = row["retryCount"].as_u64().unwrap_or(0);
+        let code = row["lastError"].as_str();
+        let registration = matches!(row["status"].as_str(), Some("approved" | "registering"));
+        // Old finish() cleared lastError but could leave a previous stage's
+        // retryCount. Do not abandon an unsent notice on that evidence alone.
+        let notice =
+            terminal(row) && row["sourceEventId"].is_string() && row["resultEventId"].is_null();
+        if notice && code.is_none() {
+            let fields = row.as_object_mut().unwrap();
+            fields.remove("retryCount");
+            fields.remove("nextAttemptAt");
+        } else if count >= MAX_FAILURES && (registration || notice) {
+            exhausted.push((
+                id.clone(),
+                code.unwrap_or("retry_limit_reached").to_owned(),
+                count,
+            ));
+        }
+    }
+    for (id, code, count) in exhausted {
+        apply_failure(state, &id, &code, now, count)?;
+    }
+    Ok(())
+}
+
+fn record_failure(state: &mut Value, id: &str, code: &str, now: u64) -> Result<()> {
+    let row = &state["accountAccess"]["requests"][id];
+    let count = row["retryCount"].as_u64().unwrap_or(0).saturating_add(1);
+    apply_failure(state, id, code, now, count)
+}
+
+fn apply_failure(state: &mut Value, id: &str, code: &str, now: u64, count: u64) -> Result<()> {
+    let row = &mut state["accountAccess"]["requests"][id];
+    row["lastError"] = json!(code);
+    row["retryCount"] = json!(count);
+    if terminal(row) && count >= MAX_FAILURES {
+        // Preserve the decision and delivery error without letting a failed
+        // notice monopolize a worker slot indefinitely.
+        row["resultAbandonedAt"] = json!(now);
+        state["audit"].as_array_mut().ok_or_else(||fail(503,"invalid_account_state"))?.push(
+            json!({"atMs":now,"actor":"account-worker","action":"account.result_notice","target":id,"result":code})
+        );
+        return Ok(());
+    }
+    let status = match row["status"].as_str() {
+        Some("approved" | "registering") => match code {
+            "M_EXCLUSIVE" | "M_INVALID_USERNAME" => Some("name_unavailable"),
+            "account_approver_revoked" | "unsupported_registration" => Some("registration_failed"),
+            _ if count >= MAX_FAILURES && row["attempted"] == true => {
+                // A lost reply can hide a successful registration. From here
+                // only check the original device proof, never register again.
+                row["status"] = json!("reconciling");
+                row.as_object_mut().unwrap().remove("password");
+                row.as_object_mut().unwrap().remove("retryCount");
+                row["nextAttemptAt"] = json!(now.saturating_add(60_000));
+                return Ok(());
+            }
+            _ if count >= MAX_FAILURES => Some("registration_failed"),
+            _ => None,
+        },
+        Some("reconciling") if count >= MAX_FAILURES => Some("registration_unconfirmed"),
+        _ => None,
+    };
+    if let Some(status) = status {
+        finish(state, id, status, now)?;
+        state["accountAccess"]["requests"][id]["lastError"] = json!(code);
+    } else {
+        let delay = 60_000_u64.min(2500 * (1 << (count - 1).min(5)));
+        row["nextAttemptAt"] = json!(now.saturating_add(delay));
+    }
+    Ok(())
 }

@@ -140,6 +140,8 @@ nano palpo.toml
 
 ### Docker 部署
 
+在替换现有容器前，请先阅读 [Compose 部署与媒体迁移说明](deploy/docker/README.md)。
+
 ```bash
 # 拉取镜像
 
@@ -148,8 +150,9 @@ docker pull ghcr.io/palpo-im/palpo:latest
 # 使用 docker-compose 运行
 
 cd deploy/docker
-
-docker-compose up -d
+test -e .env || cp .env.example .env
+# 在 .env 中设置 PALPO_POSTGRES_PASSWORD，并在 palpo.toml 中配置域名
+docker compose up -d
 
 ```
 

@@ -11,14 +11,22 @@ evidence requirements are documented in [CI gates](../docs/development/ci-gates.
 
 ## How do I use it with Palpo?
 
-The script at [`../complement`](../bin/complement) has automation for this.
-It takes a few command line arguments, you can read the script to find out what
-those are.
-
+Use [the full runner](complement.sh) with Bash, Git, Go, jq and a Docker
+builder. The local Complement clone needs the commit pinned in
+[the suite baseline](complement/suite-baseline.json). Both full and mixed
+runs apply the audited patches and overlay in a temporary clone, preserving
+the original checkout. Check the recorded Git tree hash against the CI
+`fixture.txt` artifact when comparing runs.
 
 ```bash
-bash ./tests/complement.sh ../complement  __test.result.log  __test.result.jsonl
+bash ./tests/complement.sh ../complement __test.result.log __test.result.jsonl
 ```
+
+The runner returns a failure if Go or log capture fails. Alongside the
+readable log, it keeps `__test.result.log.jsonl` (raw output),
+`__test.result.log.exit-code` and `__test.result.log.fixture`. Use the raw
+output for the [CI results gates](../docs/development/ci-gates.md).
+
 ## Appservice delivery retry
 
 `appservice_delivery_retry.py` drives a disposable real Palpo homeserver and its

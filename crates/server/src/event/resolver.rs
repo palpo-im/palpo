@@ -7,6 +7,7 @@ use futures_util::future::BoxFuture;
 use horme::RunQueryDsl;
 use indexmap::IndexMap;
 
+use crate::core::events::{StateEventType, TimelineEventType};
 use crate::core::identifiers::*;
 use crate::core::room_version_rules::{RoomVersionRules, StateResolutionV2Rules};
 use crate::core::state::{Event, StateError, StateMap, resolve};
@@ -24,13 +25,20 @@ pub async fn resolve_state(
     incoming_state: IndexMap<i64, OwnedEventId>,
 ) -> AppResult<(Arc<CompressedState>, Vec<SeqnumQueueGuard>)> {
     debug!("loading current room state ids");
-    let current_state_ids =
-        if let Ok(current_frame_id) = crate::room::get_frame_id(room_id, None).await {
-            state::get_full_state_ids(current_frame_id).await?
-        } else {
-            IndexMap::new()
-        };
+    let current = match crate::data::room::get_room_frame_id(room_id, None).await? {
+        Some(frame) => state::get_full_state_ids(frame).await?,
+        None => IndexMap::new(),
+    };
+    resolve_with_current(room_id, room_version_id, current, incoming_state).await
+}
 
+/// Resolve against the same frame the caller inspected under the append lock.
+pub(crate) async fn resolve_with_current(
+    room_id: &RoomId,
+    room_version_id: &RoomVersionId,
+    current_state_ids: IndexMap<i64, OwnedEventId>,
+    incoming_state: IndexMap<i64, OwnedEventId>,
+) -> AppResult<(Arc<CompressedState>, Vec<SeqnumQueueGuard>)> {
     debug!("loading fork states");
     let fork_states = [current_state_ids, incoming_state];
 
@@ -46,14 +54,12 @@ pub async fn resolve_state(
     for map in fork_states {
         let mut state_map = StateMap::new();
         for (k, event_id) in map {
-            if let Ok(DbRoomStateField {
+            let DbRoomStateField {
                 event_ty,
                 state_key,
                 ..
-            }) = state::get_field(k).await
-            {
-                state_map.insert((event_ty.to_string().into(), state_key), event_id);
-            }
+            } = state::get_field(k).await?;
+            state_map.insert((event_ty, state_key), event_id);
         }
         resolved_fork_states.push(state_map);
     }
@@ -237,12 +243,21 @@ fn resolve_state_at_incoming_impl<'a>(
                 Err(e) => return Err(e),
             };
 
-            // An invite received before this server joined can have an empty
-            // state-before frame. Only a root event can legitimately start
-            // with empty state. Retry its historical predecessors after backfill.
-            let mut leaf_state = if let Some(stored) =
-                stored_state.filter(|state| !state.is_empty() || prev_event.prev_events.is_empty())
-            {
+            // A second pre-join invitation can have a nonempty before-frame
+            // containing just the first invite. Only the root can precede create.
+            let stored_state = match stored_state {
+                Some(stored) if prev_event.prev_events.is_empty() => Some(stored),
+                Some(stored) if stored.is_empty() => None,
+                Some(stored) if prev_event.event_ty == TimelineEventType::RoomMember => {
+                    match state::get_field_id(&StateEventType::RoomCreate, "").await {
+                        Ok(create) => stored.contains_key(&create).then_some(stored),
+                        Err(error) if error.is_not_found() => None,
+                        Err(error) => return Err(error),
+                    }
+                }
+                other => other,
+            };
+            let mut leaf_state = if let Some(stored) = stored_state {
                 stored
             } else {
                 let Some(recovered) = resolve_state_at_incoming_inner(
@@ -369,7 +384,6 @@ fn resolve_state_at_incoming_impl<'a>(
 mod tests {
     use super::*;
     use crate::core::UnixMillis;
-    use crate::core::events::StateEventType;
     use crate::event::{OutlierPdu, SnPduEvent};
 
     fn event(id: &str, ty: &str, state_key: Option<&str>, content: serde_json::Value) -> PduEvent {
@@ -472,6 +486,79 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(recovered.get(&member_field), Some(&invite.event_id));
+
+        // A second invite's provisional before-frame contains the first invite
+        // but no create. Reconstruct it from the DAG before authorizing its child.
+        let mut second = pdu(
+            "$second-invite",
+            "m.room.member",
+            Some("@carol:example.org"),
+            serde_json::json!({"membership":"invite"}),
+        );
+        second.prev_events = vec![invite.event_id.clone()];
+        let second = store(second).await;
+        snapshot(&second, &[&invite]).await;
+        message.prev_events = vec![second.event_id.clone()];
+        let recovered = resolve_state_at_incoming(&message, &rules)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(recovered.get(&create_field), Some(&create.event_id));
+        assert_eq!(recovered.get(&member_field), Some(&invite.event_id));
+
+        // Pre-join membership records are not a competing state fork.
+        let room_id = &create.room_id;
+        let examine = async |frame: i64| {
+            diesel::update(rooms::table.find(room_id))
+                .set(rooms::state_frame_id.eq(frame))
+                .execute(&mut crate::data::db())
+                .await
+                .unwrap();
+            crate::membership::competing_join_state(room_id, create_field).await
+        };
+        let stub = snapshot(&invite, &[&invite]).await;
+        assert!(examine(stub).await.unwrap().is_none());
+        for (id, target, membership, provisional) in [
+            ("$prejoin-knock", "@alice:example.org", "knock", true),
+            ("$prejoin-declined", "@alice:example.org", "leave", true),
+            ("$prejoin-withdrawn", "@bob:example.org", "leave", true),
+            ("$prejoin-ban", "@bob:example.org", "ban", true),
+            ("$broken-join", "@alice:example.org", "join", false),
+            ("$unknown-member", "@bob:example.org", "unknown", false),
+        ] {
+            let member = store(pdu(
+                id,
+                "m.room.member",
+                Some(target),
+                serde_json::json!({"membership": membership}),
+            ))
+            .await;
+            let result = examine(snapshot(&member, &[&member]).await).await;
+            if provisional {
+                assert!(result.unwrap().is_none(), "{id}");
+            } else {
+                assert!(result.is_err(), "{id}");
+            }
+        }
+        let full = snapshot(&invite, &[&create, &invite]).await;
+        assert_eq!(
+            examine(full).await.unwrap().unwrap().get(&create_field),
+            Some(&create.event_id)
+        );
+        let partial = store(pdu(
+            "$prejoin-topic",
+            "m.room.topic",
+            Some(""),
+            serde_json::json!({"topic":"not an invite"}),
+        ))
+        .await;
+        assert!(examine(snapshot(&invite, &[&partial]).await).await.is_err());
+        // A missing event body must not turn a frame into a valid invite stub.
+        diesel::delete(event_datas::table.filter(event_datas::event_id.eq(&invite.event_id)))
+            .execute(&mut crate::data::db())
+            .await
+            .unwrap();
+        assert!(examine(stub).await.is_err());
     }
 
     #[tokio::test]
