@@ -22,6 +22,7 @@ on:
       - 'tests/mixed_federation*.py'
       - 'tests/complement_regressions*.py'
       - 'tests/complement_baseline*.py'
+      - 'tests/complement_runner_test.py'
       - '**/Cargo.toml'
       - 'Cargo.lock'
       - 'crates/data/migrations/**'

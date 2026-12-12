@@ -20,9 +20,14 @@ DOCKER_BUILDKIT=1 docker build --tag "$image" --file "$scripts/complement/Docker
 
 status=0
 bash "$scripts/complement/run.sh" "$COMPLEMENT_SRC" "$log.jsonl" "$log.exit-code" "$image" || status=$?
-# Keep diagnostics from Go's stderr in the raw file alongside JSON events.
-jq -Rrc 'fromjson? | select(.Output != null) | .Output' "$log.jsonl" > "$log"
+# Preserve the suite status even when processing its diagnostics fails.
+summary_status=0
+jq -Rrc 'fromjson? | select(.Output != null) | .Output' "$log.jsonl" > "$log" || summary_status=$?
 jq -Rrc 'fromjson? | select(.Test != null and
     (.Action == "pass" or .Action == "fail" or .Action == "skip")) | {Action, Test}' "$log.jsonl" \
-    | jq -sc 'sort_by((if .Action == "fail" then 0 elif .Action == "skip" then 1 else 2 end), .Test)[]' > "$results"
-exit "$status"
+    | jq -sc 'sort_by((if .Action == "fail" then 0 elif .Action == "skip" then 1 else 2 end), .Test)[]' > "$results" \
+    || summary_status=$?
+if (( status != 0 )); then
+    exit "$status"
+fi
+exit "$summary_status"

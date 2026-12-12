@@ -51,6 +51,26 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(self.run_suite(tee_status=9), 9)
         self.assertEqual(self.run_suite(go_status=7, tee_status=9), 9)
 
+    def test_local_wrapper_keeps_suite_failure_when_summary_fails(self):
+        helper = self.root / "complement"
+        helper.mkdir()
+        shutil.copyfile(ROOT / "complement.sh", self.root / "complement.sh")
+        shutil.copyfile(FIXTURE / "run.sh", helper / "run.sh")
+        (helper / "prepare.sh").write_bytes(b'prepare_local_complement() { COMPLEMENT_SRC=.; }\n')
+        script = """
+            git init -q
+            docker() { :; }
+            go() { echo fixture-output; return "$go_status"; }
+            jq() { return 8; }
+            export go_status=$1
+            export -f go docker jq
+            bash complement.sh . log results
+        """
+        for go_status in (0, 7):
+            result = self.shell(script, str(go_status))
+            self.assertEqual(result.returncode, go_status or 8, result.stderr)
+            self.assertEqual(int((self.root / "log.exit-code").read_text()), go_status)
+
     @unittest.skipUnless(shutil.which("jq"), "needs jq")
     def test_preparation_uses_a_private_checkout_and_records_the_patched_tree(self):
         # Use tiny sequential patches so a reordering is observable without a network clone.
@@ -83,17 +103,24 @@ class RunnerTest(unittest.TestCase):
         script = """
             go() { :; }
             source fixture/prepare.sh
-            prepare_local_complement upstream evidence
+            prepare_local_complement "$1" evidence
             test "$(cat "$COMPLEMENT_SRC/tests/csapi/example")" = 5
             test -f "$COMPLEMENT_SRC/tests/csapi/public_rooms_pagination_test.go"
             grep -Fx "complement_patched_tree=$(git -C "$COMPLEMENT_SRC" write-tree)" evidence
         """
-        result = self.shell(script)
+        result = self.shell(script, "upstream")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(file.read_bytes(), b"local edits\n")
         self.assertIn(revision, (self.root / "evidence").read_text())
+        # The mixed CI job supplies a detached shallow checkout with no local branch.
+        result = self.shell("""
+            git init -q shallow
+            git -C shallow fetch -q --depth 1 ../upstream "$2"
+            git -C shallow checkout -q --detach FETCH_HEAD
+        """ + script, "shallow", revision)
+        self.assertEqual(result.returncode, 0, result.stderr)
         (self.root / "fixture/patches/registration-uiaa.patch").unlink()
-        self.assertNotEqual(self.shell(script).returncode, 0)
+        self.assertNotEqual(self.shell(script, "upstream").returncode, 0)
         self.assertEqual(file.read_bytes(), b"local edits\n")
 
 
