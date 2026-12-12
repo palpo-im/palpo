@@ -585,6 +585,17 @@ async fn recovery_cases() {
             .unwrap(),
         0
     );
+    // The resident may supply only the signed redaction, both on join and
+    // on retry. Its cached body must not suppress outlier reauthorization.
+    let rules = crate::room::get_version_rules(&RoomVersionId::V11).unwrap();
+    let imported_state =
+        crate::core::serde::canonical_json::redact(imported_state, &rules.redaction, None).unwrap();
+    assert!(matches!(
+        crate::server_key::verify_event(&imported_state, &RoomVersionId::V11)
+            .await
+            .unwrap(),
+        crate::core::signatures::Verified::Signatures
+    ));
     crate::event::handler::process_join_response_pdu(
         REMOTE.try_into().unwrap(),
         &imported_id,

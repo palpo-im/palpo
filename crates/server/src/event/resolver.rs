@@ -7,6 +7,7 @@ use futures_util::future::BoxFuture;
 use horme::RunQueryDsl;
 use indexmap::IndexMap;
 
+use crate::core::events::{StateEventType, TimelineEventType};
 use crate::core::identifiers::*;
 use crate::core::room_version_rules::{RoomVersionRules, StateResolutionV2Rules};
 use crate::core::state::{Event, StateError, StateMap, resolve};
@@ -242,12 +243,21 @@ fn resolve_state_at_incoming_impl<'a>(
                 Err(e) => return Err(e),
             };
 
-            // An invite received before this server joined can have an empty
-            // state-before frame. Only a root event can legitimately start
-            // with empty state. Retry its historical predecessors after backfill.
-            let mut leaf_state = if let Some(stored) =
-                stored_state.filter(|state| !state.is_empty() || prev_event.prev_events.is_empty())
-            {
+            // A second pre-join invitation can have a nonempty before-frame
+            // containing just the first invite. Only the root can precede create.
+            let stored_state = match stored_state {
+                Some(stored) if prev_event.prev_events.is_empty() => Some(stored),
+                Some(stored) if stored.is_empty() => None,
+                Some(stored) if prev_event.event_ty == TimelineEventType::RoomMember => {
+                    match state::get_field_id(&StateEventType::RoomCreate, "").await {
+                        Ok(create) => stored.contains_key(&create).then_some(stored),
+                        Err(error) if error.is_not_found() => None,
+                        Err(error) => return Err(error),
+                    }
+                }
+                other => other,
+            };
+            let mut leaf_state = if let Some(stored) = stored_state {
                 stored
             } else {
                 let Some(recovered) = resolve_state_at_incoming_inner(
@@ -374,7 +384,6 @@ fn resolve_state_at_incoming_impl<'a>(
 mod tests {
     use super::*;
     use crate::core::UnixMillis;
-    use crate::core::events::StateEventType;
     use crate::event::{OutlierPdu, SnPduEvent};
 
     fn event(id: &str, ty: &str, state_key: Option<&str>, content: serde_json::Value) -> PduEvent {
@@ -478,6 +487,25 @@ mod tests {
             .unwrap();
         assert_eq!(recovered.get(&member_field), Some(&invite.event_id));
 
+        // A second invite's provisional before-frame contains the first invite
+        // but no create. Reconstruct it from the DAG before authorizing its child.
+        let mut second = pdu(
+            "$second-invite",
+            "m.room.member",
+            Some("@carol:example.org"),
+            serde_json::json!({"membership":"invite"}),
+        );
+        second.prev_events = vec![invite.event_id.clone()];
+        let second = store(second).await;
+        snapshot(&second, &[&invite]).await;
+        message.prev_events = vec![second.event_id.clone()];
+        let recovered = resolve_state_at_incoming(&message, &rules)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(recovered.get(&create_field), Some(&create.event_id));
+        assert_eq!(recovered.get(&member_field), Some(&invite.event_id));
+
         // Pre-join membership records are not a competing state fork.
         let room_id = &create.room_id;
         let examine = async |frame: i64| {
@@ -503,14 +531,19 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        let kicked = store(pdu(
-            "$prejoin-kicked",
+        let withdrawn = store(pdu(
+            "$prejoin-withdrawn",
             "m.room.member",
             Some("@bob:example.org"),
             serde_json::json!({"membership":"leave"}),
         ))
         .await;
-        assert!(examine(snapshot(&kicked, &[&kicked]).await).await.is_err());
+        assert!(
+            examine(snapshot(&withdrawn, &[&withdrawn]).await)
+                .await
+                .unwrap()
+                .is_none()
+        );
         let full = snapshot(&invite, &[&create, &invite]).await;
         assert_eq!(
             examine(full).await.unwrap().unwrap().get(&create_field),

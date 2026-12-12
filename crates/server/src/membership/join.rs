@@ -67,14 +67,12 @@ pub(crate) async fn competing_join_state(
         if member.room_id != room_id
             || member.event_ty != TimelineEventType::RoomMember
             || member.rejected()
-            || !match member.get_content::<RoomMemberEventContent>()?.membership {
-                MembershipState::Invite | MembershipState::Knock => true,
-                // Declining a remote invite replaces it with a self-leave.
-                MembershipState::Leave => {
-                    member.state_key.as_deref() == Some(member.sender.as_str())
-                }
-                _ => false,
-            }
+            || member.state_key.is_none()
+            // Both the invitee and the inviter can end an outstanding invite.
+            || !matches!(
+                member.get_content::<RoomMemberEventContent>()?.membership,
+                MembershipState::Invite | MembershipState::Knock | MembershipState::Leave
+            )
         {
             return Err(AppError::internal("room state lacks its create event"));
         }

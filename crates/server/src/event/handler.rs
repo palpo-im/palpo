@@ -473,15 +473,27 @@ async fn process_to_outlier_pdu_inner(
                 Err(_) => return Err(MatrixError::invalid_param("redaction failed").into()),
             };
 
-            // Skip the PDU if it is redacted and we already have it as an outlier event
-            if timeline::get_pdu_json(event_id).await?.is_some() {
-                return Err(MatrixError::invalid_param(
-                    "event was redacted and we already knew about it",
-                )
-                .into());
+            if let Some(mut cached) = timeline::get_pdu_json(event_id).await? {
+                if source != OutlierSource::Snapshot {
+                    return Err(MatrixError::invalid_param(
+                        "event was redacted and we already knew about it",
+                    )
+                    .into());
+                }
+                // A pending outlier needs a new auth check. Never downgrade an
+                // intact local body just because this peer sent a redaction.
+                cached.remove("unsigned");
+                crate::federation::maybe_strip_event_id(&mut cached, room_version);
+                if crate::event::gen_event_id(&cached, room_version)? != event_id {
+                    return Err(MatrixError::invalid_param("cached event ID mismatch").into());
+                }
+                match crate::server_key::verify_event(&cached, room_version).await? {
+                    Verified::All => cached,
+                    Verified::Signatures => obj,
+                }
+            } else {
+                obj
             }
-
-            obj
         }
         Ok(Verified::All) => value,
         Err(e) => {
