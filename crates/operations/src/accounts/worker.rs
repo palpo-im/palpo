@@ -638,10 +638,52 @@ async fn process_request(
 
 const MAX_FAILURES: u64 = 8;
 
+// v1 retried indefinitely. Apply the budget to failures already recorded on
+// disk before the first v2 worker pass can dispatch another registration.
+pub(crate) fn migrate_failures(state: &mut Value, now: u64) -> Result<()> {
+    let mut exhausted = Vec::new();
+    let Some(requests) = state
+        .pointer_mut("/accountAccess/requests")
+        .and_then(Value::as_object_mut)
+    else {
+        return Ok(());
+    };
+    for (id, row) in requests {
+        let count = row["retryCount"].as_u64().unwrap_or(0);
+        let code = row["lastError"].as_str();
+        let registration = matches!(row["status"].as_str(), Some("approved" | "registering"));
+        // Old finish() cleared lastError but could leave a previous stage's
+        // retryCount. Do not abandon an unsent notice on that evidence alone.
+        let notice =
+            terminal(row) && row["sourceEventId"].is_string() && row["resultEventId"].is_null();
+        if notice && code.is_none() {
+            let fields = row.as_object_mut().unwrap();
+            fields.remove("retryCount");
+            fields.remove("nextAttemptAt");
+        } else if count >= MAX_FAILURES && (registration || notice) {
+            exhausted.push((
+                id.clone(),
+                code.unwrap_or("retry_limit_reached").to_owned(),
+                count,
+            ));
+        }
+    }
+    for (id, code, count) in exhausted {
+        apply_failure(state, &id, &code, now, count)?;
+    }
+    Ok(())
+}
+
 fn record_failure(state: &mut Value, id: &str, code: &str, now: u64) -> Result<()> {
-    let row = &mut state["accountAccess"]["requests"][id];
+    let row = &state["accountAccess"]["requests"][id];
     let count = row["retryCount"].as_u64().unwrap_or(0).saturating_add(1);
+    apply_failure(state, id, code, now, count)
+}
+
+fn apply_failure(state: &mut Value, id: &str, code: &str, now: u64, count: u64) -> Result<()> {
+    let row = &mut state["accountAccess"]["requests"][id];
     row["lastError"] = json!(code);
+    row["retryCount"] = json!(count);
     if terminal(row) && count >= MAX_FAILURES {
         // Preserve the decision and delivery error without letting a failed
         // notice monopolize a worker slot indefinitely.
@@ -674,7 +716,6 @@ fn record_failure(state: &mut Value, id: &str, code: &str, now: u64) -> Result<(
         finish(state, id, status, now)?;
         state["accountAccess"]["requests"][id]["lastError"] = json!(code);
     } else {
-        row["retryCount"] = json!(count);
         let delay = 60_000_u64.min(2500 * (1 << (count - 1).min(5)));
         row["nextAttemptAt"] = json!(now.saturating_add(delay));
     }

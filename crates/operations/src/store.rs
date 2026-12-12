@@ -128,6 +128,7 @@ impl Store {
                      CREATE TABLE account_audit(seq INTEGER PRIMARY KEY, body TEXT NOT NULL);",
                 )?;
                 state["version"] = json!(2);
+                crate::accounts::migrate_failures(&mut state, crate::now_ms())?;
                 Self::save(&tx, &mut state)?;
             }
             Some(2) => {
@@ -361,6 +362,47 @@ mod tests {
         drop(db);
         let store = Store::open(&path).unwrap();
         assert_eq!(store.request("a").unwrap()["status"], "expired");
+    }
+
+    #[test]
+    fn migrated_retries_do_not_reopen_exhausted_work() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute(
+            "CREATE TABLE state(id INTEGER PRIMARY KEY, body TEXT NOT NULL)",
+            [],
+        )
+        .unwrap();
+        let legacy = json!({
+            "version": 1, "audit": [], "accountAccess":{"requests":{
+                "attempted":{"status":"registering","attempted":true,"retryCount":10,
+                    "lastError":"palpo_unreachable","password":"secret","deviceId":"original"},
+                "approved":{"status":"approved","retryCount":8,"password":"secret"},
+                "failed_notice":{"status":"rejected","sourceEventId":"$a","retryCount":8,
+                    "lastError":"palpo_unreachable"},
+                "unsent":{"status":"expired","sourceEventId":"$b","retryCount":9}
+            }}
+        });
+        db.execute("INSERT INTO state VALUES(1, ?1)", [legacy.to_string()])
+            .unwrap();
+        let store = Store::initialize(db, None).unwrap();
+        let working = store.working_state().unwrap();
+        let rows = &working["accountAccess"]["requests"];
+        assert_eq!(rows["attempted"]["status"], "reconciling");
+        assert_eq!(rows["attempted"]["deviceId"], "original");
+        assert!(rows["attempted"]["password"].is_null());
+        assert!(rows["attempted"]["retryCount"].is_null());
+        assert_eq!(
+            store.request("approved").unwrap()["status"],
+            "registration_failed"
+        );
+        assert!(store.request("approved").unwrap()["password"].is_null());
+        assert!(rows["failed_notice"].is_null());
+        let archived = store.request("failed_notice").unwrap();
+        assert!(archived["resultAbandonedAt"].is_u64());
+        assert_eq!(archived["retryCount"], 8);
+        assert_eq!(rows["unsent"]["status"], "expired");
+        assert!(rows["unsent"]["retryCount"].is_null());
+        assert_eq!(store.read().unwrap()["audit"].as_array().unwrap().len(), 2);
     }
 
     #[test]

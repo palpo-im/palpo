@@ -101,8 +101,10 @@ Stop the old service and back up the SQLite database before upgrading. First
 open migrates version 1 to version 2 in one transaction. Rollback requires the
 pre-upgrade backup. The server binding, signup IDs, password format, receipts,
 worker cursor, private-room binding, historical JSON fields and existing writer
-fences are retained. A terminal decision with an outstanding result message
-stays in the working set until the worker has attempted delivery.
+fences are retained. The retry budgets include failures recorded by version 1.
+An attempted registration with an exhausted transient failure budget enters
+device verification during migration. Outstanding result messages stay in the
+working set unless their delivery budget was already exhausted.
 
 The `.lock` file now remains in place. The OS releases its exclusive lock on
 process exit, including a crash. Leave the empty file in place. A nonempty

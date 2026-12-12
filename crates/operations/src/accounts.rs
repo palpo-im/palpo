@@ -13,6 +13,7 @@ use crate::{Result, fail};
 mod api;
 mod worker;
 pub(crate) use api::{Limits, router};
+pub(crate) use worker::migrate_failures;
 pub use worker::{start, tick};
 
 impl crate::api::App {
