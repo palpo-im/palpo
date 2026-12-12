@@ -594,10 +594,11 @@
 //     // Settings for the primary database. Default reads env var PALPO_DB_URL.
 //     // url "postgres://..."
 //
-//     // pool_size 10
-//     // tcp_timeout 10
-//     // connection_timeout 10
-//     // statement_timeout 10
+//     // pool_size 24
+//     // Timeouts are in milliseconds.
+//     // tcp_timeout 10000
+//     // connection_timeout 30000
+//     // statement_timeout 30000
 //     // enforce_tls false
 // }
 

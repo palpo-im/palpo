@@ -7,7 +7,6 @@ fn main() {
         AdminConfig::CONFIG_EXAMPLE,
         BlurhashConfig::CONFIG_EXAMPLE,
         CompressionConfig::CONFIG_EXAMPLE,
-        DbConfig::CONFIG_EXAMPLE,
         DelayedEventsConfig::CONFIG_EXAMPLE,
         DelegatedAuthConfig::CONFIG_EXAMPLE,
         FederationConfig::CONFIG_EXAMPLE,
@@ -26,5 +25,16 @@ fn main() {
         WellKnownConfig::CONFIG_EXAMPLE,
     ] {
         print!("{section}");
+    }
+
+    // The shared pool settings have no dependency on the server's configuration macro.
+    println!("\n# [db]");
+    let defaults = serde_json::to_value(DbConfig::default()).unwrap();
+    for (name, value) in defaults.as_object().unwrap() {
+        if value.is_null() {
+            println!("# {name} is derived when omitted");
+        } else {
+            println!("# {name} = {value}");
+        }
     }
 }
