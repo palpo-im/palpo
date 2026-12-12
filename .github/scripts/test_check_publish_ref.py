@@ -1,13 +1,17 @@
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
-import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 SCRIPT = Path(__file__).with_name("check-publish-ref.py")
+check_ref = runpy.run_path(str(SCRIPT))["main"]
 ROOT = SCRIPT.resolve().parents[2]
 FIRST = "a" * 40
 SECOND = "b" * 40
@@ -18,47 +22,41 @@ class PublicationRefTests(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name)
-        self.reply = self.root / "reply.json"
-        self.calls = self.root / "calls.jsonl"
+        self.calls = []
         self.output = self.root / "output"
-        fake = self.root / "gh"
-        fake.write_text(
-            "#!/usr/bin/env python3\n"
-            "import json, os, pathlib, sys\n"
-            "with pathlib.Path(os.environ['PALPO_TEST_CALLS']).open('a') as f:\n"
-            "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
-            "sys.stdout.write(pathlib.Path(os.environ['PALPO_TEST_REPLY']).read_text())\n"
-            "sys.stderr.write(os.environ['GH_TOKEN'])\n"
-            "sys.exit(int(os.environ.get('PALPO_TEST_RETURN_CODE', '0')))\n"
-        )
-        fake.chmod(0o755)
+        self.return_code = 0
         self.env = dict(
-            os.environ,
-            PATH=str(self.root) + os.pathsep + os.environ.get("PATH", ""),
             GH_TOKEN="test-secret-never-print",
             GITHUB_REF="refs/heads/main",
             GITHUB_SHA=FIRST,
             GITHUB_REPOSITORY="palpo-im/palpo",
             GITHUB_OUTPUT=str(self.output),
-            PALPO_TEST_CALLS=str(self.calls),
-            PALPO_TEST_REPLY=str(self.reply),
         )
         self.respond(FIRST)
 
     def respond(self, revision, ref="refs/heads/main"):
-        self.reply.write_text(json.dumps({"ref": ref, "object": {"type": "commit", "sha": revision}}))
+        self.reply = json.dumps({"ref": ref, "object": {"type": "commit", "sha": revision}})
+
+    def gh(self, argv, **kwargs):
+        self.assertEqual(argv[0], "gh")
+        self.calls.append(argv[1:])
+        return subprocess.CompletedProcess(argv, self.return_code, self.reply, self.env["GH_TOKEN"])
 
     def check(self, *, success=True, publish=True):
         self.output.write_text("")
-        result = subprocess.run(
-            [sys.executable, str(SCRIPT)], env=self.env,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5,
-        )
-        self.assertEqual(result.returncode, 0 if success else 1, result.stderr)
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with (
+            patch.dict(os.environ, self.env, clear=True),
+            patch.object(subprocess, "run", self.gh),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = check_ref()
+        self.assertEqual(code, 0 if success else 1, stderr.getvalue())
         outputs = dict(line.split("=", 1) for line in self.output.read_text().splitlines())
         self.assertEqual(outputs["publish"], str(publish).lower())
-        self.assertNotIn(self.env["GH_TOKEN"], result.stdout + result.stderr)
-        return result
+        self.assertNotIn(self.env["GH_TOKEN"], stdout.getvalue() + stderr.getvalue())
+        return stdout.getvalue()
 
     def test_current_main_and_next_use_read_only_ref_lookup(self):
         for branch in ("main", "next"):
@@ -66,7 +64,7 @@ class PublicationRefTests(unittest.TestCase):
                 self.env["GITHUB_REF"] = f"refs/heads/{branch}"
                 self.respond(FIRST, self.env["GITHUB_REF"])
                 self.check()
-                call = json.loads(self.calls.read_text().splitlines()[-1])
+                call = self.calls[-1]
                 self.assertEqual(call, ["api", "--method", "GET", f"repos/palpo-im/palpo/git/ref/heads/{branch}"])
 
     def test_stale_main_and_next_skip_publication(self):
@@ -75,7 +73,7 @@ class PublicationRefTests(unittest.TestCase):
                 self.env["GITHUB_REF"] = f"refs/heads/{branch}"
                 self.respond(SECOND, self.env["GITHUB_REF"])
                 result = self.check(publish=False)
-                self.assertIn("Skipping stale publication", result.stdout)
+                self.assertIn("Skipping stale publication", result)
 
     def test_branch_advance_rejects_a_late_old_run(self):
         self.check()
@@ -84,25 +82,25 @@ class PublicationRefTests(unittest.TestCase):
         self.check()
         self.env["GITHUB_SHA"] = FIRST
         self.check(publish=False)
-        self.assertEqual(len(self.calls.read_text().splitlines()), 3)
+        self.assertEqual(len(self.calls), 3)
 
     def test_tag_and_nonmoving_branch_preserve_existing_publication_without_api(self):
-        self.env["PALPO_TEST_RETURN_CODE"] = "1"
-        self.reply.write_text("not a response")
+        self.return_code = 1
+        self.reply = "not a response"
         for ref in ("refs/tags/v1.2.3", "refs/heads/release/example"):
             with self.subTest(ref=ref):
                 self.env["GITHUB_REF"] = ref
                 self.check()
-        self.assertFalse(self.calls.exists())
+        self.assertFalse(self.calls)
 
     def test_api_failure_does_not_open_gate_or_echo_credentials(self):
-        self.env["PALPO_TEST_RETURN_CODE"] = "1"
+        self.return_code = 1
         self.check(success=False, publish=False)
 
     def test_malformed_response_never_opens_gate(self):
         for payload in ("not json", "null", "[]", "{}", json.dumps({"ref": "refs/heads/main"})):
             with self.subTest(payload=payload):
-                self.reply.write_text(payload)
+                self.reply = payload
                 self.check(success=False, publish=False)
 
     def test_wrong_ref_object_type_and_sha_never_open_gate(self):
@@ -113,7 +111,7 @@ class PublicationRefTests(unittest.TestCase):
             ("refs/heads/main", "commit", "truncated"),
         ):
             with self.subTest(ref=ref, kind=kind, revision=revision):
-                self.reply.write_text(json.dumps({"ref": ref, "object": {"type": kind, "sha": revision}}))
+                self.reply = json.dumps({"ref": ref, "object": {"type": kind, "sha": revision}})
                 self.check(success=False, publish=False)
 
     def test_missing_or_malformed_context_never_opens_gate(self):
@@ -125,7 +123,7 @@ class PublicationRefTests(unittest.TestCase):
                 self.env[key] = previous
         del self.env["GITHUB_SHA"]
         self.check(success=False, publish=False)
-        self.assertFalse(self.calls.exists())
+        self.assertFalse(self.calls)
 
     def test_workflow_holds_lock_and_guards_entire_publication_chain(self):
         text = (ROOT / ".github/workflows/release-docker-images.yml").read_text()
