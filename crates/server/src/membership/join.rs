@@ -45,7 +45,7 @@ const MAX_SEND_JOIN_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const MAKE_JOIN_INVITE_RACE_RETRY_LIMIT: usize = 3;
 const MAKE_JOIN_INVITE_RACE_RETRY_MESSAGE: &str = "cannot join a room that is not `public`";
 
-// Invites, knocks and their withdrawals can precede the first full snapshot. Never
+// Membership notifications can precede the first full room snapshot. Never
 // treat an unreadable frame or a partial room with other state as a placeholder.
 pub(crate) async fn competing_join_state(
     room_id: &RoomId,
@@ -68,10 +68,10 @@ pub(crate) async fn competing_join_state(
             || member.event_ty != TimelineEventType::RoomMember
             || member.rejected()
             || member.state_key.is_none()
-            // Both the invitee and the inviter can end an outstanding invite.
+            // A resident also sends withdrawals and bans to the target server.
             || !matches!(
                 member.get_content::<RoomMemberEventContent>()?.membership,
-                MembershipState::Invite | MembershipState::Knock | MembershipState::Leave
+                MembershipState::Invite | MembershipState::Knock | MembershipState::Leave | MembershipState::Ban
             )
         {
             return Err(AppError::internal("room state lacks its create event"));

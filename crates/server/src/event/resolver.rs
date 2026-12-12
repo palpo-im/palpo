@@ -518,32 +518,28 @@ mod tests {
         };
         let stub = snapshot(&invite, &[&invite]).await;
         assert!(examine(stub).await.unwrap().is_none());
-        let declined = store(pdu(
-            "$prejoin-declined",
-            "m.room.member",
-            Some("@alice:example.org"),
-            serde_json::json!({"membership":"leave"}),
-        ))
-        .await;
-        assert!(
-            examine(snapshot(&declined, &[&declined]).await)
-                .await
-                .unwrap()
-                .is_none()
-        );
-        let withdrawn = store(pdu(
-            "$prejoin-withdrawn",
-            "m.room.member",
-            Some("@bob:example.org"),
-            serde_json::json!({"membership":"leave"}),
-        ))
-        .await;
-        assert!(
-            examine(snapshot(&withdrawn, &[&withdrawn]).await)
-                .await
-                .unwrap()
-                .is_none()
-        );
+        for (id, target, membership, provisional) in [
+            ("$prejoin-knock", "@alice:example.org", "knock", true),
+            ("$prejoin-declined", "@alice:example.org", "leave", true),
+            ("$prejoin-withdrawn", "@bob:example.org", "leave", true),
+            ("$prejoin-ban", "@bob:example.org", "ban", true),
+            ("$broken-join", "@alice:example.org", "join", false),
+            ("$unknown-member", "@bob:example.org", "unknown", false),
+        ] {
+            let member = store(pdu(
+                id,
+                "m.room.member",
+                Some(target),
+                serde_json::json!({"membership": membership}),
+            ))
+            .await;
+            let result = examine(snapshot(&member, &[&member]).await).await;
+            if provisional {
+                assert!(result.unwrap().is_none(), "{id}");
+            } else {
+                assert!(result.is_err(), "{id}");
+            }
+        }
         let full = snapshot(&invite, &[&create, &invite]).await;
         assert_eq!(
             examine(full).await.unwrap().unwrap().get(&create_field),
