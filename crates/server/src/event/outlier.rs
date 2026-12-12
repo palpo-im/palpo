@@ -127,6 +127,21 @@ impl OutlierPdu {
         self,
         is_backfill: bool,
     ) -> AppResult<(SnPduEvent, CanonicalJsonObject, Option<SeqnumQueueGuard>)> {
+        self.persist(is_backfill, false).await
+    }
+
+    /// Snapshot recovery may authorize a pending outlier, but must never
+    /// replace a local redaction or turn a timeline event back into an outlier.
+    pub(super) async fn save_for_snapshot(self) -> AppResult<()> {
+        self.persist(true, true).await?;
+        Ok(())
+    }
+
+    async fn persist(
+        self,
+        is_backfill: bool,
+        snapshot: bool,
+    ) -> AppResult<(SnPduEvent, CanonicalJsonObject, Option<SeqnumQueueGuard>)> {
         let Self {
             mut pdu,
             json_data,
@@ -193,17 +208,45 @@ impl OutlierPdu {
         };
         // An outlier becomes queryable as soon as its JSON row commits. Keep metadata and
         // JSON together so feature-specific outlier indexes can share this transaction.
-        let (is_rejected, rejection_reason) = connect()
+        let written = connect()
             .transaction::<_, AppError, _>(async |conn| {
                 // Create the row before locking it so the lock below always has one to
                 // take. A concurrent replay of the same event serialises against this
                 // transaction either here, while the row is still uncommitted, or on the
                 // lock once it is, so neither can merge onto a verdict it cannot see.
-                diesel::insert_into(events::table)
+                let inserted = diesel::insert_into(events::table)
                     .values(&db_event)
                     .on_conflict_do_nothing()
                     .execute(conn)
                     .await?;
+                if snapshot && inserted == 0 {
+                    // Conditional update also covers a concurrent insertion or
+                    // promotion since the initial lookup. Preserve event_data,
+                    // stream ordering, receipt time and derived metadata.
+                    let pending = events::table
+                        .find(&db_event.id)
+                        .filter(events::room_id.eq(&room_id))
+                        .filter(events::is_outlier.eq(true))
+                        .filter(events::soft_failed.eq(true))
+                        .filter(events::is_rejected.eq(false))
+                        .filter(events::rejection_reason.is_null());
+                    let changed = diesel::update(pending)
+                        .set((
+                            events::soft_failed.eq(db_event.soft_failed || db_event.is_rejected),
+                            events::is_rejected.eq(db_event.is_rejected),
+                            events::rejection_reason.eq(&db_event.rejection_reason),
+                        ))
+                        .execute(conn)
+                        .await?;
+                    if changed != 0 && db_event.is_rejected {
+                        diesel::delete(
+                            event_stickies::table.filter(event_stickies::event_id.eq(&db_event.id)),
+                        )
+                        .execute(conn)
+                        .await?;
+                    }
+                    return Ok(false);
+                }
                 // A stored rejection is durable and a replay must never lift one. Auth
                 // rejection follows from the event's immutable auth references, and an
                 // MSC4284 refusal stays refused. A replay, however, carries no verdict of
@@ -238,13 +281,13 @@ impl OutlierPdu {
                     crate::event::sticky::record_with_conn(conn, &pdu, event_sn, received_at)
                         .await?;
                 }
-                Ok((db_event.is_rejected, db_event.rejection_reason.clone()))
+                Ok(true)
             })
             .await?;
         // Report what was persisted rather than what this replay believed: a caller handed
         // a promoted PDU would append it to the timeline and undo the merge above.
-        pdu.rejection_reason = rejection_reason;
-        let soft_failed = soft_failed || is_rejected;
+        pdu.rejection_reason = db_event.rejection_reason;
+        let soft_failed = soft_failed || db_event.is_rejected;
         let pdu = SnPduEvent {
             pdu,
             event_sn,
@@ -252,7 +295,9 @@ impl OutlierPdu {
             soft_failed,
             is_backfill,
         };
-        update_backward_extremities(&pdu).await?;
+        if written {
+            update_backward_extremities(&pdu).await?;
+        }
         Ok((pdu, json_data, event_guard))
     }
 

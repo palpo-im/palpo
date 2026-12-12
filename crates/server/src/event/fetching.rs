@@ -439,7 +439,7 @@ pub(super) async fn process_state_response(
         let outlier = process_to_outlier_pdu_for_state(origin, &id, room_id, room_version, value)
             .await?
             .ok_or_else(|| AppError::internal("unable to verify fetched state event"))?;
-        outlier.save_to_database(true).await?;
+        outlier.save_for_snapshot().await?;
     }
 
     // A successful outlier write can persist a rejection, including a concurrent

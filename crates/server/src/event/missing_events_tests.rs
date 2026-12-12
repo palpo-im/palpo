@@ -588,8 +588,10 @@ async fn recovery_cases() {
     // The resident may supply only the signed redaction, both on join and
     // on retry. Its cached body must not suppress outlier reauthorization.
     let rules = crate::room::get_version_rules(&RoomVersionId::V11).unwrap();
+    let original = imported_state;
     let imported_state =
-        crate::core::serde::canonical_json::redact(imported_state, &rules.redaction, None).unwrap();
+        crate::core::serde::canonical_json::redact(original.clone(), &rules.redaction, None)
+            .unwrap();
     assert!(matches!(
         crate::server_key::verify_event(&imported_state, &RoomVersionId::V11)
             .await
@@ -617,22 +619,45 @@ async fn recovery_cases() {
 
     // /state supplies auth ancestry, not the historical messages between state
     // events. A pending send_join outlier can be authorized without publishing it.
-    let recovered = crate::event::fetching::process_state_response(
-        REMOTE.try_into().unwrap(),
-        &room_id,
-        &RoomVersionId::V11,
-        &OwnedEventId::try_from("$snapshot-after-import").unwrap(),
-        crate::core::federation::event::RoomStateResBody {
-            auth_chain: Vec::new(),
-            pdus: vec![serde_json::value::to_raw_value(&imported_state).unwrap()],
-        },
-    )
-    .await
-    .unwrap();
-    assert_eq!(recovered.state_events.values().next(), Some(&imported_id));
-    let stored = crate::room::timeline::get_pdu(&imported_id).await.unwrap();
-    assert!(stored.is_outlier && !stored.soft_failed && !stored.rejected());
-    assert_eq!(stored.event_sn, imported.event_sn);
+    let local_body = crate::room::timeline::get_pdu_json(&imported_id)
+        .await
+        .unwrap()
+        .unwrap();
+    for body in [&imported_state, &original] {
+        // The second retry receives a hash-valid original after a local
+        // redaction. Reauthorization must not restore the removed content.
+        diesel::update(events::table.find(&imported_id))
+            .set((events::is_redacted.eq(true), events::soft_failed.eq(true)))
+            .execute(&mut crate::data::db())
+            .await
+            .unwrap();
+        let recovered = crate::event::fetching::process_state_response(
+            REMOTE.try_into().unwrap(),
+            &room_id,
+            &RoomVersionId::V11,
+            &OwnedEventId::try_from("$snapshot-after-import").unwrap(),
+            crate::core::federation::event::RoomStateResBody {
+                auth_chain: Vec::new(),
+                pdus: vec![serde_json::value::to_raw_value(body).unwrap()],
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(recovered.state_events.values().next(), Some(&imported_id));
+        let stored = crate::room::timeline::get_pdu(&imported_id).await.unwrap();
+        assert!(
+            stored.is_outlier && !stored.soft_failed && !stored.rejected() && !stored.is_backfill
+        );
+        assert_eq!(stored.event_sn, imported.event_sn);
+
+        assert_eq!(
+            crate::room::timeline::get_pdu_json(&imported_id)
+                .await
+                .unwrap()
+                .unwrap(),
+            local_body
+        );
+    }
 
     // With the sentinel transport denied, those paths retain a recoverable
     // outlier instead of returning the new live 503 or permanently rejecting it.
