@@ -7,18 +7,16 @@ use salvo::prelude::*;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let server = std::env::var("PALPO_SERVER_NAME")?;
-    let matrix = Matrix::new(&std::env::var("PALPO_URL")?, server.try_into()?)?;
-    let database = std::env::var("PALPO_ADMIN_DATABASE")?;
-    let store = Store::open(Path::new(&database))?;
     if std::env::args().len() != 1 {
         return Err("usage: palpo-operations".into());
     }
+    let server = std::env::var("PALPO_SERVER_NAME")?;
+    let matrix = Matrix::new(&std::env::var("PALPO_URL")?, server.try_into()?)?;
+    let database = std::env::var("PALPO_ADMIN_DATABASE")?;
     let public = std::env::var("PUBLIC_ORIGIN")?;
-    let mut app = App::new(matrix, store, &public, 900000)?;
     let address =
         std::env::var("PALPO_OPERATIONS_LISTEN").unwrap_or_else(|_| "127.0.0.1:8091".into());
-    if let Ok(path) = std::env::var("PALPO_ACCOUNT_CONFIG") {
+    let accounts = if let Ok(path) = std::env::var("PALPO_ACCOUNT_CONFIG") {
         let metadata = std::fs::symlink_metadata(&path)?;
         if !metadata.is_file() || metadata.len() > 65536 {
             return Err("account configuration must be a bounded regular file".into());
@@ -30,7 +28,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Err("account configuration must be private (0600)".into());
             }
         }
-        app = app.with_accounts(serde_json::from_slice(&std::fs::read(path)?)?)?;
+        Some(serde_json::from_slice(&std::fs::read(path)?)?)
+    } else {
+        None
+    };
+    // Opening a legacy database performs a one-way schema upgrade.
+    let store = Store::open(Path::new(&database))?;
+    let mut app = App::new(matrix, store, &public, 900000)?;
+    if let Some(config) = accounts {
+        app = app.with_accounts(config)?;
     }
     let acceptor = TcpListener::new(address).try_bind().await?;
     let server = Server::new(acceptor);

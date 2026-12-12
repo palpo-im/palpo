@@ -26,8 +26,8 @@ impl Limits {
     }
 }
 
-fn public(app: &App, state: &Value) -> Value {
-    json!({"enabled":app.accounts.is_some(),"ready":app.accounts.is_some() && state["accountAccess"]["rustReady"]==true,"serverName":app.matrix.server()})
+fn public(app: &App) -> Value {
+    json!({"enabled":app.accounts.is_some(),"ready":app.accounts_ready(),"serverName":app.matrix.server()})
 }
 
 pub(crate) fn router() -> Router {
@@ -95,7 +95,7 @@ async fn account_access(req: &mut Request, depot: &mut Depot, res: &mut Response
             .get_typed::<Arc<App>>()
             .map_err(|_| fail(503, "service_unavailable"))?;
         guard(req, app, false)?;
-        Ok(public(app, &app.store.lock().await.read()?))
+        Ok(public(app))
     }
     .await;
     render(res, result, false);
@@ -127,28 +127,42 @@ async fn mutate(req: &mut Request, depot: &Depot, status: bool) -> Result<Value>
         .parse_json()
         .await
         .map_err(|_| fail(400, "invalid_json"))?;
-    let _queue = app.mutation.lock().await;
     let config = app
         .accounts
         .as_ref()
         .ok_or_else(|| fail(503, "account_requests_unavailable"))?;
-    app.store.lock().await.transaction(|state| {
-        let value = if status {
-            #[derive(Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct Query {
-                id: String,
-                receipt: String,
-            }
-            let query: Query = serde_json::from_value(input)?;
-            receipt(state, &query.id, &query.receipt)?;
-            expire(state, crate::now_ms())?;
-            view(receipt(state, &query.id, &query.receipt)?)
-        } else {
-            submit(state, config, input, app.matrix.server(), crate::now_ms())?
-        };
-        Ok(json!({"request":value}))
-    })
+    let mut store = app.store.lock().await;
+    let value = if status {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Query {
+            id: String,
+            receipt: String,
+        }
+        let query: Query = serde_json::from_value(input)?;
+        let row = store.request(&query.id)?;
+        check_receipt(&row, &query.id, &query.receipt)?;
+        let mut response = view(&row);
+        if expired(&row, crate::now_ms()) {
+            response["status"] = json!("expired");
+        }
+        response
+    } else {
+        if !app.accounts_ready() {
+            return Err(fail(503, "account_requests_unavailable"));
+        }
+        store.transaction_sql(|state, tx| {
+            submit(
+                state,
+                tx,
+                config,
+                input,
+                app.matrix.server(),
+                crate::now_ms(),
+            )
+        })?
+    };
+    Ok(json!({"request":value}))
 }
 
 impl App {
@@ -163,12 +177,19 @@ impl App {
         if !identity.admin {
             return Err(fail(403, "admin_required"));
         }
-        let state = self.store.lock().await.read()?;
         if service == "palpo.accounts.list" {
-            if args != json!({}) {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Page {
+                after: Option<String>,
+            }
+            let page: Page = serde_json::from_value(args)?;
+            if page.after.as_ref().is_some_and(|id| !hex_id(id, 32)) {
                 return Err(fail(400, "invalid_arguments"));
             }
-            let mut result = public(self, &state);
+            let store = self.store.lock().await;
+            let state = store.working_state()?;
+            let mut result = public(self);
             result["roomId"] = state["accountAccess"]["roomId"].clone();
             result["botMxid"] = self
                 .accounts
@@ -176,10 +197,18 @@ impl App {
                 .map(|c| json!(c.bot_mxid))
                 .unwrap_or(Value::Null);
             result["lastError"] = state["accountAccess"]["lastError"].clone();
-            let rows: Vec<Value> = state["accountAccess"]["requests"]
-                .as_object()
-                .into_iter()
-                .flatten()
+            const PAGE_SIZE: usize = 200;
+            let rows = store.page(
+                &state,
+                page.after.as_deref().unwrap_or_default(),
+                PAGE_SIZE + 1,
+            )?;
+            if rows.len() > PAGE_SIZE {
+                result["next"] = json!(rows[PAGE_SIZE - 1].0);
+            }
+            let rows: Vec<Value> = rows
+                .iter()
+                .take(PAGE_SIZE)
                 .map(|(_, r)| {
                     let mut v = view(r);
                     for key in ["displayName", "reason", "decidedBy", "lastError"] {
@@ -216,7 +245,10 @@ impl App {
         {
             return Err(fail(403, "account_approver_required"));
         }
-        let row = &state["accountAccess"]["requests"][&query.request_id];
+        let (row, state) = {
+            let store = self.store.lock().await;
+            (store.request(&query.request_id)?, store.working_state()?)
+        };
         let room = state["accountAccess"]["roomId"]
             .as_str()
             .ok_or_else(|| fail(409, "account_notification_pending"))?;
@@ -253,6 +285,10 @@ impl App {
         self.authenticate(bearer).await?;
         if !worker::admin(self, config, identity.user.as_str()).await? {
             return Err(fail(403, "account_approver_required"));
+        }
+        // The worker can now replace a card during the Matrix checks above.
+        if self.store.lock().await.request(&query.request_id)?["sourceEventId"] != event {
+            return Err(fail(409, "account_source_changed"));
         }
         Ok(
             json!({"v":1,"requestId":query.request_id,"account":identity.user,"roomId":room,"eventId":event}),

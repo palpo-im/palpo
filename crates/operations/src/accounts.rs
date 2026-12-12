@@ -13,9 +13,19 @@ use crate::{Result, fail};
 mod api;
 mod worker;
 pub(crate) use api::{Limits, router};
+pub(crate) use worker::migrate_failures;
 pub use worker::{start, tick};
 
 impl crate::api::App {
+    fn accounts_ready(&self) -> bool {
+        self.accounts.is_some()
+            && self
+                .last_account_pass
+                .lock()
+                .unwrap()
+                .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(60))
+    }
+
     pub fn with_accounts(
         mut self: std::sync::Arc<Self>,
         config: Configuration,
@@ -110,8 +120,11 @@ impl Configuration {
             return Err(fail(503, "invalid_account_state"));
         }
         state["accountAccess"]["binding"] = json!(binding);
-        // Readiness is earned from live bot/admin/room checks after each start.
-        state["accountAccess"]["rustReady"] = json!(false);
+        // A previous process's readiness cannot authorize new signups.
+        state["accountAccess"]
+            .as_object_mut()
+            .unwrap()
+            .remove("rustReady");
         Ok(())
     }
     fn seal(&self, password: &str, id: &str) -> Result<Value> {
@@ -166,10 +179,17 @@ impl Configuration {
         String::from_utf8(clear).map_err(|_| fail(503, "invalid_account_secret"))
     }
 }
-fn terminal(row: &Value) -> bool {
+pub(crate) fn terminal(row: &Value) -> bool {
     matches!(
         row["status"].as_str(),
-        Some("registered" | "rejected" | "expired" | "name_unavailable")
+        Some(
+            "registered"
+                | "rejected"
+                | "expired"
+                | "name_unavailable"
+                | "registration_failed"
+                | "registration_unconfirmed"
+        )
     )
 }
 fn view(row: &Value) -> Value {
@@ -187,20 +207,37 @@ fn finish(state: &mut Value, id: &str, status: &str, now: u64) -> Result<()> {
         .ok_or_else(|| fail(503, "invalid_account_state"))?
         .remove("password");
     row.as_object_mut().unwrap().remove("lastError");
+    row.as_object_mut().unwrap().remove("retryCount");
+    row.as_object_mut().unwrap().remove("nextAttemptAt");
     state["audit"].as_array_mut().ok_or_else(||fail(503,"invalid_account_state"))?.push(json!({"atMs":now,"actor":actor,"action":format!("account.{status}"),"target":id,"result":status}));
     Ok(())
 }
+fn expired(row: &Value, now: u64) -> bool {
+    matches!(
+        row["status"].as_str(),
+        Some("pending" | "notification_pending" | "approved")
+    ) && row["expiresAt"].as_u64().is_some_and(|n| n <= now)
+}
 fn expire(state: &mut Value, now: u64) -> Result<()> {
+    // Even if room/credential checks keep failing, stop retaining registration
+    // secrets after the request deadline. Unknown outcomes still require proof.
+    if let Some(rows) = state
+        .pointer_mut("/accountAccess/requests")
+        .and_then(Value::as_object_mut)
+    {
+        for row in rows.values_mut() {
+            if row["status"] == "registering" && row["expiresAt"].as_u64().is_some_and(|n| n <= now)
+            {
+                row["status"] = json!("reconciling");
+                row.as_object_mut().unwrap().remove("password");
+            }
+        }
+    }
     let ids: Vec<String> = state["accountAccess"]["requests"]
         .as_object()
         .into_iter()
         .flatten()
-        .filter(|(_, r)| {
-            matches!(
-                r["status"].as_str(),
-                Some("pending" | "notification_pending")
-            ) && r["expiresAt"].as_u64().is_some_and(|n| n <= now)
-        })
+        .filter(|(_, r)| expired(r, now))
         .map(|(id, _)| id.clone())
         .collect();
     for id in ids {
@@ -208,8 +245,7 @@ fn expire(state: &mut Value, now: u64) -> Result<()> {
     }
     Ok(())
 }
-fn receipt<'a>(state: &'a Value, id: &str, key: &str) -> Result<&'a Value> {
-    let row = &state["accountAccess"]["requests"][id];
+fn check_receipt(row: &Value, id: &str, key: &str) -> Result<()> {
     if !hex_id(id, 32)
         || !hex_id(key, 64)
         || row["receiptHash"]
@@ -218,10 +254,11 @@ fn receipt<'a>(state: &'a Value, id: &str, key: &str) -> Result<&'a Value> {
     {
         return Err(fail(404, "account_request_missing"));
     }
-    Ok(row)
+    Ok(())
 }
 fn submit(
     state: &mut Value,
+    tx: &rusqlite::Transaction<'_>,
     config: &Configuration,
     input: Value,
     server: &ServerName,
@@ -238,9 +275,6 @@ fn submit(
         reason: String,
     }
     let input: Input = serde_json::from_value(input)?;
-    if state["accountAccess"]["rustReady"] != true {
-        return Err(fail(503, "account_requests_unavailable"));
-    }
     if !hex_id(&input.id, 32) || !hex_id(&input.receipt, 64) {
         return Err(fail(400, "invalid_request"));
     }
@@ -267,8 +301,12 @@ fn submit(
         return Err(fail(400, "invalid_details"));
     }
     let fingerprint = hash(serde_json::to_vec(&json!([username, name, reason]))?);
-    if !state["accountAccess"]["requests"][&input.id].is_null() {
-        let row = receipt(state, &input.id, &input.receipt)?;
+    let archived = crate::store::Store::archived(tx, &input.id)?;
+    let row = archived
+        .as_ref()
+        .unwrap_or(&state["accountAccess"]["requests"][&input.id]);
+    if !row.is_null() {
+        check_receipt(row, &input.id, &input.receipt)?;
         if row["fingerprint"] != fingerprint
             || !row["password"].is_null() && config.unseal(row)? != input.password
         {
@@ -276,7 +314,8 @@ fn submit(
         }
         return Ok(view(row));
     }
-    expire(state, now)?;
+    // Only the worker transitions existing rows. A submission can run while
+    // the worker is awaiting a notification or registration response.
     let rows = state["accountAccess"]["requests"]
         .as_object()
         .ok_or_else(|| fail(503, "invalid_account_state"))?;
@@ -284,7 +323,7 @@ fn submit(
     if rows.values().any(|r| r["userId"] == user && !terminal(r)) {
         return Err(fail(409, "username_pending"));
     }
-    if rows.len() >= 5000 || rows.values().filter(|r| !terminal(r)).count() >= 200 {
+    if rows.values().filter(|r| !terminal(r)).count() >= 200 {
         return Err(fail(429, "account_queue_full"));
     }
     let expires = now
@@ -305,6 +344,55 @@ fn submit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expired_approvals_erase_credentials_and_only_reconcile_attempts() {
+        let mut state = json!({
+            "accountAccess":{"requests":{
+                "a":{"status":"approved","password":"sealed","expiresAt":100},
+                "b":{"status":"registering","attempted":true,"password":"sealed","expiresAt":100}
+            }},
+            "audit":[]
+        });
+        expire(&mut state, 100).unwrap();
+        let requests = &state["accountAccess"]["requests"];
+        assert_eq!(requests["a"]["status"], "expired");
+        assert_eq!(requests["b"]["status"], "reconciling");
+        for id in ["a", "b"] {
+            assert!(requests[id]["password"].is_null());
+        }
+    }
+
+    #[test]
+    fn readiness_depends_on_a_recent_success_in_this_process() {
+        let config: Configuration = serde_json::from_value(json!({
+            "botMxid":"@signup:example.test","botToken":"fixture-bot",
+            "adminToken":"fixture-admin","approvers":["@admin:example.test"],
+            "passwordKey":"12".repeat(32),"registrationToken":"fixture-registration"
+        }))
+        .unwrap();
+        let matrix = crate::matrix::Matrix::new(
+            "https://matrix.example.test",
+            "example.test".to_owned().try_into().unwrap(),
+        )
+        .unwrap();
+        let app = crate::api::App::new(
+            matrix,
+            crate::store::Store::memory().unwrap(),
+            "https://operations.test",
+            900_000,
+        )
+        .unwrap()
+        .with_accounts(config)
+        .unwrap();
+        assert!(!app.accounts_ready());
+        let now = std::time::Instant::now();
+        *app.last_account_pass.lock().unwrap() = Some(now);
+        assert!(app.accounts_ready());
+        *app.last_account_pass.lock().unwrap() = Some(now - std::time::Duration::from_secs(61));
+        assert!(!app.accounts_ready());
+    }
+
     #[test]
     fn node_password_ciphertext_and_identity_binding_survive_cutover() {
         let config:Configuration=serde_json::from_value(json!({"botMxid":"@signup:example.test","botToken":"fixture-bot","adminToken":"fixture-admin","approvers":["@admin:example.test"],"passwordKey":"12".repeat(32),"registrationToken":"fixture-registration"})).unwrap();
