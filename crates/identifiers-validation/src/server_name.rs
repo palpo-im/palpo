@@ -34,22 +34,21 @@ pub fn validate(server_name: &str) -> Result<(), Error> {
         end_of_host
     };
 
-    if end_of_host == 0 {
+    if !(1..=255).contains(&end_of_host) {
         return Err(Error::InvalidServerName);
     }
 
-    if server_name.len() != end_of_host
-        && (
-            // hostname is followed by something other than ":port"
-            server_name.as_bytes()[end_of_host] != b':'
-            // the remaining characters after ':' are not a valid port
-            || server_name[end_of_host + 1..].parse::<u16>().is_err()
-        )
-    {
-        Err(Error::InvalidServerName)
-    } else {
-        Ok(())
+    let suffix = &server_name[end_of_host..];
+    if !suffix.is_empty() {
+        let port = suffix.strip_prefix(':').ok_or(Error::InvalidServerName)?;
+        if !(1..=5).contains(&port.len())
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port.parse::<u16>().is_err()
+        {
+            return Err(Error::InvalidServerName);
+        }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -59,12 +58,24 @@ mod tests {
 
     #[test]
     fn enforces_server_name_length_bound() {
-        assert!(validate(&format!("{}:65535", "a".repeat(255))).is_ok());
+        for suffix in ["", ":1", ":65535"] {
+            assert!(validate(&format!("{}{suffix}", "a".repeat(255))).is_ok());
+            assert!(validate(&format!("{}{suffix}", "a".repeat(256))).is_err());
+        }
         assert_eq!(validate(&"a".repeat(262)), Err(Error::InvalidServerName));
-        assert_eq!(
-            validate(&format!("{}:65535", "a".repeat(256))),
-            Err(Error::InvalidServerName),
-        );
+    }
+
+    #[test]
+    fn ports_require_one_to_five_ascii_digits_in_range() {
+        for host in ["example.org", "[::1]"] {
+            for port in ["", "+80", "000001", "65536", "１２"] {
+                assert_eq!(
+                    validate(&format!("{host}:{port}")),
+                    Err(Error::InvalidServerName)
+                );
+            }
+            assert!(validate(&format!("{host}:00080")).is_ok());
+        }
     }
 
     #[test]
