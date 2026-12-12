@@ -1069,7 +1069,10 @@ pub async fn auth_check(
                     Err(StateError::NotFound(event_id.clone()))
                 }
                 Some(event_id) => match timeline::get_pdu(event_id).await {
-                    Ok(pdu) => Ok(pdu.into_inner()),
+                    Ok(pdu) if !pdu.rejected() && pdu.room_id == incoming_pdu.room_id => {
+                        Ok(pdu.into_inner())
+                    }
+                    Ok(_) => Err(StateError::NotFound(event_id.clone())),
                     Err(e) => {
                         warn!("failed to get pdu {event_id} for state resolution: {}", e);
                         Err(StateError::NotFound(event_id.clone()))

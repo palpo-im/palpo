@@ -24,13 +24,20 @@ pub async fn resolve_state(
     incoming_state: IndexMap<i64, OwnedEventId>,
 ) -> AppResult<(Arc<CompressedState>, Vec<SeqnumQueueGuard>)> {
     debug!("loading current room state ids");
-    let current_state_ids =
-        if let Ok(current_frame_id) = crate::room::get_frame_id(room_id, None).await {
-            state::get_full_state_ids(current_frame_id).await?
-        } else {
-            IndexMap::new()
-        };
+    let current = match crate::data::room::get_room_frame_id(room_id, None).await? {
+        Some(frame) => state::get_full_state_ids(frame).await?,
+        None => IndexMap::new(),
+    };
+    resolve_with_current(room_id, room_version_id, current, incoming_state).await
+}
 
+/// Resolve against the same frame the caller inspected under the append lock.
+pub(crate) async fn resolve_with_current(
+    room_id: &RoomId,
+    room_version_id: &RoomVersionId,
+    current_state_ids: IndexMap<i64, OwnedEventId>,
+    incoming_state: IndexMap<i64, OwnedEventId>,
+) -> AppResult<(Arc<CompressedState>, Vec<SeqnumQueueGuard>)> {
     debug!("loading fork states");
     let fork_states = [current_state_ids, incoming_state];
 
@@ -46,14 +53,12 @@ pub async fn resolve_state(
     for map in fork_states {
         let mut state_map = StateMap::new();
         for (k, event_id) in map {
-            if let Ok(DbRoomStateField {
+            let DbRoomStateField {
                 event_ty,
                 state_key,
                 ..
-            }) = state::get_field(k).await
-            {
-                state_map.insert((event_ty.to_string().into(), state_key), event_id);
-            }
+            } = state::get_field(k).await?;
+            state_map.insert((event_ty, state_key), event_id);
         }
         resolved_fork_states.push(state_map);
     }
@@ -472,6 +477,38 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(recovered.get(&member_field), Some(&invite.event_id));
+
+        // Only a verified invite stub may be replaced without state resolution.
+        let room_id = &create.room_id;
+        let examine = async |frame: i64| {
+            diesel::update(rooms::table.find(room_id))
+                .set(rooms::state_frame_id.eq(frame))
+                .execute(&mut crate::data::db())
+                .await
+                .unwrap();
+            crate::membership::competing_join_state(room_id, create_field).await
+        };
+        let stub = snapshot(&invite, &[&invite]).await;
+        assert!(examine(stub).await.unwrap().is_none());
+        let full = snapshot(&invite, &[&create, &invite]).await;
+        assert_eq!(
+            examine(full).await.unwrap().unwrap().get(&create_field),
+            Some(&create.event_id)
+        );
+        let partial = store(pdu(
+            "$prejoin-topic",
+            "m.room.topic",
+            Some(""),
+            serde_json::json!({"topic":"not an invite"}),
+        ))
+        .await;
+        assert!(examine(snapshot(&invite, &[&partial]).await).await.is_err());
+        // A missing event body must not turn a frame into a valid invite stub.
+        diesel::delete(event_datas::table.filter(event_datas::event_id.eq(&invite.event_id)))
+            .execute(&mut crate::data::db())
+            .await
+            .unwrap();
+        assert!(examine(stub).await.is_err());
     }
 
     #[tokio::test]

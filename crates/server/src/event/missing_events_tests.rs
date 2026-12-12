@@ -720,6 +720,7 @@ async fn signed_pending(
 
 async fn pending_state_cases() {
     let room_id = setup_room().await;
+    fetched_state_cases(&room_id).await;
     let remote = REMOTE.try_into().unwrap();
     let missing_auth: OwnedEventId = "$unavailable-auth-B".try_into().unwrap();
     let state_ids_event: OwnedEventId = "$snapshot-predecessor".try_into().unwrap();
@@ -905,4 +906,78 @@ async fn pending_state_cases() {
             .unwrap(),
         MissingEventsRecovery::Incomplete
     );
+}
+
+async fn fetched_state_cases(room: &RoomId) {
+    use crate::core::federation::event::RoomStateResBody;
+    use crate::event::fetching::process_state_response;
+
+    let origin = REMOTE.try_into().unwrap();
+    let target: OwnedEventId = "$snapshot-target".try_into().unwrap();
+    let (pdu, mut json) = PduBuilder {
+        event_type: "m.room.topic".into(),
+        state_key: Some(String::new()),
+        content: serde_json::value::to_raw_value(&json!({"topic":"fetched topic"})).unwrap(),
+        ..Default::default()
+    }
+    .hash_sign(
+        &UserId::parse("@alice:missing.example").unwrap(),
+        room,
+        &RoomVersionId::V11,
+    )
+    .await
+    .unwrap();
+    json.remove("event_id");
+    let response = |value: &crate::core::serde::CanonicalJsonObject| RoomStateResBody {
+        auth_chain: vec![],
+        pdus: vec![serde_json::value::to_raw_value(value).unwrap()],
+    };
+    let fetch =
+        async |body| process_state_response(origin, room, &RoomVersionId::V11, &target, body).await;
+
+    // A peer returning after-state cannot supply the event as its own predecessor.
+    assert!(
+        process_state_response(
+            origin,
+            room,
+            &RoomVersionId::V11,
+            &pdu.event_id,
+            response(&json)
+        )
+        .await
+        .is_err()
+    );
+    assert!(!crate::room::timeline::has_pdu(&pdu.event_id).await);
+
+    // A new, signed event with a rejected auth reference is persisted for DAG
+    // recovery, but cannot become state, including when it is already cached.
+    let mut refused = child(&pdu, "$refused-auth", &[]);
+    refused.policy_refused = true;
+    let (refused, ..) = refused.save_to_database(true).await.unwrap();
+    assert!(refused.rejected());
+    let mut rejected = json.clone();
+    rejected.insert(
+        "auth_events".into(),
+        crate::core::serde::to_canonical_value([&refused.event_id]).unwrap(),
+    );
+    crate::server_key::hash_and_sign_event(&mut rejected, &RoomVersionId::V11).unwrap();
+    let rejected_id = crate::event::gen_event_id(&rejected, &RoomVersionId::V11).unwrap();
+    assert!(fetch(response(&rejected)).await.is_err());
+    assert!(
+        crate::room::timeline::get_pdu(&rejected_id)
+            .await
+            .unwrap()
+            .rejected()
+    );
+    assert!(fetch(response(&rejected)).await.is_err());
+
+    let snapshot = fetch(response(&json)).await.unwrap();
+    assert_eq!(snapshot.state_events.values().next(), Some(&pdu.event_id));
+    // A payload may disappear while its events row remains. A partial snapshot
+    // must not succeed just because this topic isn't read during membership auth.
+    diesel::delete(event_datas::table.filter(event_datas::event_id.eq(&pdu.event_id)))
+        .execute(&mut crate::data::db())
+        .await
+        .unwrap();
+    assert!(fetch(response(&json)).await.is_err());
 }

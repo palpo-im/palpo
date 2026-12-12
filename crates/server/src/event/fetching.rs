@@ -372,79 +372,122 @@ pub async fn fetch_and_process_missing_state(
     let res_body =
         read_federation_json::<RoomStateResBody>(response, MAX_ROOM_STATE_RESPONSE_BYTES).await?;
 
-    let mut state_events: IndexMap<_, OwnedEventId> = IndexMap::new();
-    let mut auth_events: IndexMap<_, OwnedEventId> = IndexMap::new();
-    let mut to_persist: IndexMap<OwnedEventId, crate::core::serde::CanonicalJsonObject> =
-        IndexMap::new();
+    process_state_response(origin, room_id, room_version, event_id, res_body).await
+}
 
-    for event in &res_body.auth_chain {
-        let (fetched_id, event_val) = parse_fetched_pdu(room_id, room_version, event)?;
-        let Some(event_type) = event_val.get("type").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let Some(state_key) = event_val.get("state_key").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let field_id = ensure_field_id(&event_type.into(), state_key).await?;
-        auth_events.insert(field_id, fetched_id.clone());
-        if fetched_id != event_id {
-            to_persist.entry(fetched_id).or_insert(event_val);
-        }
-    }
+pub(super) async fn process_state_response(
+    origin: &ServerName,
+    room_id: &RoomId,
+    room_version: &RoomVersionId,
+    event_id: &EventId,
+    response: RoomStateResBody,
+) -> AppResult<FetchedState> {
+    let mut state_events = IndexMap::new();
+    let mut auth_events = IndexMap::new();
+    let mut candidates = IndexMap::new();
 
-    for pdu in &res_body.pdus {
-        let (fetched_id, event_val) = parse_fetched_pdu(room_id, room_version, pdu)?;
-        let Some(event_type) = event_val.get("type").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let Some(state_key) = event_val.get("state_key").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let field_id = ensure_field_id(&event_type.into(), state_key).await?;
-        state_events.insert(field_id, fetched_id.clone());
-        if fetched_id != event_id {
-            to_persist.entry(fetched_id).or_insert(event_val);
-        }
-    }
-
-    // Verify and persist any unseen auth/state PDUs as outliers so subsequent
-    // `auth_check` lookups can load them via `timeline::get_pdu`. Never persist
-    // `event_id` itself from a peer's `/state` response.
-    if !to_persist.is_empty() {
-        let candidate_ids: Vec<OwnedEventId> = to_persist.keys().cloned().collect();
-        let seen = seen_event_ids(room_id, &candidate_ids).await?;
-        let mut ordered: Vec<_> = to_persist
-            .into_iter()
-            .filter(|(id, _)| !seen.contains(id))
-            .collect();
-        ordered.sort_by_key(|(_, val)| val.get("depth").and_then(|v| v.as_integer()).unwrap_or(0));
-        for (fetched_id, event_val) in ordered {
-            match process_to_outlier_pdu_for_state(
-                origin,
-                &fetched_id,
-                room_id,
-                room_version,
-                event_val,
-            )
-            .await
-            {
-                Ok(Some(outlier_pdu)) => {
-                    if let Err(e) = outlier_pdu.save_to_database(true).await {
-                        warn!("failed to save fetched state event {fetched_id}: {e}");
-                    }
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    warn!("failed to verify fetched state event {fetched_id}: {e}");
-                }
+    for (is_state, events) in [(false, response.auth_chain), (true, response.pdus)] {
+        for raw in events {
+            let (id, value) = parse_fetched_pdu(room_id, room_version, &raw)?;
+            if id == event_id {
+                return Err(AppError::internal("state before event references itself"));
             }
+            let ty = value
+                .get("type")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| AppError::internal("missing fetched state event type"))?;
+            let key = value
+                .get("state_key")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| AppError::internal("missing fetched state key"))?;
+            let field = ensure_field_id(&ty.into(), key).await?;
+            if is_state {
+                if state_events.insert(field, id.clone()).is_some() {
+                    return Err(AppError::internal("duplicate field in fetched state"));
+                }
+            } else {
+                // The auth chain may contain multiple generations of the same field.
+                auth_events.insert(field, id.clone());
+            }
+            candidates.entry(id).or_insert(value);
         }
     }
 
+    let ids: Vec<_> = candidates.keys().cloned().collect();
+    // Pending outliers may have acquired their missing predecessors since
+    // the last attempt. Retry those, but never overwrite a permanent rejection.
+    let seen: HashSet<_> = events::table
+        .filter(events::room_id.eq(room_id))
+        .filter(events::id.eq_any(&ids))
+        .filter(
+            events::is_rejected
+                .eq(true)
+                .or(events::is_outlier.eq(false))
+                .or(events::soft_failed.eq(false)),
+        )
+        .select(events::id)
+        .load::<OwnedEventId>(&mut crate::data::db())
+        .await?
+        .into_iter()
+        .collect();
+    let mut ordered: Vec<_> = candidates
+        .into_iter()
+        .filter(|(id, _)| !seen.contains(id))
+        .collect();
+    ordered.sort_by_key(|(_, val)| val.get("depth").and_then(|v| v.as_integer()).unwrap_or(0));
+    for (id, value) in ordered {
+        let outlier = process_to_outlier_pdu_for_state(origin, &id, room_id, room_version, value)
+            .await?
+            .ok_or_else(|| AppError::internal("unable to verify fetched state event"))?;
+        outlier.save_to_database(true).await?;
+    }
+
+    // A successful outlier write can persist a rejection, including a concurrent
+    // decision made by another writer. Check the durable verdict for *every*
+    // state entry, including locally known events and keys not read by auth_check.
+    validate_snapshot(room_id, &state_events).await?;
     Ok(FetchedState {
         state_events,
         auth_events,
     })
+}
+
+async fn validate_snapshot(
+    room_id: &RoomId,
+    state_events: &IndexMap<i64, OwnedEventId>,
+) -> AppResult<()> {
+    let ids: Vec<_> = state_events.values().collect();
+    let stored = events::table
+        .inner_join(
+            event_datas::table.on(event_datas::event_id
+                .eq(events::id)
+                .and(event_datas::room_id.eq(events::room_id))),
+        )
+        .inner_join(
+            room_state_fields::table.on(room_state_fields::event_ty.eq(events::ty).and(
+                room_state_fields::state_key
+                    .nullable()
+                    .eq(events::state_key),
+            )),
+        )
+        .filter(events::id.eq_any(&ids))
+        .filter(events::room_id.eq(room_id))
+        .filter(events::is_rejected.eq(false))
+        .filter(events::rejection_reason.is_null())
+        .filter(events::soft_failed.eq(false))
+        .select((room_state_fields::id, events::id))
+        .load::<(i64, OwnedEventId)>(&mut crate::data::db())
+        .await?;
+    if stored.len() != state_events.len()
+        || stored
+            .iter()
+            .any(|(field, id)| state_events.get(field) != Some(id))
+    {
+        return Err(AppError::internal(
+            "fetched room state is incomplete or rejected",
+        ));
+    }
+    Ok(())
 }
 
 pub async fn fetch_state_ids(

@@ -346,39 +346,24 @@ async fn get_state(
 
     let state_ids = state_ids_before_event(&args.room_id, &args.event_id).await?;
 
-    let mut pdus = Vec::with_capacity(state_ids.len());
-    for id in &state_ids {
-        match timeline::get_pdu_json(id).await {
-            Ok(Some(json)) => {
-                pdus.push(sending::convert_to_outgoing_federation_event(json).await);
-            }
-            Ok(None) => {
-                error!("Could not find event json for state event {id} in db");
-            }
-            Err(e) => {
-                error!("Failed to load state event {id} from db: {e}");
-            }
-        }
-    }
-
     let auth_chain_ids =
         room::auth_chain::get_auth_chain_ids(&args.room_id, state_ids.iter().map(AsRef::as_ref))
             .await?;
-
-    let mut auth_chain = Vec::new();
-    for id in auth_chain_ids.into_iter() {
-        match timeline::get_pdu_json(&id).await {
-            Ok(Some(json)) => {
-                auth_chain.push(crate::sending::convert_to_outgoing_federation_event(json).await);
-            }
-            Ok(None) => {
-                error!("Could not find event json for {id} in db::");
-            }
-            Err(_) => {}
-        }
-    }
-
+    let pdus = required_state_pdus(&state_ids).await?;
+    let auth_chain = required_state_pdus(&auth_chain_ids).await?;
     json_ok(RoomStateResBody { auth_chain, pdus })
+}
+
+// A missing body is not evidence that the corresponding state key was absent.
+async fn required_state_pdus(ids: &[OwnedEventId]) -> AppResult<Vec<Box<RawJsonValue>>> {
+    let mut pdus = Vec::with_capacity(ids.len());
+    for id in ids {
+        let json = timeline::get_pdu_json(id)
+            .await?
+            .ok_or_else(|| MatrixError::not_found("room state event unavailable"))?;
+        pdus.push(sending::convert_to_outgoing_federation_event(json).await);
+    }
+    Ok(pdus)
 }
 
 /// #GET /_matrix/federation/v1/publicRooms

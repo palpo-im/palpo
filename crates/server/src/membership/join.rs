@@ -45,6 +45,39 @@ const MAX_SEND_JOIN_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const MAKE_JOIN_INVITE_RACE_RETRY_LIMIT: usize = 3;
 const MAKE_JOIN_INVITE_RACE_RETRY_MESSAGE: &str = "cannot join a room that is not `public`";
 
+// A local invite or knock can precede the first full room snapshot. Never
+// treat an unreadable frame or a partial room with other state as a placeholder.
+pub(crate) async fn competing_join_state(
+    room_id: &RoomId,
+    create_field: i64,
+) -> AppResult<Option<IndexMap<i64, OwnedEventId>>> {
+    let Some(frame) = data::room::get_room_frame_id(room_id, None).await? else {
+        return Ok(None);
+    };
+    let current = state::get_full_state_ids(frame).await?;
+    if current.contains_key(&create_field) {
+        return Ok(Some(current));
+    }
+    let ids: Vec<_> = current.values().cloned().collect();
+    let members = timeline::get_pdus(&ids).await?;
+    if ids.is_empty() || members.len() != ids.len() {
+        return Err(AppError::internal("incomplete pre-join state"));
+    }
+    for member in members {
+        if member.room_id != room_id
+            || member.event_ty != TimelineEventType::RoomMember
+            || member.rejection_reason.is_some()
+            || !matches!(
+                member.get_content::<RoomMemberEventContent>()?.membership,
+                MembershipState::Invite | MembershipState::Knock
+            )
+        {
+            return Err(AppError::internal("room state lacks its create event"));
+        }
+    }
+    Ok(None)
+}
+
 pub async fn join_room(
     sender: &DbUser,
     device_id: Option<&DeviceId>,
@@ -371,15 +404,29 @@ pub async fn join_room(
     }
 
     info!("collecting validated send_join response room_state");
-    for pdu in timeline::get_pdus(&state_event_ids).await? {
-        if pdu.rejected() {
-            continue;
+    let pdus = timeline::get_pdus(&state_event_ids).await?;
+    if pdus.len() != state_event_ids.len() {
+        return Err(AppError::internal("missing send_join state event"));
+    }
+    for pdu in pdus {
+        if pdu.rejected() || pdu.room_id != room_id {
+            return Err(AppError::internal("invalid send_join state event"));
         }
-        if let Some(state_key) = &pdu.state_key {
-            let state_key_id =
-                state::ensure_field_id(&pdu.event_ty.to_string().into(), state_key).await?;
-            state.insert(state_key_id, (pdu.event_id.clone(), pdu.event_sn));
+        let key = pdu
+            .state_key
+            .as_deref()
+            .ok_or_else(|| AppError::internal("missing send_join state key"))?;
+        let field = state::ensure_field_id(&pdu.event_ty.to_string().into(), key).await?;
+        if state
+            .insert(field, (pdu.event_id.clone(), pdu.event_sn))
+            .is_some()
+        {
+            return Err(AppError::internal("duplicate send_join state field"));
         }
+    }
+    let create_field = state::get_field_id(&StateEventType::RoomCreate, "").await?;
+    if !state.contains_key(&create_field) {
+        return Err(AppError::internal("send_join state lacks its create event"));
     }
 
     info!("running send_join auth check");
@@ -392,36 +439,25 @@ pub async fn join_room(
     let guards = crate::data::coordination_connect()
         .transaction::<_, AppError, _>(async |conn| {
             crate::data::room::timeline::lock_event_append(conn, room_id).await?;
-            let (new_room_state, guards) = match room::get_frame_id(room_id, None).await {
-                // Only run StateRes v2 against an existing frame when this server
-                // already holds a real room state snapshot (with `m.room.create`).
-                // A pre-join invite creates a 1-event synthetic stub frame that is
-                // not a competing state fork.
-                Ok(frame_id)
-                    if state::get_state_event_id(frame_id, &StateEventType::RoomCreate, "")
-                        .await
-                        .is_ok() =>
-                {
-                    let incoming_state: IndexMap<i64, OwnedEventId> =
-                        state.iter().map(|(k, (id, _))| (*k, id.clone())).collect();
-                    crate::event::resolver::resolve_state(room_id, &room_version, incoming_state)
-                        .await?
+            let (new_room_state, guards) = match competing_join_state(room_id, create_field).await?
+            {
+                Some(current) => {
+                    let incoming = state.iter().map(|(k, (id, _))| (*k, id.clone())).collect();
+                    crate::event::resolver::resolve_with_current(
+                        room_id,
+                        &room_version,
+                        current,
+                        incoming,
+                    )
+                    .await?
                 }
-                Ok(_) => {
+                None => {
                     let compressed: state::CompressedState = state
                         .iter()
                         .map(|(k, (_id, event_sn))| CompressedEvent::new(*k, *event_sn))
                         .collect();
                     (Arc::new(compressed), Vec::new())
                 }
-                Err(e) if e.is_not_found() => {
-                    let compressed: state::CompressedState = state
-                        .iter()
-                        .map(|(k, (_id, event_sn))| CompressedEvent::new(*k, *event_sn))
-                        .collect();
-                    (Arc::new(compressed), Vec::new())
-                }
-                Err(e) => return Err(e),
             };
             let DeltaInfo {
                 frame_id,
