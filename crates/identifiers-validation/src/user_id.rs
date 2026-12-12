@@ -12,11 +12,6 @@ pub fn validate(s: &str) -> Result<(), Error> {
 ///
 /// Returns an `Err` for invalid user ID localparts, `Ok(false)` for historical user ID localparts
 /// and `Ok(true)` for fully conforming user ID localparts.
-///
-/// With the `compat` feature enabled, this will also return `Ok(false)` for invalid user ID
-/// localparts. User IDs that don't even meet the historical user ID restrictions exist in the wild
-/// due to Synapse allowing them over federation. This will likely be fixed in an upcoming room
-/// version; see [MSC2828](https://github.com/matrix-org/matrix-spec-proposals/pull/2828).
 pub fn localpart_is_fully_conforming(localpart: &str) -> Result<bool, Error> {
     // See https://spec.matrix.org/latest/appendices/#user-identifiers
     let is_fully_conforming = !localpart.is_empty()
@@ -25,23 +20,26 @@ pub fn localpart_is_fully_conforming(localpart: &str) -> Result<bool, Error> {
         );
 
     if !is_fully_conforming {
-        // If it's not fully conforming, check if it contains characters that are also disallowed
-        // for historical user IDs, or is empty. If that's the case, return an error.
-        // See https://spec.matrix.org/latest/appendices/#historical-user-ids
-        // #[cfg(not(feature = "compat-user-id"))]
-        // let is_invalid = localpart.is_empty() || localpart.bytes().any(|b| b < 0x21 || b == b':'
-        // || b > 0x7E);
-
-        // In compat mode, allow anything except `:` to match Synapse. The `:` check is only needed
-        // because this function can be called through `UserId::parse_with_servername`, otherwise
-        // it would be impossible for the input to contain a `:`.
-        // #[cfg(feature = "compat-user-id")]
-        let is_invalid = localpart.as_bytes().contains(&b':');
-
-        if is_invalid {
-            return Err(Error::InvalidCharacters);
-        }
+        crate::localpart_is_backwards_compatible(localpart)?;
     }
-
     Ok(is_fully_conforming)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn historical_and_strict_checks_share_the_same_floor() {
+        for invalid in ["a:b", "a\0b"] {
+            assert_eq!(
+                localpart_is_fully_conforming(invalid),
+                Err(Error::InvalidCharacters)
+            );
+        }
+        assert_eq!(validate("@a\0b:example.org"), Err(Error::InvalidCharacters));
+        assert_eq!(localpart_is_fully_conforming("carl"), Ok(true));
+        assert_eq!(localpart_is_fully_conforming("τ"), Ok(false));
+        assert_eq!(validate("@τ:example.org"), Ok(()));
+    }
 }
