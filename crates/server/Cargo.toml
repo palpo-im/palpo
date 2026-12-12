@@ -97,7 +97,6 @@ mime-infer = { workspace = true }
 palpo-core = { workspace = true, features = [
     "markdown",
     "html",
-    "html-matrix",
     "unstable-exhaustive-types",
     "unstable-extensible-events",
     "unstable-msc1767",
@@ -107,15 +106,12 @@ palpo-core = { workspace = true, features = [
     "unstable-msc2747",
     "unstable-msc2867",
     "unstable-msc2870",
-    "unstable-msc2965",
     "unstable-msc2967",
-    "unstable-msc3061",
     "unstable-msc3202",
     "unstable-msc3230",
     "unstable-msc3245",
     "unstable-msc3245-v1-compat",
     "unstable-msc3246",
-    "unstable-msc3266",
     "unstable-msc3381",
     "unstable-msc3401",
     "unstable-msc3488",
@@ -160,7 +156,6 @@ palpo-core = { workspace = true, features = [
     "unstable-msc4359",
     "unstable-msc4383",
     "unstable-msc4536",
-    "unstable-pdu",
     "unstable-unspecified",
 ] }
 palpo-data = { workspace = true }
