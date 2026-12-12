@@ -384,7 +384,7 @@ where
     }
 
     let creators = room_create_event.creators()?;
-    let current_room_power_levels_event = fetch_state.room_power_levels_event().await;
+    let current_room_power_levels_event = fetch_state.room_power_levels_event().await?;
 
     let sender_power_level =
         current_room_power_levels_event.user_power_level(sender, &creators, auth_rules)?;
@@ -758,14 +758,16 @@ trait FetchStateExt<E: Event> {
         user_id: &UserId,
     ) -> impl Future<Output = StateResult<MembershipState>>;
 
-    fn room_power_levels_event(&self) -> impl Future<Output = Option<RoomPowerLevelsEvent<E>>>;
+    fn room_power_levels_event(
+        &self,
+    ) -> impl Future<Output = StateResult<Option<RoomPowerLevelsEvent<E>>>>;
 
     fn join_rule(&self) -> impl Future<Output = StateResult<JoinRuleKind>>;
 
     fn room_third_party_invite_event(
         &self,
         token: &str,
-    ) -> impl Future<Output = Option<RoomThirdPartyInviteEvent<E>>>;
+    ) -> impl Future<Output = StateResult<Option<RoomThirdPartyInviteEvent<E>>>>;
 }
 
 impl<Pdu, F, Fut> FetchStateExt<Pdu> for F
@@ -779,18 +781,22 @@ where
     }
 
     async fn user_membership(&self, user_id: &UserId) -> StateResult<MembershipState> {
-        self(StateEventType::RoomMember, user_id.as_str().into())
-            .await
-            .map(RoomMemberEvent::new)
-            .ok()
-            .membership()
+        match self(StateEventType::RoomMember, user_id.as_str().into()).await {
+            Ok(event) => RoomMemberEvent::new(event).membership(),
+            // Distinguish an unloadable PDU referenced by the state snapshot from
+            // genuine absence of a membership state key; treating a missing PDU as
+            // `leave` can turn a transient fetch/storage gap into permanent `Forbidden`.
+            Err(err @ StateError::NotFound(_)) => Err(err),
+            Err(_) => None::<RoomMemberEvent<Pdu>>.membership(),
+        }
     }
 
-    async fn room_power_levels_event(&self) -> Option<RoomPowerLevelsEvent<Pdu>> {
-        self(StateEventType::RoomPowerLevels, "".into())
-            .await
-            .ok()
-            .map(RoomPowerLevelsEvent::new)
+    async fn room_power_levels_event(&self) -> StateResult<Option<RoomPowerLevelsEvent<Pdu>>> {
+        match self(StateEventType::RoomPowerLevels, "".into()).await {
+            Ok(event) => Ok(Some(RoomPowerLevelsEvent::new(event))),
+            Err(err @ StateError::NotFound(_)) => Err(err),
+            Err(_) => Ok(None),
+        }
     }
 
     async fn join_rule(&self) -> StateResult<JoinRuleKind> {
@@ -803,10 +809,159 @@ where
     async fn room_third_party_invite_event(
         &self,
         token: &str,
-    ) -> Option<RoomThirdPartyInviteEvent<Pdu>> {
-        self(StateEventType::RoomThirdPartyInvite, token.into())
-            .await
-            .ok()
-            .map(RoomThirdPartyInviteEvent::new)
+    ) -> StateResult<Option<RoomThirdPartyInviteEvent<Pdu>>> {
+        match self(StateEventType::RoomThirdPartyInvite, token.into()).await {
+            Ok(event) => Ok(Some(RoomThirdPartyInviteEvent::new(event))),
+            Err(err @ StateError::NotFound(_)) => Err(err),
+            Err(_) => Ok(None),
+        }
+    }
+}
+
+#[cfg(test)]
+mod missing_state_pdu_tests {
+    use super::*;
+    use crate::room_version_rules::RoomVersionRules;
+    use crate::{OwnedRoomId, RoomId, UnixMillis};
+
+    #[derive(Clone, Debug)]
+    struct TestEvent {
+        event_id: OwnedEventId,
+        room_id: OwnedRoomId,
+        sender: OwnedUserId,
+        event_type: TimelineEventType,
+        state_key: Option<String>,
+        content: Box<RawJsonValue>,
+        prev_events: Vec<OwnedEventId>,
+        auth_events: Vec<OwnedEventId>,
+    }
+
+    impl Event for TestEvent {
+        type Id = OwnedEventId;
+        fn event_id(&self) -> &Self::Id {
+            &self.event_id
+        }
+        fn room_id(&self) -> &RoomId {
+            &self.room_id
+        }
+        fn sender(&self) -> &UserId {
+            &self.sender
+        }
+        fn event_type(&self) -> &TimelineEventType {
+            &self.event_type
+        }
+        fn content(&self) -> &RawJsonValue {
+            &self.content
+        }
+        fn origin_server_ts(&self) -> UnixMillis {
+            UnixMillis(1000)
+        }
+        fn state_key(&self) -> Option<&str> {
+            self.state_key.as_deref()
+        }
+        fn prev_events(&self) -> &[Self::Id] {
+            &self.prev_events
+        }
+        fn auth_events(&self) -> &[Self::Id] {
+            &self.auth_events
+        }
+        fn redacts(&self) -> Option<&Self::Id> {
+            None
+        }
+        fn rejected(&self) -> bool {
+            false
+        }
+    }
+
+    fn make_event(
+        id: &str,
+        sender: &str,
+        ty: TimelineEventType,
+        state_key: Option<&str>,
+        content: serde_json::Value,
+    ) -> TestEvent {
+        TestEvent {
+            event_id: id.try_into().unwrap(),
+            room_id: "!room:example.org".try_into().unwrap(),
+            sender: sender.try_into().unwrap(),
+            event_type: ty,
+            state_key: state_key.map(ToOwned::to_owned),
+            content: serde_json::value::to_raw_value(&content).unwrap(),
+            prev_events: vec!["$prev".try_into().unwrap()],
+            auth_events: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_member_pdu_does_not_become_forbidden_leave() {
+        let create = make_event(
+            "$create",
+            "@admin:example.org",
+            TimelineEventType::RoomCreate,
+            Some(""),
+            serde_json::json!({"room_version": "11"}),
+        );
+        let join_rules = make_event(
+            "$join_rules",
+            "@admin:example.org",
+            TimelineEventType::RoomJoinRules,
+            Some(""),
+            serde_json::json!({"join_rule": "invite"}),
+        );
+        let join = make_event(
+            "$player_join",
+            "@player:example.org",
+            TimelineEventType::RoomMember,
+            Some("@player:example.org"),
+            serde_json::json!({"membership": "join"}),
+        );
+
+        let err = check_state_dependent_auth_rules(
+            &RoomVersionRules::V11.authorization,
+            &join,
+            &|ty, key| {
+                let create = create.clone();
+                let join_rules = join_rules.clone();
+                async move {
+                    match (ty, key.as_str()) {
+                        (StateEventType::RoomCreate, "") => Ok(create),
+                        (StateEventType::RoomJoinRules, "") => Ok(join_rules),
+                        (StateEventType::RoomMember, "@player:example.org") => {
+                            Err(StateError::NotFound("$player_join".try_into().unwrap()))
+                        }
+                        _ => Err(StateError::other("absent")),
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, StateError::NotFound(_)),
+            "unloadable member PDU must return NotFound, not Forbidden: {err:?}"
+        );
+
+        // Genuine absence in an invite-only room must still return Forbidden.
+        let forbidden = check_state_dependent_auth_rules(
+            &RoomVersionRules::V11.authorization,
+            &join,
+            &|ty, key| {
+                let create = create.clone();
+                let join_rules = join_rules.clone();
+                async move {
+                    match (ty, key.as_str()) {
+                        (StateEventType::RoomCreate, "") => Ok(create),
+                        (StateEventType::RoomJoinRules, "") => Ok(join_rules),
+                        _ => Err(StateError::other("absent")),
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(forbidden, StateError::Forbidden(_)),
+            "absent membership in invite-only room must stay Forbidden: {forbidden:?}"
+        );
     }
 }

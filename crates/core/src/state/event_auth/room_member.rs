@@ -207,7 +207,7 @@ where
             ));
         }
 
-        let room_power_levels_event = fetch_state.room_power_levels_event().await;
+        let room_power_levels_event = fetch_state.room_power_levels_event().await?;
 
         let authorized_via_user_power_level =
             room_power_levels_event.user_power_level(&authorized_via_user, &creators, rules)?;
@@ -290,7 +290,7 @@ where
     }
 
     let creators = room_create_event.creators()?;
-    let room_power_levels_event = fetch_state.room_power_levels_event().await;
+    let room_power_levels_event = fetch_state.room_power_levels_event().await?;
 
     let sender_power_level =
         room_power_levels_event.user_power_level(room_member_event.sender(), &creators, rules)?;
@@ -346,7 +346,7 @@ where
     // state_key matching token, reject.
     let Some(room_third_party_invite_event) = fetch_state
         .room_third_party_invite_event(third_party_invite_token)
-        .await
+        .await?
     else {
         return Err(StateError::other(
             "no `m.room.third_party_invite` in room state matches the token",
@@ -461,7 +461,7 @@ where
     }
 
     let creators = room_create_event.creators()?;
-    let room_power_levels_event = fetch_state.room_power_levels_event().await;
+    let room_power_levels_event = fetch_state.room_power_levels_event().await?;
 
     let current_target_user_membership = fetch_state.user_membership(target_user).await?;
     let sender_power_level =
@@ -521,7 +521,7 @@ where
     }
 
     let creators = room_create_event.creators()?;
-    let room_power_levels_event = fetch_state.room_power_levels_event().await;
+    let room_power_levels_event = fetch_state.room_power_levels_event().await?;
 
     let sender_power_level =
         room_power_levels_event.user_power_level(room_member_event.sender(), &creators, rules)?;
