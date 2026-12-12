@@ -109,9 +109,9 @@ fn subscribe_wakeup() -> tokio::sync::watch::Receiver<WakeupState> {
 
 fn listener_database_url() -> Option<String> {
     if let Some(conf) = crate::config::CONFIG.get() {
-        let db_conf = conf.db.clone().into_data_db_config();
+        let db_conf = &conf.db;
         if !db_conf.url.is_empty()
-            && let Ok(url) = crate::data::connection_url(&db_conf, &db_conf.url)
+            && let Ok(url) = crate::data::connection_url(db_conf, &db_conf.url)
         {
             return Some(url);
         }
@@ -122,11 +122,9 @@ fn listener_database_url() -> Option<String> {
         let db_conf = crate::data::DbConfig {
             url: url.clone(),
             pool_size: 2,
-            coordination_pool_size: None,
-            tcp_timeout: 10_000,
             connection_timeout: 5_000,
             statement_timeout: 5_000,
-            enforce_tls: false,
+            ..Default::default()
         };
         if let Ok(parsed) = crate::data::connection_url(&db_conf, &url) {
             return Some(parsed);

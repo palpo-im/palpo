@@ -36,7 +36,6 @@ pub type DataResult<T> = Result<T, DataError>;
 
 pub static DIESEL_POOL: OnceLock<DieselPool> = OnceLock::new();
 pub static COORDINATION_POOL: OnceLock<DieselPool> = OnceLock::new();
-pub static REPLICA_POOL: OnceLock<Option<DieselPool>> = OnceLock::new();
 static INIT_LOCK: Mutex<()> = Mutex::new(());
 
 pub const MIGRATIONS: EmbeddedMigrations = embed_migrations!();

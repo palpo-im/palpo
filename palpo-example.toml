@@ -795,50 +795,23 @@
 
 # [db]
 
-# Settings for the primary database. default reade env var PALPO_DB_URL.
-#
-# url =
+# PostgreSQL URL. PALPO_DB_URL supplies a fallback when the file omits it.
+# url = ""
 
-# Maximum number of long-lived PostgreSQL connections used by this process.
-# The budget includes both ordinary queries and database-backed coordination;
-# it must be at least 2.
-#
-# pool_size =
+# Maximum connections across both pools. Must be at least two.
+# pool_size = 24
 
-# Connections carved out of `pool_size` for operations which hold a database-backed
-# coordination lock (currently building and publishing a locally authored room
-# event) while ordinary queries keep using the remaining connections. This caps how
-# many locally authored events the process can publish concurrently, so raise it
-# together with `pool_size` on a write-heavy deployment.
-#
-# Leave unset to derive it from `pool_size` as `pool_size / 4`, clamped to 1..=16.
-# When set it must be at least 1 and smaller than `pool_size`.
-#
-# coordination_pool_size =
+# Reserved coordination connections. Leave unset for pool_size / 4, clamped
+# to 1..=16. An explicit budget must be positive and smaller than pool_size.
+# coordination_pool_size = 6
 
-# Number of seconds to wait for unacknowledged TCP packets before treating the connection as
-# broken. This value will determine how long crates.io stays unavailable in case of full
-# packet loss between the application and the database: setting it too high will result in an
-# unnecessarily long outage (before the unhealthy database logic kicks in), while setting it
-# too low might result in healthy connections being dropped.
-#
-# tcp_timeout =
+# TCP user, pool checkout and statement timeouts in milliseconds.
+# tcp_timeout = 10000
+# connection_timeout = 30000
+# statement_timeout = 30000
 
-# Time to wait for a connection to become available from the connection
-# pool before returning an error.
-# Time to wait for a connection to become available from the connection
-# pool before returning an error.
-#
-# connection_timeout =
-
-# Time to wait for a query response before canceling the query and
-# returning an error.
-#
-# statement_timeout =
-
-# Whether to enforce that all the database connections are encrypted with TLS.
-#
-# enforce_tls =
+# Require TLS for both pools.
+# enforce_tls = false
 
 # [delayed_events]
 
