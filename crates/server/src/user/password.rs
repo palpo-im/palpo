@@ -3,16 +3,7 @@ use crate::core::identifiers::*;
 use crate::{AppResult, MatrixError, data};
 
 pub fn ensure_account_usable(user: &DbUser) -> AppResult<()> {
-    if user.deactivated_at.is_some() {
-        return Err(MatrixError::user_deactivated("the user has been deactivated").into());
-    }
-    if user.locked_at.is_some() {
-        return Err(MatrixError::user_locked("the user has been locked").into());
-    }
-    if user.suspended_at.is_some() {
-        return Err(MatrixError::user_suspended("the user has been suspended").into());
-    }
-    Ok(())
+    user.ensure_account_usable().map_err(Into::into)
 }
 
 pub async fn verify_password(user: &DbUser, password: &str) -> AppResult<()> {

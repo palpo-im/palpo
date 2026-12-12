@@ -42,7 +42,7 @@ use crate::core::client::dehydrated_device::DehydratedDeviceData;
 use crate::core::events::AnyStrippedStateEvent;
 use crate::core::identifiers::*;
 use crate::core::serde::{JsonValue, RawJson};
-use crate::core::{OwnedMxcUri, UnixMillis};
+use crate::core::{MatrixError, OwnedMxcUri, UnixMillis};
 use crate::schema::*;
 use crate::{DataError, DataResult, connect};
 
@@ -86,6 +86,21 @@ pub struct NewDbUser {
 }
 
 impl DbUser {
+    pub fn ensure_account_usable(&self) -> Result<(), MatrixError> {
+        if self.is_deactivated() {
+            return Err(MatrixError::user_deactivated(
+                "the user has been deactivated",
+            ));
+        }
+        if self.is_locked() {
+            return Err(MatrixError::user_locked("the user has been locked"));
+        }
+        if self.is_suspended() {
+            return Err(MatrixError::user_suspended("the user has been suspended"));
+        }
+        Ok(())
+    }
+
     pub fn is_deactivated(&self) -> bool {
         self.deactivated_at.is_some()
     }
