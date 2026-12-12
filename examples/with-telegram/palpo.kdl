@@ -10,7 +10,12 @@ appservice_registration_dir "appservices"
 
 // The local address that the server listens on.
 listeners {
-    - address="0.0.0.0:6006"
+    - address="0.0.0.0:8008"
+}
+
+storage {
+    backend "fs"
+    root "/var/palpo/space"
 }
 
 logger {

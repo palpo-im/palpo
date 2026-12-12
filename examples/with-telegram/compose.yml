@@ -4,7 +4,7 @@ services:
     image: postgres:18
     restart: always
     volumes:
-      - ./data/pgsql:/var/lib/postgresql/data
+      - ./data/pgsql:/var/lib/postgresql
     environment:
       POSTGRES_PASSWORD: ${PALPO_POSTGRES_PASSWORD:?set PALPO_POSTGRES_PASSWORD in examples/with-telegram/.env}
       POSTGRES_USER: postgres
@@ -23,14 +23,14 @@ services:
       dockerfile: build/docker/Dockerfile.palpo
     restart: unless-stopped
     volumes:
-      - ./palpo.toml:/var/palpo/palpo.toml
-      - ./appservices:/var/palpo/appservices
-      - ./data/palpo:/var/palpo/media
+      - ./palpo.toml:/var/palpo/palpo.toml:ro
+      - ./appservices:/var/palpo/appservices:ro
+      - palpo-space:/var/palpo/space
     depends_on:
       postgres:
         condition: service_healthy
     ports:
-      - 6006:6006
+      - "127.0.0.1:6006:8008"
     environment:
       PALPO_CONFIG: /var/palpo/palpo.toml
       PALPO_DB__URL: postgres://postgres:${PALPO_POSTGRES_PASSWORD:?set PALPO_POSTGRES_PASSWORD in examples/with-telegram/.env}@postgres:5432/palpo_local
@@ -44,11 +44,15 @@ services:
     volumes:
       - ./data/mautrix-telegram:/data
     depends_on:
-      - palpo
+      palpo:
+        condition: service_healthy
     ports:
       - 29317:29317
     networks:
       - internal
+
+volumes:
+  palpo-space:
 
 networks:
   internal:

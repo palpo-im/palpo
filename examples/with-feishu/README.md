@@ -15,22 +15,17 @@ This example shows how to run [matrix-bridge-feishu](https://github.com/palpo-im
 ## Prerequisites
 
 - Docker and Docker Compose
-- A running PostgreSQL instance (or use the commented-out one in `compose.yml`)
+- A running PostgreSQL instance with a dedicated database for Palpo
 - A Feishu custom app (Bot capability enabled)
 - Palpo built and ready to run
 
 ## Setup Steps
 
-### 1. Generate Matrix appservice tokens
+### 1. Prepare the example
 
-Replace the placeholder tokens in `appservices/feishu-registration.yaml` and `data/config.yaml`:
-
-```bash
-openssl rand -hex 32  # as_token
-openssl rand -hex 32  # hs_token
-```
-
-Both files must use the same token values.
+Follow the [shared bridge setup](../README.md) to create `data/config.yaml`,
+configure the database and set matching registration tokens. Run the following
+steps from `examples/with-feishu`.
 
 ### 2. Create and configure a Feishu app
 
@@ -88,10 +83,10 @@ The bridge exposes:
 
 ### 5. Start Palpo
 
-From the project root:
+From the same example directory:
 
 ```bash
-cargo run
+cargo run -p palpo --bin palpo -- -c palpo.toml
 ```
 
 Palpo will auto-load the registration from `appservices/feishu-registration.yaml`.

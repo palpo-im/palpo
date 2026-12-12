@@ -125,13 +125,17 @@ nano palpo.toml
 
 ### Docker Deployment
 
+For proxy setups and media migration, read the [Compose guide](deploy/docker/README.md) before replacing an existing container.
+
 ```bash
 # Pull the image
 docker pull ghcr.io/palpo-im/palpo:latest
 
 # Run with docker-compose
 cd deploy/docker
-docker-compose up -d
+test -e .env || cp .env.example .env
+# Set PALPO_POSTGRES_PASSWORD in .env and configure your domain in palpo.toml
+docker compose up -d
 ```
 
 See [installation](https://palpo.im/guide/installation/) for detailed deployment instructions.

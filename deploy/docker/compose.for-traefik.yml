@@ -1,19 +1,16 @@
+# For an existing Traefik instance on the external traefik network.
 services:
   palpo:
-    image: ghcr.io/palpo-im/palpo:latest
-    restart: unless-stopped
     networks:
       - traefik
-    environment:
-      PALPO_CONFIG: '/var/palpo/palpo.toml'
-    volumes:
-      - $PWD/palpo.toml:/var/palpo/palpo.toml
-      - $PWD/data/media:/var/palpo/media
-volumes:
-  db:
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: traefik
+      traefik.http.routers.palpo.rule: "Host(`${PALPO_HOST:?set PALPO_HOST}`)"
+      traefik.http.routers.palpo.tls: "true"
+      traefik.http.routers.palpo.tls.certresolver: letsencrypt
+      traefik.http.services.palpo.loadbalancer.server.port: "8008"
 
 networks:
-  # 这是 Traefik 监听的网络，如果您的网络有不同的名称，
-  # 不要忘记在此处和 compose.override.yml 中更改它
   traefik:
     external: true

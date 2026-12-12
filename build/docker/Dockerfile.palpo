@@ -10,7 +10,7 @@ COPY crates crates
 RUN --mount=type=cache,target=/work/target/ \
     --mount=type=cache,target=/usr/local/cargo/git/db \
     --mount=type=cache,target=/usr/local/cargo/registry/ \
-    cargo build --locked --release && mv ./target/release/palpo .
+    cargo build --locked --release -p palpo --bin palpo && mv ./target/release/palpo .
 
 FROM debian:bookworm-slim
 
@@ -21,7 +21,7 @@ COPY --from=builder /work/palpo /var/palpo/palpo
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl libpq5 && \
-    mkdir -p /var/palpo/media /var/palpo/certs /var/palpo/acme && \
+    mkdir -p /var/palpo/space /var/palpo/certs /var/palpo/acme && \
     rm -rf /var/lib/apt/lists/* /var/cache/debconf/*
 
 # Create non-root user

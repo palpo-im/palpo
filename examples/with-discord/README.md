@@ -5,25 +5,17 @@ This example shows how to run [matrix-bridge-discord](https://github.com/palpo-i
 ## Prerequisites
 
 - Docker and Docker Compose
-- A running PostgreSQL instance (or use the commented-out one in `compose.yml`)
+- A running PostgreSQL instance with a dedicated database for Palpo
 - A Discord bot token (see step 3)
 - Palpo built and ready to run
 
 ## Setup Steps
 
-### 1. Generate tokens
+### 1. Prepare the example
 
-Replace the placeholder tokens in `appservices/discord-registration.yaml` with real ones:
-
-```bash
-# Generate as_token
-openssl rand -hex 32
-
-# Generate hs_token
-openssl rand -hex 32
-```
-
-Update both `appservices/discord-registration.yaml` and `data/config.yaml` with the same tokens.
+Follow the [shared bridge setup](../README.md) to create `data/config.yaml`,
+configure the database and set matching registration tokens. Run the following
+steps from `examples/with-discord`.
 
 ### 2. Create a Discord bot
 
@@ -60,10 +52,10 @@ docker compose up -d
 
 ### 5. Start Palpo
 
-From the project root:
+From the same example directory:
 
 ```bash
-cargo run
+cargo run -p palpo --bin palpo -- -c palpo.toml
 ```
 
 Palpo will auto-load the registration from `appservices/discord-registration.yaml` on startup.
