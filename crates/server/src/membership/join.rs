@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -391,7 +391,12 @@ pub async fn join_room(
     let mut ordered_pdus: Vec<_> = parsed_pdus.into_iter().collect();
     ordered_pdus
         .sort_by_key(|(_, value)| value.get("depth").and_then(|v| v.as_integer()).unwrap_or(0));
+    let mut invalid_metadata = HashSet::new();
     for (event_id, event_value) in ordered_pdus {
+        let display_metadata = matches!(
+            event_value.get("type").and_then(|ty| ty.as_str()),
+            Some("m.room.topic" | "m.room.name" | "m.room.avatar")
+        );
         if let Err(e) = process_join_response_pdu(
             &remote_server,
             &event_id,
@@ -401,11 +406,23 @@ pub async fn join_room(
         )
         .await
         {
-            error!("failed to process incoming events for join: {e}");
+            // Invalid display metadata is not a dependency of the join.
+            // Drop it before the batch read, never fall back to a cached copy.
+            if display_metadata
+                && !parsed_join_pdu.auth_events.contains(&event_id)
+                && !parsed_join_pdu.prev_events.contains(&event_id)
+                && matches!(&e, AppError::Matrix(err) if err.kind == crate::core::error::ErrorKind::InvalidParam)
+            {
+                warn!("discarding invalid send_join metadata {event_id}: {e}");
+                invalid_metadata.insert(event_id);
+            } else {
+                return Err(e);
+            }
         }
     }
 
     info!("collecting validated send_join response room_state");
+    state_event_ids.retain(|id| !invalid_metadata.contains(id));
     let pdus = timeline::get_pdus(&state_event_ids).await?;
     if pdus.len() != state_event_ids.len() {
         return Err(AppError::internal("missing send_join state event"));
