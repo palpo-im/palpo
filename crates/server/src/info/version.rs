@@ -9,9 +9,6 @@ use std::sync::OnceLock;
 
 static BRANDING: &str = "Palpo";
 static SEMANTIC: &str = env!("CARGO_PKG_VERSION");
-crate::macros::git_commit! {}
-crate::macros::git_semantic! {}
-
 static VERSION: OnceLock<String> = OnceLock::new();
 static USER_AGENT: OnceLock<String> = OnceLock::new();
 
@@ -23,36 +20,34 @@ pub fn name() -> &'static str {
 
 #[inline]
 pub fn version() -> &'static str {
-    VERSION.get_or_init(|| {
-        option_env!("PALPO_VERSION_EXTRA").map_or_else(detailed, |extra| {
-            extra
-                .is_empty()
-                .then(detailed)
-                .unwrap_or_else(|| format!("{} ({extra})", detailed()))
-        })
-    })
+    VERSION.get_or_init(|| format_version(SEMANTIC, option_env!("PALPO_VERSION_EXTRA")))
+}
+
+fn format_version(version: &str, extra: Option<&str>) -> String {
+    match extra {
+        Some(extra) if !extra.is_empty() => format!("{version} ({extra})"),
+        _ => version.to_owned(),
+    }
 }
 
 #[inline]
 pub fn user_agent() -> &'static str {
-    USER_AGENT.get_or_init(|| format!("{}/{}", name(), semantic()))
-}
-fn detailed() -> String {
-    let tag_dirty = semantic()
-        .rsplit_once('-')
-        .is_some_and(|(_, s)| !s.is_empty());
-
-    if !GIT_COMMIT.is_empty() && tag_dirty {
-        format!("{} ({})", semantic(), GIT_COMMIT)
-    } else {
-        semantic().to_owned()
-    }
+    USER_AGENT.get_or_init(|| format!("{BRANDING}/{SEMANTIC}"))
 }
 
-fn semantic() -> &'static str {
-    if !GIT_SEMANTIC.is_empty() {
-        GIT_SEMANTIC
-    } else {
-        SEMANTIC
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn package_version_is_independent_of_git_history() {
+        for extra in [None, Some("")] {
+            assert_eq!(format_version("1.2.3-rc1", extra), "1.2.3-rc1");
+        }
+        assert_eq!(
+            format_version("1.2.3-rc1", Some("abcd")),
+            "1.2.3-rc1 (abcd)"
+        );
+        assert_eq!(user_agent(), concat!("Palpo/", env!("CARGO_PKG_VERSION")));
     }
 }
