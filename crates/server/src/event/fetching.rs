@@ -414,8 +414,8 @@ pub(super) async fn process_state_response(
     }
 
     let ids: Vec<_> = candidates.keys().cloned().collect();
-    // Pending outliers may have acquired their missing predecessors since
-    // the last attempt. Retry those, but never overwrite a permanent rejection.
+    // Recheck pending outliers and pre-join membership outliers even when
+    // only their signatures were checked. Never overwrite a permanent rejection.
     let seen: HashSet<_> = events::table
         .filter(events::room_id.eq(room_id))
         .filter(events::id.eq_any(&ids))
@@ -423,7 +423,9 @@ pub(super) async fn process_state_response(
             events::is_rejected
                 .eq(true)
                 .or(events::is_outlier.eq(false))
-                .or(events::soft_failed.eq(false)),
+                .or(events::soft_failed
+                    .eq(false)
+                    .and(events::ty.ne("m.room.member"))),
         )
         .select(events::id)
         .load::<OwnedEventId>(&mut crate::data::db())

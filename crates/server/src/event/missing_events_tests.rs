@@ -692,6 +692,44 @@ async fn recovery_cases() {
         );
     }
 
+    // A signed pre-join membership outlier has no room-auth verdict yet.
+    // Replaying its ID cannot legitimize a v11 membership lacking create.
+    let mut provisional = original.clone();
+    provisional.insert("type".into(), "m.room.member".to_owned().into());
+    provisional.insert(
+        "state_key".into(),
+        "@alice:missing.example".to_owned().into(),
+    );
+    provisional.insert(
+        "content".into(),
+        crate::core::serde::to_canonical_value(json!({"membership":"join"})).unwrap(),
+    );
+    provisional.insert(
+        "auth_events".into(),
+        crate::core::serde::to_canonical_value(json!([])).unwrap(),
+    );
+    crate::server_key::hash_and_sign_event(&mut provisional, &RoomVersionId::V11).unwrap();
+    let id = crate::event::gen_event_id(&provisional, &RoomVersionId::V11).unwrap();
+    let mut cached = provisional.clone();
+    cached.insert("event_id".into(), id.to_string().into());
+    let mut member = outlier(
+        PduEvent::from_json_value(&room_id, &id, serde_json::to_value(&cached).unwrap()).unwrap(),
+    );
+    member.soft_failed = false;
+    member.json_data = cached;
+    member.save_to_database(false).await.unwrap();
+    assert!(
+        crate::event::handler::process_join_response_pdu(
+            REMOTE.try_into().unwrap(),
+            &id,
+            &room_id,
+            &RoomVersionId::V11,
+            provisional,
+        )
+        .await
+        .is_err()
+    );
+
     // With the sentinel transport denied, those paths retain a recoverable
     // outlier instead of returning the new live 503 or permanently rejecting it.
     let backfill = child(

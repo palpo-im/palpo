@@ -133,7 +133,10 @@ impl OutlierPdu {
     /// Snapshot recovery may authorize a pending outlier, but must never
     /// replace a local redaction or turn a timeline event back into an outlier.
     pub(super) async fn save_for_snapshot(self) -> AppResult<()> {
-        self.persist(true, true).await?;
+        let (checked, ..) = self.persist(true, true).await?;
+        if checked.rejected() || checked.soft_failed {
+            return Err(AppError::internal("unauthorized snapshot event"));
+        }
         Ok(())
     }
 

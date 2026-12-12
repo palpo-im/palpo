@@ -54,26 +54,35 @@ pub(crate) async fn process_incoming_pdu(
     .await
 }
 
-// A retry may only reuse a body and authorization verdict from this room.
-// None means the normal first-import path must verify and store the event.
-async fn cached_join_pending(room_id: &RoomId, event_id: &EventId) -> AppResult<Option<bool>> {
+enum JoinCache {
+    Missing,
+    Accepted,
+    Recheck,
+}
+
+// Non-participating servers retain signed member outliers before checking
+// room authorization. Even a clear soft_failed flag is provisional there.
+async fn join_cache(room_id: &RoomId, event_id: &EventId) -> AppResult<JoinCache> {
     let cached = events::table
         .inner_join(event_datas::table.on(event_datas::event_id.eq(events::id)))
         .filter(events::id.eq(event_id))
         .filter(events::room_id.eq(room_id))
         .filter(event_datas::room_id.eq(room_id))
         .select((
-            events::is_rejected,
-            events::rejection_reason.is_not_null(),
+            events::is_rejected.or(events::rejection_reason.is_not_null()),
             events::soft_failed,
+            events::is_outlier,
+            events::ty.eq("m.room.member"),
         ))
-        .first::<(bool, bool, bool)>(&mut crate::data::db())
+        .first::<(bool, bool, bool, bool)>(&mut crate::data::db())
         .await
         .optional()?;
     match cached {
-        Some((false, false, pending)) => Ok(Some(pending)),
-        Some(_) => Err(AppError::internal("rejected send_join event")),
-        None => Ok(None),
+        None => Ok(JoinCache::Missing),
+        Some((true, ..)) => Err(AppError::internal("rejected send_join event")),
+        Some((false, pending, true, member)) if pending || member => Ok(JoinCache::Recheck),
+        Some((false, true, ..)) => Err(AppError::internal("soft-failed timeline event")),
+        Some(_) => Ok(JoinCache::Accepted),
     }
 }
 
@@ -140,6 +149,17 @@ async fn process_incoming_pdu_inner(
     // 1.3.1 Check room ACL on origin field/server
     handler::acl_check(remote_server, room_id).await?;
 
+    // A current sender ACL cannot retroactively invalidate accepted history.
+    // The participating server itself is always checked above.
+    let cached = if joining {
+        join_cache(room_id, event_id).await?
+    } else {
+        JoinCache::Missing
+    };
+    if matches!(cached, JoinCache::Accepted) {
+        return Ok(());
+    }
+
     // 1.3.2 Check room ACL on sender's server name
     let sender: OwnedUserId = serde_json::from_value(
         value
@@ -153,29 +173,32 @@ async fn process_incoming_pdu_inner(
     if sender.server_name().ne(remote_server) {
         handler::acl_check(sender.server_name(), room_id).await?;
     }
-    if joining {
-        if let Some(pending) = cached_join_pending(room_id, event_id).await? {
-            if pending {
-                // A repeated join may return a signed redaction or the original.
-                // Recheck auth without replacing the locally stored body.
-                process_to_outlier_pdu_for_state(
-                    remote_server,
-                    event_id,
-                    room_id,
-                    room_version_id,
-                    value,
-                )
-                .await?
-                .ok_or_else(|| AppError::internal("unverified send_join retry"))?
-                .save_for_snapshot()
-                .await?;
-                if cached_join_pending(room_id, event_id).await? != Some(false) {
-                    return Err(AppError::internal("unresolved send_join retry"));
-                }
-            }
-            return Ok(());
+    if matches!(cached, JoinCache::Recheck) {
+        let retry = process_to_outlier_pdu_for_state(
+            remote_server,
+            event_id,
+            room_id,
+            room_version_id,
+            value,
+        )
+        .await?
+        .ok_or_else(|| AppError::internal("unverified send_join retry"))?;
+        retry.save_for_snapshot().await?;
+        // The persisted verdict may differ from the local check after a race.
+        if !diesel_exists!(
+            events::table
+                .filter(events::id.eq(event_id))
+                .filter(events::room_id.eq(room_id))
+                .filter(events::soft_failed.eq(false))
+                .filter(events::is_rejected.eq(false))
+                .filter(events::rejection_reason.is_null()),
+            &mut crate::data::db()
+        )? {
+            return Err(AppError::internal("unresolved send_join retry"));
         }
-    } else if timeline::get_non_outlier_pdu(event_id).await?.is_some() {
+        return Ok(());
+    }
+    if !joining && timeline::get_non_outlier_pdu(event_id).await?.is_some() {
         return Ok(());
     }
 
