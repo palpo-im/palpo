@@ -205,26 +205,29 @@ pub async fn create_device(
     initial_device_display_name: Option<String>,
     last_seen_ip: Option<String>,
 ) -> DataResult<DbUserDevice> {
-    let device = diesel::insert_into(user_devices::table)
-        .values(new_device_metadata(
-            user_id,
-            device_id,
-            initial_device_display_name,
-            last_seen_ip,
-        ))
-        .get_result(&mut crate::db())
-        .await?;
-
-    diesel::insert_into(user_access_tokens::table)
-        .values(NewDbAccessToken::new(
-            user_id.to_owned(),
-            device_id.to_owned(),
-            token.to_owned(),
-            None,
-        ))
-        .execute(&mut crate::db())
-        .await?;
-    Ok(device)
+    connect()
+        .transaction::<_, DataError, _>(async |conn| {
+            let device = diesel::insert_into(user_devices::table)
+                .values(new_device_metadata(
+                    user_id,
+                    device_id,
+                    initial_device_display_name,
+                    last_seen_ip,
+                ))
+                .get_result(conn)
+                .await?;
+            diesel::insert_into(user_access_tokens::table)
+                .values(NewDbAccessToken::new(
+                    user_id.to_owned(),
+                    device_id.to_owned(),
+                    token.to_owned(),
+                    None,
+                ))
+                .execute(conn)
+                .await?;
+            Ok(device)
+        })
+        .await
 }
 
 pub async fn get_device(user_id: &UserId, device_id: &DeviceId) -> DataResult<DbUserDevice> {
@@ -536,92 +539,181 @@ pub async fn set_refresh_token(
     expires_at: u64,
     ultimate_session_expires_at: u64,
 ) -> DataResult<i64> {
-    let id = connect()
-        .transaction::<_, horme::Error, _>(async |conn| {
-            diesel::delete(
-                user_refresh_tokens::table
-                    .filter(user_refresh_tokens::user_id.eq(user_id))
-                    .filter(user_refresh_tokens::device_id.eq(device_id)),
+    connect()
+        .transaction::<_, DataError, _>(async |conn| {
+            replace_refresh_token_on(
+                conn,
+                user_id,
+                device_id,
+                token,
+                expires_at,
+                ultimate_session_expires_at,
             )
-            .execute(conn)
-            .await?;
-            diesel::insert_into(user_refresh_tokens::table)
-                .values(NewDbRefreshToken::new(
-                    user_id.to_owned(),
-                    device_id.to_owned(),
-                    token.to_owned(),
-                    expires_at as i64,
-                    ultimate_session_expires_at as i64,
-                ))
-                .returning(user_refresh_tokens::id)
-                .get_result::<i64>(conn)
-                .await
+            .await
         })
-        .await?;
-
-    Ok(id)
+        .await
 }
 
-pub async fn set_access_token(
+async fn replace_refresh_token_on(
+    conn: &mut AsyncPgConnection,
     user_id: &UserId,
     device_id: &DeviceId,
     token: &str,
-    refresh_token_id: Option<i64>,
-) -> DataResult<()> {
-    // Evict before token rotation so a cached old token cannot authenticate
-    // after the row is replaced but before the post-upsert scan runs.
-    super::access_token::invalidate_user(user_id);
-    let new_token = NewDbAccessToken::new(
-        user_id.to_owned(),
-        device_id.to_owned(),
-        token.to_owned(),
-        refresh_token_id,
-    );
-    let hashed_token = new_token.token.clone();
-    diesel::insert_into(user_access_tokens::table)
-        .values(new_token)
-        .on_conflict((user_access_tokens::user_id, user_access_tokens::device_id))
-        .do_update()
-        .set((
-            user_access_tokens::token.eq(hashed_token),
-            user_access_tokens::refresh_token_id.eq(refresh_token_id),
-            user_access_tokens::expires_at.eq(None::<UnixMillis>),
+    expires_at: u64,
+    ultimate_session_expires_at: u64,
+) -> DataResult<i64> {
+    delete_refresh_tokens_on(conn, user_id, device_id).await?;
+    Ok(diesel::insert_into(user_refresh_tokens::table)
+        .values(NewDbRefreshToken::new(
+            user_id.to_owned(),
+            device_id.to_owned(),
+            token.to_owned(),
+            expires_at as i64,
+            ultimate_session_expires_at as i64,
         ))
-        .execute(&mut crate::db())
-        .await?;
-
-    // The upsert replaces any token previously bound to this device, orphaning
-    // that string in the DB. Invalidate by user *after* the write: a precise
-    // read-then-invalidate of the old token would race a concurrent
-    // refresh/login for the same device (both read the same old token, leaving
-    // one of the new tokens cached). Invalidating after the write drops every
-    // stale entry for the user regardless of interleaving.
-    super::access_token::invalidate_user(user_id);
-    Ok(())
+        .returning(user_refresh_tokens::id)
+        .get_result(conn)
+        .await?)
 }
 
-pub async fn delete_access_tokens(user_id: &UserId, device_id: &DeviceId) -> DataResult<()> {
-    // Evict before revoking this device's tokens so a cached token cannot
-    // authenticate after the delete commits but before the post-delete scan runs.
-    super::access_token::invalidate_user(user_id);
-    diesel::delete(
-        user_access_tokens::table
-            .filter(user_access_tokens::user_id.eq(user_id))
-            .filter(user_access_tokens::device_id.eq(device_id)),
-    )
-    .execute(&mut crate::db())
-    .await?;
-    super::access_token::invalidate_user(user_id);
-    Ok(())
+/// Lifetimes are in milliseconds, measured once the login has acquired its locks.
+pub struct LoginRefresh<'a> {
+    pub token: &'a str,
+    pub access_token_ttl: u64,
+    pub refresh_token_ttl: u64,
+    pub session_ttl: u64,
 }
 
-pub async fn delete_refresh_tokens(user_id: &UserId, device_id: &DeviceId) -> DataResult<()> {
+/// Issue a complete local session, preserving the metadata of an existing device.
+/// Returns the access token deadline, or None for a non-refreshable session.
+pub async fn issue_session(
+    user_id: &UserId,
+    device_id: &DeviceId,
+    token: &str,
+    initial_device_display_name: Option<String>,
+    last_seen_ip: Option<String>,
+    refresh: Option<LoginRefresh<'_>>,
+) -> DataResult<Option<UnixMillis>> {
+    use diesel::upsert::excluded;
+
+    let result = connect()
+        .transaction::<_, DataError, _>(async |conn| {
+            // Match refresh rotation: account, device, refresh token, access token.
+            users::table
+                .find(user_id)
+                .for_update()
+                .first::<super::DbUser>(conn)
+                .await
+                .optional()?
+                .ok_or_else(|| MatrixError::forbidden("User not found.", None))?
+                .ensure_account_usable()?;
+            let inserted = diesel::insert_into(user_devices::table)
+                .values(new_device_metadata(
+                    user_id,
+                    device_id,
+                    initial_device_display_name,
+                    last_seen_ip,
+                ))
+                .on_conflict((user_devices::user_id, user_devices::device_id))
+                .do_nothing()
+                .execute(conn)
+                .await?;
+            if inserted == 0 {
+                user_devices::table
+                    .filter(user_devices::user_id.eq(user_id))
+                    .filter(user_devices::device_id.eq(device_id))
+                    .select(user_devices::id)
+                    .for_update()
+                    .first::<i64>(conn)
+                    .await?;
+            }
+
+            super::access_token::invalidate_user(user_id);
+            let (refresh_id, expires_at) = if let Some(refresh) = refresh {
+                let now = UnixMillis::now().get();
+                let limit = now.saturating_add(refresh.session_ttl).min(i64::MAX as u64);
+                let refresh_id = replace_refresh_token_on(
+                    conn,
+                    user_id,
+                    device_id,
+                    refresh.token,
+                    now.saturating_add(refresh.refresh_token_ttl).min(limit),
+                    limit,
+                )
+                .await?;
+                let expiry = UnixMillis(now.saturating_add(refresh.access_token_ttl).min(limit));
+                (Some(refresh_id), Some(expiry))
+            } else {
+                delete_refresh_tokens_on(conn, user_id, device_id).await?;
+                (None, None)
+            };
+            let mut access = NewDbAccessToken::new(
+                user_id.to_owned(),
+                device_id.to_owned(),
+                token.to_owned(),
+                refresh_id,
+            );
+            access.expires_at = expires_at;
+            diesel::insert_into(user_access_tokens::table)
+                .values(access)
+                .on_conflict((user_access_tokens::user_id, user_access_tokens::device_id))
+                .do_update()
+                .set((
+                    user_access_tokens::token.eq(excluded(user_access_tokens::token)),
+                    user_access_tokens::refresh_token_id.eq(refresh_id),
+                    user_access_tokens::expires_at.eq(expires_at),
+                    user_access_tokens::created_at.eq(excluded(user_access_tokens::created_at)),
+                    user_access_tokens::is_used.eq(false),
+                    user_access_tokens::last_validated.eq(None::<UnixMillis>),
+                    user_access_tokens::puppets_user_id.eq(None::<OwnedUserId>),
+                ))
+                .execute(conn)
+                .await?;
+            Ok(expires_at)
+        })
+        .await;
+    // Evict any old credentials cached while the transaction was in progress.
+    super::access_token::invalidate_user(user_id);
+    result
+}
+
+/// Delegated logins retire both local credentials, even for an external-only device.
+pub async fn clear_local_session(user_id: &UserId, device_id: &DeviceId) -> DataResult<()> {
+    let result = connect()
+        .transaction::<_, DataError, _>(async |conn| {
+            users::table
+                .find(user_id)
+                .select(users::id)
+                .for_update()
+                .first::<OwnedUserId>(conn)
+                .await
+                .optional()?;
+            super::access_token::invalidate_user(user_id);
+            diesel::delete(
+                user_access_tokens::table
+                    .filter(user_access_tokens::user_id.eq(user_id))
+                    .filter(user_access_tokens::device_id.eq(device_id)),
+            )
+            .execute(conn)
+            .await?;
+            delete_refresh_tokens_on(conn, user_id, device_id).await
+        })
+        .await;
+    super::access_token::invalidate_user(user_id);
+    result
+}
+
+async fn delete_refresh_tokens_on(
+    conn: &mut AsyncPgConnection,
+    user_id: &UserId,
+    device_id: &DeviceId,
+) -> DataResult<()> {
     diesel::delete(
         user_refresh_tokens::table
             .filter(user_refresh_tokens::user_id.eq(user_id))
             .filter(user_refresh_tokens::device_id.eq(device_id)),
     )
-    .execute(&mut crate::db())
+    .execute(conn)
     .await?;
     Ok(())
 }
