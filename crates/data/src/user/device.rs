@@ -393,29 +393,25 @@ pub async fn remove_other_devices(
 ) -> DataResult<Vec<OwnedDeviceId>> {
     remove_devices_matching(
         user_id,
-        Some(keep_device),
-        None,
+        DeviceSelection::Except(keep_device),
         joined_rooms,
         remote_servers,
     )
     .await
 }
 
-/// Revoke an explicit target set atomically, including durable deletion notifications.
-/// Missing devices are idempotent; storage and notification failures are never ignored.
-pub async fn remove_selected_devices(
-    user_id: &UserId,
-    devices: &[OwnedDeviceId],
-    joined_rooms: &[OwnedRoomId],
-    remote_servers: &[OwnedServerName],
-) -> DataResult<Vec<OwnedDeviceId>> {
-    remove_devices_matching(user_id, None, Some(devices), joined_rooms, remote_servers).await
+pub enum DeviceSelection<'a> {
+    /// Preserve ownership and missing-device errors for client and single-device requests.
+    Required(&'a [OwnedDeviceId]),
+    /// Administrative reconciliation tolerates devices that are already gone.
+    Existing(&'a [OwnedDeviceId]),
+    Except(&'a DeviceId),
 }
 
-async fn remove_devices_matching(
+/// Revoke the selected devices and publish their deletion markers as a single change.
+pub async fn remove_devices_matching(
     user_id: &UserId,
-    keep_device: Option<&DeviceId>,
-    selected: Option<&[OwnedDeviceId]>,
+    selection: DeviceSelection<'_>,
     joined_rooms: &[OwnedRoomId],
     remote_servers: &[OwnedServerName],
 ) -> DataResult<Vec<OwnedDeviceId>> {
@@ -423,24 +419,35 @@ async fn remove_devices_matching(
     let result = connect()
         .transaction::<_, DataError, _>(async |conn| {
             super::key::lock_key_change_user(conn, user_id).await?;
-            let device_ids = if let Some(selected) = selected {
-                user_devices::table
-                    .filter(user_devices::user_id.eq(user_id))
-                    .filter(user_devices::device_id.eq_any(selected))
-                    .order_by(user_devices::device_id.asc())
-                    .select(user_devices::device_id)
-                    .for_update()
-                    .load::<OwnedDeviceId>(conn)
-                    .await?
-            } else {
-                user_devices::table
-                    .filter(user_devices::user_id.eq(user_id))
-                    .filter(user_devices::device_id.ne(keep_device.expect("all-other selection")))
-                    .order_by(user_devices::device_id.asc())
-                    .select(user_devices::device_id)
-                    .for_update()
-                    .load::<OwnedDeviceId>(conn)
-                    .await?
+            let device_ids = match selection {
+                DeviceSelection::Required(selected) => {
+                    // The scoped DELETE below checks each owner inside this transaction.
+                    // Visit each ID once in a stable order, including missing IDs.
+                    let mut ids = selected.to_vec();
+                    ids.sort_unstable();
+                    ids.dedup();
+                    ids
+                }
+                DeviceSelection::Existing(selected) => {
+                    user_devices::table
+                        .filter(user_devices::user_id.eq(user_id))
+                        .filter(user_devices::device_id.eq_any(selected))
+                        .order_by(user_devices::device_id.asc())
+                        .select(user_devices::device_id)
+                        .for_update()
+                        .load::<OwnedDeviceId>(conn)
+                        .await?
+                }
+                DeviceSelection::Except(keep_device) => {
+                    user_devices::table
+                        .filter(user_devices::user_id.eq(user_id))
+                        .filter(user_devices::device_id.ne(keep_device))
+                        .order_by(user_devices::device_id.asc())
+                        .select(user_devices::device_id)
+                        .for_update()
+                        .load::<OwnedDeviceId>(conn)
+                        .await?
+                }
             };
             for device_id in &device_ids {
                 remove_device_on_connection(conn, user_id, device_id).await?;
