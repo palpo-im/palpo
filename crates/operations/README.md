@@ -61,6 +61,20 @@ original random device as ownership proof after a lost response; an existing
 unrelated account is never adopted or overwritten. Session access tokens from
 registration are never persisted.
 
+Only active requests count toward the 200-slot queue. Completed receipts and
+audit entries are kept in separate SQLite tables. A retried request ID still
+requires its original receipt and matching request details. Account status
+reads remain available during Matrix calls, even when signup is unavailable.
+New requests require a successful worker pass within the last 60 seconds.
+
+Approval revocation during provisioning and unsupported UIAA flows end in
+`registration_failed`. After eight transient failures, an attempted registration
+enters `reconciling` with the password removed. This phase only verifies the
+original device, without making further registration calls. An outcome that
+cannot be verified ends in `registration_unconfirmed` and warrants operator
+review. After eight failed result notifications the worker archives the
+decision and records the delivery error in the audit log.
+
 `POST /_palpo/miniapp/v1/session`, `/call` and `/disconnect` retain the existing
 `appId: im.palpo.operations`, SHA-256 `bundleDigest` and service-grant envelope.
 Only these services remain:
@@ -68,6 +82,10 @@ Only these services remain:
 - `palpo.intent.new`
 - `palpo.session.open`, `palpo.session.disconnect`
 - `palpo.accounts.list`, `palpo.accounts.open`
+
+Account lists are ordered by request ID. Pass `{}` for the first 200 entries,
+then `{"after":"<next>"}` using the previous response's `next` field until the
+response omits it. Start a new scan to include newly added IDs before the cursor.
 
 These are private application interfaces. A native host supplies its Matrix
 bearer to create an in-memory session lasting at most 15 minutes. Every call
@@ -79,13 +97,17 @@ routes are unavailable; clients must request only the supported service list.
 
 ## Existing databases and deployments
 
-Stop the old service before opening its database. The existing lock convention,
-server binding, signup IDs, password format, receipts, account worker cursor,
-private-room binding and previously installed writer fences remain compatible.
-The service preserves unknown historical JSON fields and existing SQLite tables;
-it does not execute retired work, import allocations, remove data or transfer
-Hagency authority. Keep an untouched backup and the previous executable if any
-retired application is still needed. Never run two writers against one database.
+Stop the old service and back up the SQLite database before upgrading. First
+open migrates version 1 to version 2 in one transaction. Rollback requires the
+pre-upgrade backup. The server binding, signup IDs, password format, receipts,
+worker cursor, private-room binding, historical JSON fields and existing writer
+fences are retained. A terminal decision with an outstanding result message
+stays in the working set until the worker has attempted delivery.
+
+The `.lock` file now remains in place. The OS releases its exclusive lock on
+process exit, including a crash. Leave the empty file in place. A nonempty
+legacy PID marker blocks startup until an operator confirms the old service has
+stopped and removes that marker. Never run two writers against one database.
 
 See the [retirement guide](../../docs/HAGENCY_MIGRATION.md) for application
 ownership and deployment boundaries. This source change performs no deployment,

@@ -19,6 +19,8 @@ struct Homeserver {
     users: BTreeMap<String, Value>,
     devices: BTreeMap<String, String>,
     registration_calls: usize,
+    pause_registration: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    unsupported_registration: bool,
     revoke_during_uiaa: bool,
     lose_registration: bool,
     lose_notification: bool,
@@ -64,6 +66,13 @@ async fn matrix_fixture(req: &mut Request, depot: &mut Depot, res: &mut Response
         Value::Null
     };
     let shared = depot.get_typed::<Arc<Mutex<Homeserver>>>().unwrap();
+    if path == "/_matrix/client/v3/register" {
+        let pause = shared.lock().unwrap().pause_registration.take();
+        if let Some((started, release)) = pause {
+            started.notify_one();
+            release.notified().await;
+        }
+    }
     let mut s = shared.lock().unwrap();
     let actor = match token.as_str() {
         "bot-secret" => "@signup:example.test",
@@ -76,7 +85,10 @@ async fn matrix_fixture(req: &mut Request, depot: &mut Depot, res: &mut Response
     let mut status = StatusCode::OK;
     let value = if path == "/_matrix/client/v3/register" {
         s.registration_calls += 1;
-        if body["auth"].is_null() {
+        if s.unsupported_registration {
+            status = StatusCode::UNAUTHORIZED;
+            json!({"session":"uiaa","flows":[]})
+        } else if body["auth"].is_null() {
             if s.revoke_during_uiaa {
                 s.users.get_mut("@admin:example.test").unwrap()["admin"] = json!(false);
             }
@@ -575,6 +587,8 @@ async fn signup_rechecks_approver_after_registration_challenge() {
     f.server.lock().unwrap().revoke_during_uiaa = true;
     accounts::tick(&f.app).await.unwrap();
     assert_eq!(f.row(id).await["lastError"], "account_approver_revoked");
+    assert_eq!(f.row(id).await["status"], "registration_failed");
+    assert!(f.row(id).await["password"].is_null());
     assert_eq!(f.server.lock().unwrap().registration_calls, 1);
     assert!(
         !f.server
@@ -583,6 +597,137 @@ async fn signup_rechecks_approver_after_registration_challenge() {
             .users
             .contains_key("@alice:example.test")
     );
+}
+
+#[tokio::test]
+async fn history_is_paginated_and_only_active_requests_count_against_capacity() {
+    let f = Fixture::prepared().await;
+    f.app
+        .store
+        .lock()
+        .await
+        .transaction(|s| {
+            for i in 0..5200 {
+                let id = format!("{i:032x}");
+                let status = if i < 5000 { "rejected" } else { "pending" };
+                s["accountAccess"]["requests"][&id] = json!({"id":id,"status":status});
+            }
+            Ok(())
+        })
+        .unwrap();
+    let input = applicant("alice");
+    let (status, body) = f.post("/api/account-requests", input.clone(), None).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body["code"], "account_queue_full");
+    f.app
+        .store
+        .lock()
+        .await
+        .transaction(|s| {
+            let requests = s["accountAccess"]["requests"].as_object_mut().unwrap();
+            assert_eq!(requests.len(), 200);
+            requests.get_mut(&format!("{:032x}", 5000)).unwrap()["status"] = json!("expired");
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        f.post("/api/account-requests", input, None).await.0,
+        StatusCode::ACCEPTED
+    );
+    let session = f.session("admin-secret", vec!["palpo.accounts.list"]).await;
+    let (_, first) = f.call(&session, "palpo.accounts.list", json!({})).await;
+    assert_eq!(first["requests"].as_array().unwrap().len(), 200);
+    assert_eq!(first["next"], format!("{:032x}", 199));
+    let (_, second) = f
+        .call(
+            &session,
+            "palpo.accounts.list",
+            json!({"after":first["next"]}),
+        )
+        .await;
+    assert_eq!(second["requests"][0]["id"], format!("{:032x}", 200));
+}
+
+#[tokio::test]
+async fn unsupported_registration_is_terminal_and_replays_the_original_receipt() {
+    let mut f = Fixture::prepared().await;
+    let row = f.pending("alice").await;
+    let id = row["id"].as_str().unwrap();
+    f.server
+        .lock()
+        .unwrap()
+        .event(f.decision(&row, "approve"), "@admin:example.test");
+    accounts::tick(&f.app).await.unwrap();
+    f.server.lock().unwrap().unsupported_registration = true;
+    accounts::tick(&f.app).await.unwrap();
+    assert_eq!(f.row(id).await["status"], "registration_failed");
+    assert!(f.row(id).await["password"].is_null());
+    accounts::tick(&f.app).await.unwrap();
+    f.restart().await;
+    accounts::tick(&f.app).await.unwrap();
+    assert_eq!(f.server.lock().unwrap().registration_calls, 1);
+    let (_, retry) = f
+        .post("/api/account-requests", applicant("alice"), None)
+        .await;
+    assert_eq!(retry["request"]["status"], "registration_failed");
+    let mut changed = applicant("alice");
+    changed["reason"] = json!("different");
+    assert_eq!(
+        f.post("/api/account-requests", changed, None).await.0,
+        StatusCode::CONFLICT
+    );
+}
+
+#[tokio::test]
+async fn registration_timeout_budget_switches_to_proof_only_and_keeps_receipts_responsive() {
+    let f = Fixture::prepared().await;
+    let row = f.pending("alice").await;
+    let id = row["id"].as_str().unwrap();
+    f.server
+        .lock()
+        .unwrap()
+        .event(f.decision(&row, "approve"), "@admin:example.test");
+    accounts::tick(&f.app).await.unwrap();
+    f.app
+        .store
+        .lock()
+        .await
+        .transaction(|s| {
+            s["accountAccess"]["requests"][id]["retryCount"] = json!(7);
+            Ok(())
+        })
+        .unwrap();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    f.server.lock().unwrap().pause_registration = Some((started.clone(), release.clone()));
+    f.server.lock().unwrap().lose_registration = true;
+    let app = f.app.clone();
+    let worker = tokio::spawn(async move { accounts::tick(&app).await });
+    let timeout = std::time::Duration::from_secs(3);
+    tokio::time::timeout(timeout, started.notified())
+        .await
+        .unwrap();
+    let (status, body) = tokio::time::timeout(
+        timeout,
+        f.post(
+            "/api/account-requests/status",
+            json!({"id":id, "receipt":"c".repeat(64)}),
+            None,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["request"]["status"], "registering");
+    release.notify_one();
+    worker.await.unwrap().unwrap();
+    let checking = f.row(id).await;
+    assert_eq!(checking["status"], "reconciling");
+    assert!(checking["password"].is_null());
+    f.due(id).await;
+    accounts::tick(&f.app).await.unwrap();
+    assert_eq!(f.row(id).await["status"], "registered");
+    assert_eq!(f.server.lock().unwrap().registration_calls, 2);
 }
 
 #[tokio::test]
