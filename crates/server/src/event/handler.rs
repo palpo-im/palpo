@@ -703,22 +703,16 @@ async fn process_to_outlier_pdu_inner(
             if soft_failed || auth_events.values().any(|auth| auth.soft_failed) {
                 return Err(AppError::internal("incomplete snapshot auth chain"));
             }
-            let before = match resolve_state_at_incoming(&incoming_pdu, &version_rules).await? {
-                Some(before) => before,
-                None => {
-                    // Use the signed auth references, never the peer's state at
-                    // a later event. This authorizes outlier storage only.
-                    let mut declared = IndexMap::new();
-                    for ((ty, key), auth) in &auth_events {
-                        declared.insert(
-                            state::ensure_field_id(ty, key).await?,
-                            auth.event_id.clone(),
-                        );
-                    }
-                    declared
-                }
-            };
-            auth_check(&incoming_pdu, &version_rules, Some(&before)).await
+            // Authorize snapshot outliers directly against their signed auth_events
+            // rather than walking prev_events across a chain of frame-less outliers.
+            let mut declared = IndexMap::with_capacity(auth_events.len());
+            for ((ty, key), auth) in &auth_events {
+                declared.insert(
+                    state::ensure_field_id(ty, key).await?,
+                    auth.event_id.clone(),
+                );
+            }
+            auth_check(&incoming_pdu, &version_rules, Some(&declared)).await
         } else {
             auth_check(&incoming_pdu, &version_rules, None).await
         };
