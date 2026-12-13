@@ -62,19 +62,40 @@ pub(super) fn verified_member() -> diesel::expression::SqlLiteral<diesel::sql_ty
     )
 }
 
+fn member_authorized_metadata()
+-> diesel::expression::SqlLiteral<diesel::sql_types::Nullable<diesel::sql_types::Json>> {
+    diesel::dsl::sql(
+        r#"(COALESCE(internal_metadata::jsonb, '{}'::jsonb) || '{"member_authorized":true}'::jsonb)::json"#,
+    )
+}
+
 pub(super) async fn remember_member_auth(pdu: &SnPduEvent) -> AppResult<()> {
     if pdu.event_ty == TimelineEventType::RoomMember && !pdu.soft_failed && !pdu.rejected() {
-        use diesel::sql_types::{Json, Nullable};
-        let metadata = diesel::dsl::sql::<Nullable<Json>>(
-            r#"(COALESCE(internal_metadata::jsonb, '{}'::jsonb) || '{"member_authorized":true}'::jsonb)::json"#,
-        );
         diesel::update(
             event_datas::table
                 .filter(event_datas::event_id.eq(&pdu.event_id))
                 .filter(event_datas::room_id.eq(&pdu.room_id)),
         )
-        .set(event_datas::internal_metadata.eq(metadata))
+        .set(event_datas::internal_metadata.eq(member_authorized_metadata()))
         .execute(&mut crate::data::db())
+        .await?;
+    }
+    Ok(())
+}
+
+pub(super) async fn remember_member_auth_with_conn(
+    conn: &mut diesel_async::AsyncPgConnection,
+    pdu: &PduEvent,
+    soft_failed: bool,
+) -> AppResult<()> {
+    if pdu.event_ty == TimelineEventType::RoomMember && !soft_failed && !pdu.rejected() {
+        diesel::update(
+            event_datas::table
+                .filter(event_datas::event_id.eq(&pdu.event_id))
+                .filter(event_datas::room_id.eq(&pdu.room_id)),
+        )
+        .set(event_datas::internal_metadata.eq(member_authorized_metadata()))
+        .execute(conn)
         .await?;
     }
     Ok(())
@@ -241,6 +262,7 @@ async fn process_incoming_pdu_inner(
         } else {
             OutlierSource::Incoming
         },
+        None,
     )
     .await?
     else {
@@ -463,6 +485,7 @@ pub async fn process_to_outlier_pdu(
         room_version,
         value,
         OutlierSource::Incoming,
+        None,
     )
     .await
 }
@@ -485,6 +508,30 @@ pub(super) async fn process_to_outlier_pdu_for_state(
         room_version,
         value,
         OutlierSource::Snapshot,
+        None,
+    )
+    .await
+}
+
+/// Verify a `/state` PDU while resolving earlier events in the same snapshot
+/// from `staged` before falling back to the database.
+#[tracing::instrument(skip_all)]
+pub(super) async fn process_to_outlier_pdu_for_state_staged(
+    remote_server: &ServerName,
+    event_id: &EventId,
+    room_id: &RoomId,
+    room_version: &RoomVersionId,
+    value: CanonicalJsonObject,
+    staged: &HashMap<OwnedEventId, PduEvent>,
+) -> AppResult<Option<OutlierPdu>> {
+    process_to_outlier_pdu_inner(
+        remote_server,
+        event_id,
+        room_id,
+        room_version,
+        value,
+        OutlierSource::Snapshot,
+        Some(staged),
     )
     .await
 }
@@ -503,6 +550,7 @@ async fn process_to_outlier_pdu_inner(
     room_version: &RoomVersionId,
     mut value: CanonicalJsonObject,
     source: OutlierSource,
+    staged: Option<&HashMap<OwnedEventId, PduEvent>>,
 ) -> AppResult<Option<OutlierPdu>> {
     if let Some((room_id, event_sn, event_data)) = event_datas::table
         .filter(event_datas::event_id.eq(event_id))
@@ -644,8 +692,32 @@ async fn process_to_outlier_pdu_inner(
     // uses the state before rejected predecessors without applying their updates, so
     // a later valid event can reconnect the room DAG.
 
-    let (auth_events, missing_auth_event_ids) =
-        timeline::get_may_missing_pdus(room_id, &incoming_pdu.auth_events).await?;
+    let (auth_events, missing_auth_event_ids) = if let Some(staged) = staged {
+        let mut found = Vec::with_capacity(incoming_pdu.auth_events.len());
+        let mut to_fetch = Vec::new();
+        for id in &incoming_pdu.auth_events {
+            if let Some(pdu) = staged.get(id) {
+                found.push(SnPduEvent {
+                    pdu: pdu.clone(),
+                    event_sn: 0,
+                    is_outlier: true,
+                    soft_failed: false,
+                    is_backfill: true,
+                });
+            } else {
+                to_fetch.push(id.clone());
+            }
+        }
+        if !to_fetch.is_empty() {
+            let (db_found, missing) = timeline::get_may_missing_pdus(room_id, &to_fetch).await?;
+            found.extend(db_found);
+            (found, missing)
+        } else {
+            (found, Vec::new())
+        }
+    } else {
+        timeline::get_may_missing_pdus(room_id, &incoming_pdu.auth_events).await?
+    };
     if !missing_auth_event_ids.is_empty() {
         warn!(
             "process event to outlier missing auth events {}: {:?}",
@@ -712,7 +784,7 @@ async fn process_to_outlier_pdu_inner(
                     auth.event_id.clone(),
                 );
             }
-            auth_check(&incoming_pdu, &version_rules, Some(&declared)).await
+            auth_check_with_staged(&incoming_pdu, &version_rules, Some(&declared), staged).await
         } else {
             auth_check(&incoming_pdu, &version_rules, None).await
         };
@@ -1164,6 +1236,15 @@ pub async fn auth_check(
     version_rules: &RoomVersionRules,
     state_at_incoming_event: Option<&IndexMap<i64, OwnedEventId>>,
 ) -> AppResult<()> {
+    auth_check_with_staged(incoming_pdu, version_rules, state_at_incoming_event, None).await
+}
+
+async fn auth_check_with_staged(
+    incoming_pdu: &PduEvent,
+    version_rules: &RoomVersionRules,
+    state_at_incoming_event: Option<&IndexMap<i64, OwnedEventId>>,
+    staged: Option<&HashMap<OwnedEventId, PduEvent>>,
+) -> AppResult<()> {
     let auth_rules = &version_rules.authorization;
     let state_at_incoming_event = if let Some(state_at_incoming_event) = state_at_incoming_event {
         state_at_incoming_event.to_owned()
@@ -1183,6 +1264,9 @@ pub async fn auth_check(
         auth_rules,
         incoming_pdu,
         &async |event_id| {
+            if let Some(pdu) = staged.and_then(|map| map.get(&event_id)) {
+                return Ok(pdu.clone());
+            }
             timeline::get_pdu(&event_id)
                 .await
                 .map(|e| e.into_inner())
@@ -1207,22 +1291,36 @@ pub async fn auth_check(
                     );
                     Err(StateError::NotFound(event_id.clone()))
                 }
-                Some(event_id) => match timeline::get_pdu(event_id).await {
-                    Ok(pdu) if !pdu.rejected() && pdu.room_id == incoming_pdu.room_id => {
-                        Ok(pdu.into_inner())
+                Some(event_id) => {
+                    if let Some(pdu) = staged.and_then(|map| map.get(event_id)) {
+                        if !pdu.rejected() && pdu.room_id == incoming_pdu.room_id {
+                            return Ok(pdu.clone());
+                        }
+                        return Err(StateError::NotFound(event_id.clone()));
                     }
-                    Ok(_) => Err(StateError::NotFound(event_id.clone())),
-                    Err(e) => {
-                        warn!("failed to get pdu {event_id} for state resolution: {}", e);
-                        Err(StateError::NotFound(event_id.clone()))
+                    match timeline::get_pdu(event_id).await {
+                        Ok(pdu) if !pdu.rejected() && pdu.room_id == incoming_pdu.room_id => {
+                            Ok(pdu.into_inner())
+                        }
+                        Ok(_) => Err(StateError::NotFound(event_id.clone())),
+                        Err(e) => {
+                            warn!("failed to get pdu {event_id} for state resolution: {}", e);
+                            Err(StateError::NotFound(event_id.clone()))
+                        }
                     }
-                },
+                }
                 None => {
                     if auth_rules.room_create_event_id_as_room_id && k == StateEventType::RoomCreate
                     {
                         let create_id =
                             EventId::parse(format!("${}", incoming_pdu.room_id.strip_sigil()))
                                 .map_err(|_| StateError::other("invalid v12 room id"))?;
+                        if let Some(create) = staged.and_then(|map| map.get(&create_id)) {
+                            if create.rejected() || create.room_id != incoming_pdu.room_id {
+                                return Err(StateError::NotFound(create_id));
+                            }
+                            return Ok(create.clone());
+                        }
                         let create = timeline::get_pdu(&create_id)
                             .await
                             .map_err(|_| StateError::NotFound(create_id.clone()))?;
