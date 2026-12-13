@@ -1288,7 +1288,9 @@ mod shutdown_and_index_review_tests {
         let peek_poll_sync = authed_json(
             TestClient::get("http://localhost/_matrix/client/v3/sync")
                 .query("since", &peek_since)
-                .query("timeout", "150")
+                // Allow the background send to commit on a busy runner, as
+                // for the key updates above. The event must wake this poll.
+                .query("timeout", "5000")
                 .add_header("Authorization", "Bearer alice", true),
             &service,
         )

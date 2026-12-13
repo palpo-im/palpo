@@ -40,12 +40,35 @@ pub(crate) async fn resolve_with_current(
     debug!("loading fork states");
     let fork_states = [current_state_ids, incoming_state];
 
-    let mut auth_chain_sets = Vec::new();
+    let mut auth_chain_sets = Vec::with_capacity(2);
     for state in &fork_states {
-        auth_chain_sets.push(
+        let chain =
             crate::room::auth_chain::get_auth_chain_ids(room_id, state.values().map(|e| &**e))
-                .await?,
-        );
+                .await?;
+        auth_chain_sets.push(chain.into_iter().collect::<HashSet<_>>());
+    }
+
+    // State resolution visits the auth difference repeatedly during power ordering,
+    // mainline sorting and iterative auth. Batch the difference and its state
+    // anchors once per resolution. Bound memory and fall back to individual reads
+    // for missing events, large rooms and failed speculative loads.
+    let mut prefetched = HashMap::new();
+    let mut difference = auth_chain_sets[0]
+        .symmetric_difference(&auth_chain_sets[1])
+        .peekable();
+    if difference.peek().is_some() {
+        let ids: Vec<_> = difference
+            .chain(fork_states.iter().flat_map(|state| state.values()))
+            .take(512)
+            .cloned()
+            .collect();
+        if let Ok(pdus) = timeline::get_pdus(&ids).await {
+            for pdu in pdus {
+                if &*pdu.room_id == room_id {
+                    prefetched.insert(pdu.event_id.clone(), Arc::new(pdu));
+                }
+            }
+        }
     }
 
     let mut resolved_fork_states: Vec<StateMap<_>> = Vec::with_capacity(fork_states.len());
@@ -72,13 +95,14 @@ pub(crate) async fn resolve_with_current(
             .v2_rules()
             .unwrap_or(StateResolutionV2Rules::V2_0),
         &fork_states,
-        auth_chain_sets
-            .iter()
-            .map(|set| set.iter().map(|id| id.to_owned()).collect::<HashSet<_>>())
-            .collect::<Vec<_>>(),
+        auth_chain_sets,
         &async |id| {
+            if let Some(pdu) = prefetched.get(&id) {
+                return Ok(Arc::clone(pdu));
+            }
             timeline::get_pdu(&id)
                 .await
+                .map(Arc::new)
                 .map_err(|_| StateError::other("missing pdu 4"))
         },
         |map| {

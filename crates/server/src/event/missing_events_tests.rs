@@ -1240,7 +1240,6 @@ async fn member_auth_chain() {
     .await
     .unwrap();
     let queries = spy.snapshot();
-    spy.uninstall().await;
     let writes = queries
         .iter()
         .filter(|q| q.contains("INSERT INTO") && q.contains("room_state_fields"))
@@ -1252,4 +1251,32 @@ async fn member_auth_chain() {
     );
     assert_eq!(snapshot.state_events.values().next(), Some(&member));
     assert!(writes <= 1, "repeated state field inserts: {writes}");
+
+    // Warm the predecessor chain, then resolve the last change against the
+    // local fork. Neither traversal nor iterative auth should fetch every
+    // generation separately.
+    let predecessor = &auth[slot];
+    let previous = crate::room::auth_chain::get_auth_chain_ids(&room, [&**predecessor].into_iter())
+        .await
+        .unwrap();
+    assert!(previous.len() >= 248);
+    let mut incoming = crate::room::state::get_full_state_ids(frame).await.unwrap();
+    incoming.extend(snapshot.state_events);
+    spy.reset();
+    let started = std::time::Instant::now();
+    let _resolved = crate::event::resolver::resolve_state(&room, version, incoming)
+        .await
+        .unwrap();
+    let queries = spy.snapshot();
+    spy.uninstall().await;
+    let reads = queries
+        .iter()
+        .filter(|q| q.contains("SELECT") && q.contains("event_datas"))
+        .count();
+    eprintln!(
+        "resolution took {:?}, {} queries, {reads} payload reads",
+        started.elapsed(),
+        queries.len()
+    );
+    assert!(reads < 50, "repeated auth chain reads: {reads}");
 }
