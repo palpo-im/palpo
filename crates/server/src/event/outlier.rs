@@ -145,6 +145,10 @@ impl OutlierPdu {
         room_id: &RoomId,
         outliers: Vec<Self>,
     ) -> AppResult<()> {
+        // Each bulk insert row binds 2 parameters; stay well below PostgreSQL's
+        // 65,535-parameter limit per statement.
+        const SNAPSHOT_BULK_INSERT_CHUNK_SIZE: usize = 10_000;
+
         if outliers.is_empty() {
             return Ok(());
         }
@@ -170,23 +174,28 @@ impl OutlierPdu {
                     let missing: Vec<_> = need_sn
                         .iter()
                         .filter(|id| !sn_map.contains_key(*id))
-                        .map(|id| {
-                            (
-                                event_points::event_id.eq(id),
-                                event_points::room_id.eq(room_id),
-                            )
-                        })
                         .collect();
                     if !missing.is_empty() {
-                        let inserted = diesel::insert_into(event_points::table)
-                            .values(&missing)
-                            .on_conflict_do_nothing()
-                            .returning((event_points::event_id, event_points::event_sn))
-                            .get_results::<(OwnedEventId, Seqnum)>(conn)
-                            .await?;
-                        for (id, sn) in inserted {
-                            guards.push(crate::queue_seqnum(sn));
-                            sn_map.insert(id, sn);
+                        for chunk in missing.chunks(SNAPSHOT_BULK_INSERT_CHUNK_SIZE) {
+                            let rows: Vec<_> = chunk
+                                .iter()
+                                .map(|id| {
+                                    (
+                                        event_points::event_id.eq(*id),
+                                        event_points::room_id.eq(room_id),
+                                    )
+                                })
+                                .collect();
+                            let inserted = diesel::insert_into(event_points::table)
+                                .values(&rows)
+                                .on_conflict_do_nothing()
+                                .returning((event_points::event_id, event_points::event_sn))
+                                .get_results::<(OwnedEventId, Seqnum)>(conn)
+                                .await?;
+                            for (id, sn) in inserted {
+                                guards.push(crate::queue_seqnum(sn));
+                                sn_map.insert(id, sn);
+                            }
                         }
                         let still_missing: Vec<_> = need_sn
                             .iter()
@@ -238,12 +247,25 @@ impl OutlierPdu {
                             .execute(conn)
                             .await?;
                         }
-                        if pdu.rejected() || soft_failed {
+                        let (stored_rejected, stored_soft_failed, stored_reason) = events::table
+                            .find(&pdu.event_id)
+                            .select((
+                                events::is_rejected,
+                                events::soft_failed,
+                                events::rejection_reason,
+                            ))
+                            .first::<(bool, bool, Option<String>)>(conn)
+                            .await?;
+                        if stored_rejected
+                            || stored_soft_failed
+                            || stored_reason.is_some()
+                            || pdu.rejected()
+                            || soft_failed
+                        {
                             unauthorized = true;
-                        } else {
-                            super::handler::remember_member_auth_with_conn(conn, &pdu, soft_failed)
-                                .await?;
+                            break;
                         }
+                        super::handler::remember_member_auth_with_conn(conn, &pdu, false).await?;
                         continue;
                     }
                     let event_sn = *sn_map
@@ -296,16 +318,28 @@ impl OutlierPdu {
                             .execute(conn)
                             .await?;
                         }
-                        if is_rejected || effective_soft_failed {
-                            unauthorized = true;
-                        } else {
-                            super::handler::remember_member_auth_with_conn(
-                                conn,
-                                &pdu,
-                                effective_soft_failed,
-                            )
+                        // Recheck the durable verdict so a concurrent rejection of an
+                        // auth-chain event stops staged descendants from being committed
+                        // as authorized.
+                        let (stored_rejected, stored_soft_failed, stored_reason) = events::table
+                            .find(&db_event.id)
+                            .select((
+                                events::is_rejected,
+                                events::soft_failed,
+                                events::rejection_reason,
+                            ))
+                            .first::<(bool, bool, Option<String>)>(conn)
                             .await?;
+                        if stored_rejected
+                            || stored_soft_failed
+                            || stored_reason.is_some()
+                            || is_rejected
+                            || effective_soft_failed
+                        {
+                            unauthorized = true;
+                            break;
                         }
+                        super::handler::remember_member_auth_with_conn(conn, &pdu, false).await?;
                         continue;
                     }
 
@@ -329,24 +363,27 @@ impl OutlierPdu {
                     written_ids.push(pdu.event_id);
                     if is_rejected || effective_soft_failed {
                         unauthorized = true;
+                        break;
                     }
                 }
 
                 if !written_ids.is_empty() {
-                    let rows: Vec<_> = written_ids
-                        .iter()
-                        .map(|id| {
-                            (
-                                event_backward_extremities::room_id.eq(room_id),
-                                event_backward_extremities::event_id.eq(id),
-                            )
-                        })
-                        .collect();
-                    diesel::insert_into(event_backward_extremities::table)
-                        .values(&rows)
-                        .on_conflict_do_nothing()
-                        .execute(conn)
-                        .await?;
+                    for chunk in written_ids.chunks(SNAPSHOT_BULK_INSERT_CHUNK_SIZE) {
+                        let rows: Vec<_> = chunk
+                            .iter()
+                            .map(|id| {
+                                (
+                                    event_backward_extremities::room_id.eq(room_id),
+                                    event_backward_extremities::event_id.eq(id),
+                                )
+                            })
+                            .collect();
+                        diesel::insert_into(event_backward_extremities::table)
+                            .values(&rows)
+                            .on_conflict_do_nothing()
+                            .execute(conn)
+                            .await?;
+                    }
                 }
                 Ok((guards, unauthorized))
             })
