@@ -123,7 +123,7 @@ fn missing_events_http_recovery_requires_usable_predecessors() {
         .unwrap();
 }
 
-async fn setup_room() -> OwnedRoomId {
+async fn setup_room(version: &'static str) -> OwnedRoomId {
     crate::test_database::init();
     // Disallow the sentinel destination. If an incomplete live recovery reaches
     // the state-fetch path, it cannot contact any external server and the test
@@ -159,7 +159,7 @@ async fn setup_room() -> OwnedRoomId {
     let mut created = tokio::spawn(async move {
         TestClient::post("http://localhost/_matrix/client/v3/createRoom")
             .add_header("Authorization", "Bearer missing-events-token", true)
-            .json(&json!({"room_version":"11", "preset":"public_chat"}))
+            .json(&json!({"room_version":version, "preset":"public_chat"}))
             .send(router)
             .await
     })
@@ -171,7 +171,7 @@ async fn setup_room() -> OwnedRoomId {
 }
 
 async fn recovery_cases() {
-    let room_id = setup_room().await;
+    let room_id = setup_room("11").await;
     let unknown: OwnedEventId = "$unknown-predecessor".try_into().unwrap();
     let (template, _) = pending(&room_id, "template").await;
 
@@ -893,7 +893,7 @@ async fn signed_pending(
 }
 
 async fn pending_state_cases() {
-    let room_id = setup_room().await;
+    let room_id = setup_room("11").await;
     fetched_state_cases(&room_id).await;
     let remote = REMOTE.try_into().unwrap();
     let missing_auth: OwnedEventId = "$unavailable-auth-B".try_into().unwrap();
@@ -1154,4 +1154,129 @@ async fn fetched_state_cases(room: &RoomId) {
         .await
         .unwrap();
     assert!(fetch(response(&json)).await.is_err());
+}
+
+#[test]
+#[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL; run this test alone"]
+fn snapshot_reuses_fields_for_member_auth_chain() {
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(member_auth_chain())
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn member_auth_chain() {
+    use crate::core::events::StateEventType;
+    use crate::core::federation::event::RoomStateResBody;
+    use crate::core::serde::to_canonical_value;
+    use crate::event::fetching::process_state_response;
+    use crate::test_database::sql_spy::SqlSpy;
+
+    let room = setup_room("12").await;
+    let user = UserId::parse("@alice:missing.example").unwrap();
+    let version = &RoomVersionId::V12;
+    let (template, mut value) = PduBuilder {
+        event_type: "m.room.member".into(),
+        state_key: Some(user.to_string()),
+        content: serde_json::value::to_raw_value(&json!({"membership":"join"})).unwrap(),
+        ..Default::default()
+    }
+    .hash_sign(&user, &room, version)
+    .await
+    .unwrap();
+    value.remove("event_id");
+    let frame = data::room::get_room_frame_id(&room, None)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut member =
+        crate::room::state::get_state_event_id(frame, &StateEventType::RoomMember, user.as_str())
+            .await
+            .unwrap();
+    let mut auth = template.auth_events;
+    let slot = auth.iter().position(|id| id == &member).unwrap();
+    let mut chain = Vec::new();
+    // Like Complement's MSC4297 tests, each profile change authenticates the next.
+    for i in 0..250 {
+        auth[slot] = member.clone();
+        value.insert("auth_events".into(), to_canonical_value(&auth).unwrap());
+        if i > 0 {
+            value.insert("prev_events".into(), to_canonical_value([&member]).unwrap());
+        }
+        value.insert(
+            "depth".into(),
+            to_canonical_value(template.depth + i).unwrap(),
+        );
+        value.insert(
+            "content".into(),
+            to_canonical_value(json!({"membership":"join","displayname":format!("Alice {i}")}))
+                .unwrap(),
+        );
+        crate::server_key::hash_and_sign_event(&mut value, version).unwrap();
+        member = crate::event::gen_event_id(&value, version).unwrap();
+        chain.push(serde_json::value::to_raw_value(&value).unwrap());
+    }
+    let body = RoomStateResBody {
+        pdus: vec![chain.pop().unwrap()],
+        auth_chain: chain,
+    };
+    let spy = SqlSpy::install().await;
+    let start = std::time::Instant::now();
+    let snapshot = process_state_response(
+        REMOTE.try_into().unwrap(),
+        &room,
+        version,
+        &OwnedEventId::try_from("$target").unwrap(),
+        body,
+    )
+    .await
+    .unwrap();
+    let queries = spy.snapshot();
+    let writes = queries
+        .iter()
+        .filter(|q| q.contains("INSERT INTO") && q.contains("room_state_fields"))
+        .count();
+    eprintln!(
+        "snapshot took {:?}, {} queries, {writes} field inserts",
+        start.elapsed(),
+        queries.len()
+    );
+    assert_eq!(snapshot.state_events.values().next(), Some(&member));
+    assert!(writes <= 1, "repeated state field inserts: {writes}");
+
+    // Warm the predecessor chain, then resolve the last change against the
+    // local fork. Neither traversal nor iterative auth should fetch every
+    // generation separately.
+    let predecessor = &auth[slot];
+    let previous = crate::room::auth_chain::get_auth_chain_ids(&room, [&**predecessor].into_iter())
+        .await
+        .unwrap();
+    assert!(previous.len() >= 248);
+    let mut incoming = crate::room::state::get_full_state_ids(frame).await.unwrap();
+    incoming.extend(snapshot.state_events);
+    spy.reset();
+    let started = std::time::Instant::now();
+    let _resolved = crate::event::resolver::resolve_state(&room, version, incoming)
+        .await
+        .unwrap();
+    let queries = spy.snapshot();
+    spy.uninstall().await;
+    let reads = queries
+        .iter()
+        .filter(|q| q.contains("SELECT") && q.contains("event_datas"))
+        .count();
+    eprintln!(
+        "resolution took {:?}, {} queries, {reads} payload reads",
+        started.elapsed(),
+        queries.len()
+    );
+    assert!(reads < 50, "repeated auth chain reads: {reads}");
 }

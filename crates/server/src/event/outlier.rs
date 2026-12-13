@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 
 use diesel::prelude::*;
@@ -127,23 +128,276 @@ impl OutlierPdu {
         self,
         is_backfill: bool,
     ) -> AppResult<(SnPduEvent, CanonicalJsonObject, Option<SeqnumQueueGuard>)> {
-        self.persist(is_backfill, false).await
+        self.persist(is_backfill).await
     }
 
     /// Snapshot recovery may authorize a pending outlier, but must never
     /// replace a local redaction or turn a timeline event back into an outlier.
     pub(super) async fn save_for_snapshot(self) -> AppResult<()> {
-        let (checked, ..) = self.persist(true, true).await?;
-        if checked.rejected() || checked.soft_failed {
+        let room_id = self.room_id.clone();
+        Self::save_snapshot_batch(&room_id, vec![self]).await
+    }
+
+    /// Persist a batch of verified `/state` snapshot outliers in a single
+    /// database transaction so large auth chains do not incur thousands of
+    /// sequential per-event commits.
+    pub(super) async fn save_snapshot_batch(
+        room_id: &RoomId,
+        outliers: Vec<Self>,
+    ) -> AppResult<()> {
+        // Each bulk insert row binds 2 parameters; stay well below PostgreSQL's
+        // 65,535-parameter limit per statement.
+        const SNAPSHOT_BULK_INSERT_CHUNK_SIZE: usize = 10_000;
+
+        if outliers.is_empty() {
+            return Ok(());
+        }
+        let received_at = UnixMillis::now();
+        let (guards, unauthorized) = connect()
+            .transaction::<_, AppError, _>(async |conn| {
+                let mut sn_map: HashMap<OwnedEventId, Seqnum> = HashMap::new();
+                let mut guards: Vec<SeqnumQueueGuard> = Vec::new();
+                let need_sn: Vec<OwnedEventId> = outliers
+                    .iter()
+                    .filter(|o| o.event_sn.is_none())
+                    .map(|o| o.pdu.event_id.clone())
+                    .collect();
+                if !need_sn.is_empty() {
+                    let existing = event_points::table
+                        .filter(event_points::event_id.eq_any(&need_sn))
+                        .select((event_points::event_id, event_points::event_sn))
+                        .load::<(OwnedEventId, Seqnum)>(conn)
+                        .await?;
+                    for (id, sn) in existing {
+                        sn_map.insert(id, sn);
+                    }
+                    let missing: Vec<_> = need_sn
+                        .iter()
+                        .filter(|id| !sn_map.contains_key(*id))
+                        .collect();
+                    if !missing.is_empty() {
+                        for chunk in missing.chunks(SNAPSHOT_BULK_INSERT_CHUNK_SIZE) {
+                            let rows: Vec<_> = chunk
+                                .iter()
+                                .map(|id| {
+                                    (
+                                        event_points::event_id.eq(*id),
+                                        event_points::room_id.eq(room_id),
+                                    )
+                                })
+                                .collect();
+                            let inserted = diesel::insert_into(event_points::table)
+                                .values(&rows)
+                                .on_conflict_do_nothing()
+                                .returning((event_points::event_id, event_points::event_sn))
+                                .get_results::<(OwnedEventId, Seqnum)>(conn)
+                                .await?;
+                            for (id, sn) in inserted {
+                                guards.push(crate::queue_seqnum(sn));
+                                sn_map.insert(id, sn);
+                            }
+                        }
+                        let still_missing: Vec<_> = need_sn
+                            .iter()
+                            .filter(|id| !sn_map.contains_key(*id))
+                            .cloned()
+                            .collect();
+                        if !still_missing.is_empty() {
+                            let raced = event_points::table
+                                .filter(event_points::event_id.eq_any(&still_missing))
+                                .select((event_points::event_id, event_points::event_sn))
+                                .load::<(OwnedEventId, Seqnum)>(conn)
+                                .await?;
+                            for (id, sn) in raced {
+                                sn_map.insert(id, sn);
+                            }
+                        }
+                    }
+                }
+
+                let mut written_ids: Vec<OwnedEventId> = Vec::new();
+                let mut unauthorized = false;
+                for outlier in outliers {
+                    let Self {
+                        mut pdu,
+                        json_data,
+                        soft_failed,
+                        policy_refused,
+                        room_id: outlier_room_id,
+                        event_sn,
+                        ..
+                    } = outlier;
+                    let soft_failed = soft_failed || policy_refused;
+                    pdu.rejection_reason =
+                        rejection_reason_for_storage(pdu.rejection_reason, policy_refused);
+                    if event_sn.is_some() {
+                        if policy_refused {
+                            diesel::update(events::table.filter(events::id.eq(&pdu.event_id)))
+                                .set((
+                                    events::is_rejected.eq(true),
+                                    events::soft_failed.eq(true),
+                                    events::rejection_reason.eq(&pdu.rejection_reason),
+                                ))
+                                .execute(conn)
+                                .await?;
+                            diesel::delete(
+                                event_stickies::table
+                                    .filter(event_stickies::event_id.eq(&pdu.event_id)),
+                            )
+                            .execute(conn)
+                            .await?;
+                        }
+                        let (stored_rejected, stored_soft_failed, stored_reason) = events::table
+                            .find(&pdu.event_id)
+                            .select((
+                                events::is_rejected,
+                                events::soft_failed,
+                                events::rejection_reason,
+                            ))
+                            .first::<(bool, bool, Option<String>)>(conn)
+                            .await?;
+                        if stored_rejected
+                            || stored_soft_failed
+                            || stored_reason.is_some()
+                            || pdu.rejected()
+                            || soft_failed
+                        {
+                            unauthorized = true;
+                            break;
+                        }
+                        super::handler::remember_member_auth_with_conn(conn, &pdu, false).await?;
+                        continue;
+                    }
+                    let event_sn = *sn_map
+                        .get(&pdu.event_id)
+                        .ok_or_else(|| AppError::internal("missing allocated event_sn"))?;
+                    let is_rejected = pdu.rejected();
+                    let effective_soft_failed = soft_failed || is_rejected;
+                    let mut db_event = NewDbEvent::from_canonical_json_with_room_id(
+                        &pdu.event_id,
+                        event_sn,
+                        &json_data,
+                        true,
+                        &outlier_room_id,
+                    )?;
+                    db_event.is_outlier = true;
+                    db_event.soft_failed = effective_soft_failed;
+                    db_event.is_rejected = is_rejected;
+                    db_event.rejection_reason = pdu.rejection_reason.clone();
+                    db_event.received_at = Some(received_at.0 as i64);
+
+                    let inserted = diesel::insert_into(events::table)
+                        .values(&db_event)
+                        .on_conflict_do_nothing()
+                        .execute(conn)
+                        .await?;
+                    if inserted == 0 {
+                        // Conditional update also covers a concurrent insertion or
+                        // promotion since the initial lookup. Preserve event_data,
+                        // stream ordering, receipt time and derived metadata.
+                        let pending = events::table
+                            .find(&db_event.id)
+                            .filter(events::room_id.eq(&outlier_room_id))
+                            .filter(events::is_outlier.eq(true))
+                            .filter(events::soft_failed.eq(true))
+                            .filter(events::is_rejected.eq(false))
+                            .filter(events::rejection_reason.is_null());
+                        let changed = diesel::update(pending)
+                            .set((
+                                events::soft_failed.eq(effective_soft_failed),
+                                events::is_rejected.eq(is_rejected),
+                                events::rejection_reason.eq(&db_event.rejection_reason),
+                            ))
+                            .execute(conn)
+                            .await?;
+                        if changed != 0 && is_rejected {
+                            diesel::delete(
+                                event_stickies::table
+                                    .filter(event_stickies::event_id.eq(&db_event.id)),
+                            )
+                            .execute(conn)
+                            .await?;
+                        }
+                        // Recheck the durable verdict so a concurrent rejection of an
+                        // auth-chain event stops staged descendants from being committed
+                        // as authorized.
+                        let (stored_rejected, stored_soft_failed, stored_reason) = events::table
+                            .find(&db_event.id)
+                            .select((
+                                events::is_rejected,
+                                events::soft_failed,
+                                events::rejection_reason,
+                            ))
+                            .first::<(bool, bool, Option<String>)>(conn)
+                            .await?;
+                        if stored_rejected
+                            || stored_soft_failed
+                            || stored_reason.is_some()
+                            || is_rejected
+                            || effective_soft_failed
+                        {
+                            unauthorized = true;
+                            break;
+                        }
+                        super::handler::remember_member_auth_with_conn(conn, &pdu, false).await?;
+                        continue;
+                    }
+
+                    let internal_metadata = (pdu.event_ty == TimelineEventType::RoomMember
+                        && !effective_soft_failed
+                        && !is_rejected)
+                        .then(|| serde_json::json!({"member_authorized": true}));
+                    let event_data = DbEventData {
+                        event_id: pdu.event_id.clone(),
+                        event_sn,
+                        room_id: pdu.room_id.clone(),
+                        internal_metadata,
+                        json_data: serde_json::to_value(&json_data)?,
+                        format_version: None,
+                    };
+                    event_data.save_with_conn(conn).await?;
+                    if !is_rejected {
+                        crate::event::sticky::record_with_conn(conn, &pdu, event_sn, received_at)
+                            .await?;
+                    }
+                    written_ids.push(pdu.event_id);
+                    if is_rejected || effective_soft_failed {
+                        unauthorized = true;
+                        break;
+                    }
+                }
+
+                if !written_ids.is_empty() {
+                    for chunk in written_ids.chunks(SNAPSHOT_BULK_INSERT_CHUNK_SIZE) {
+                        let rows: Vec<_> = chunk
+                            .iter()
+                            .map(|id| {
+                                (
+                                    event_backward_extremities::room_id.eq(room_id),
+                                    event_backward_extremities::event_id.eq(id),
+                                )
+                            })
+                            .collect();
+                        diesel::insert_into(event_backward_extremities::table)
+                            .values(&rows)
+                            .on_conflict_do_nothing()
+                            .execute(conn)
+                            .await?;
+                    }
+                }
+                Ok((guards, unauthorized))
+            })
+            .await?;
+        drop(guards);
+        if unauthorized {
             return Err(AppError::internal("unauthorized snapshot event"));
         }
-        super::handler::remember_member_auth(&checked).await
+        Ok(())
     }
 
     async fn persist(
         self,
         is_backfill: bool,
-        snapshot: bool,
     ) -> AppResult<(SnPduEvent, CanonicalJsonObject, Option<SeqnumQueueGuard>)> {
         let Self {
             mut pdu,
@@ -217,39 +471,11 @@ impl OutlierPdu {
                 // take. A concurrent replay of the same event serialises against this
                 // transaction either here, while the row is still uncommitted, or on the
                 // lock once it is, so neither can merge onto a verdict it cannot see.
-                let inserted = diesel::insert_into(events::table)
+                let _inserted = diesel::insert_into(events::table)
                     .values(&db_event)
                     .on_conflict_do_nothing()
                     .execute(conn)
                     .await?;
-                if snapshot && inserted == 0 {
-                    // Conditional update also covers a concurrent insertion or
-                    // promotion since the initial lookup. Preserve event_data,
-                    // stream ordering, receipt time and derived metadata.
-                    let pending = events::table
-                        .find(&db_event.id)
-                        .filter(events::room_id.eq(&room_id))
-                        .filter(events::is_outlier.eq(true))
-                        .filter(events::soft_failed.eq(true))
-                        .filter(events::is_rejected.eq(false))
-                        .filter(events::rejection_reason.is_null());
-                    let changed = diesel::update(pending)
-                        .set((
-                            events::soft_failed.eq(db_event.soft_failed || db_event.is_rejected),
-                            events::is_rejected.eq(db_event.is_rejected),
-                            events::rejection_reason.eq(&db_event.rejection_reason),
-                        ))
-                        .execute(conn)
-                        .await?;
-                    if changed != 0 && db_event.is_rejected {
-                        diesel::delete(
-                            event_stickies::table.filter(event_stickies::event_id.eq(&db_event.id)),
-                        )
-                        .execute(conn)
-                        .await?;
-                    }
-                    return Ok(false);
-                }
                 // A stored rejection is durable and a replay must never lift one. Auth
                 // rejection follows from the event's immutable auth references, and an
                 // MSC4284 refusal stays refused. A replay, however, carries no verdict of

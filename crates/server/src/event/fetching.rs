@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use diesel::prelude::*;
 use horme::{OptionalExtension as _, RunQueryDsl};
@@ -16,11 +16,12 @@ use crate::core::state::Event;
 use crate::data::diesel_exists;
 use crate::data::schema::*;
 use crate::event::handler::{
-    process_pulled_pdu_with_pending_state, process_to_outlier_pdu, process_to_outlier_pdu_for_state,
+    process_pulled_pdu_with_pending_state, process_to_outlier_pdu,
+    process_to_outlier_pdu_for_state_staged,
 };
-use crate::event::{parse_fetched_pdu, seen_event_ids};
+use crate::event::{OutlierPdu, parse_fetched_pdu, seen_event_ids};
 use crate::exts::*;
-use crate::room::state::ensure_field_id;
+use crate::room::state::StateFieldIds;
 use crate::room::timeline;
 use crate::sending::send_federation_request;
 use crate::{AppError, AppResult, OptionalExtension as _, PduEvent, SnPduEvent, room};
@@ -385,6 +386,7 @@ pub(super) async fn process_state_response(
     let mut state_events = IndexMap::new();
     let mut auth_events = IndexMap::new();
     let mut candidates = IndexMap::new();
+    let mut fields = StateFieldIds::default();
 
     for (is_state, events) in [(false, response.auth_chain), (true, response.pdus)] {
         for raw in events {
@@ -400,7 +402,7 @@ pub(super) async fn process_state_response(
                 .get("state_key")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| AppError::internal("missing fetched state key"))?;
-            let field = ensure_field_id(&ty.into(), key).await?;
+            let field = fields.ensure(ty.into(), key).await?;
             if is_state {
                 if state_events.insert(field, id.clone()).is_some() {
                     return Err(AppError::internal("duplicate field in fetched state"));
@@ -442,12 +444,43 @@ pub(super) async fn process_state_response(
         .filter(|(id, _)| !seen.contains(id))
         .collect();
     ordered.sort_by_key(|(_, val)| val.get("depth").and_then(|v| v.as_integer()).unwrap_or(0));
-    for (id, value) in ordered {
-        let outlier = process_to_outlier_pdu_for_state(origin, &id, room_id, room_version, value)
-            .await?
-            .ok_or_else(|| AppError::internal("unable to verify fetched state event"))?;
-        outlier.save_for_snapshot().await?;
+    let mut staged = Vec::with_capacity(ordered.len());
+    let mut staged_pdus: HashMap<OwnedEventId, PduEvent> = HashMap::with_capacity(ordered.len());
+    // In v12 the create is implicit in every auth check. Reuse the local
+    // room anchor, never the unverified copy supplied by the peer.
+    if !ordered.is_empty()
+        && room::get_version_rules(room_version)?
+            .authorization
+            .room_create_event_id_as_room_id
+        && let Ok(create) = room::get_create(room_id).await
+        && !create.rejected()
+        && !create.soft_failed
+        && &*create.room_id == room_id
+        && create.event_id.as_str().strip_prefix('$') == Some(room_id.strip_sigil())
+    {
+        staged_pdus.insert(create.event_id.clone(), create.into_inner().into_inner());
     }
+    for (id, value) in ordered {
+        let outlier = process_to_outlier_pdu_for_state_staged(
+            origin,
+            &id,
+            room_id,
+            room_version,
+            value,
+            &staged_pdus,
+        )
+        .await?
+        .ok_or_else(|| AppError::internal("unable to verify fetched state event"))?;
+        let unauthorized = outlier.rejected() || outlier.soft_failed || outlier.policy_refused;
+        if !unauthorized {
+            staged_pdus.insert(id, outlier.pdu.clone());
+        }
+        staged.push(outlier);
+        if unauthorized {
+            break;
+        }
+    }
+    OutlierPdu::save_snapshot_batch(room_id, staged).await?;
 
     // A successful outlier write can persist a rejection, including a concurrent
     // decision made by another writer. Check the durable verdict for *every*

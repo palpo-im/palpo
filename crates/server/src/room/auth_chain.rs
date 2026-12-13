@@ -194,11 +194,21 @@ async fn get_event_auth_chain(room_id: &RoomId, event_id: &EventId) -> AppResult
         let auth_events = events::table
             .filter(events::sn.is_not_null())
             .filter(events::id.eq_any(pdu.auth_events.iter().map(|e| &**e)))
-            .select((events::id, events::sn))
-            .load::<(OwnedEventId, Seqnum)>(&mut crate::data::db())
+            .select((events::id, events::sn, events::room_id))
+            .load::<(OwnedEventId, Seqnum, OwnedRoomId)>(&mut crate::data::db())
             .await?;
-        for (auth_event_id, auth_event_sn) in auth_events {
+        for (auth_event_id, auth_event_sn, auth_room_id) in auth_events {
+            if auth_room_id != room_id {
+                return Err(MatrixError::forbidden("auth event for incorrect room", None).into());
+            }
             if found.insert(auth_event_sn) {
+                // A profile change authenticates against its predecessor. Its
+                // already resolved chain is a transitive subset of this one.
+                // Check the room before consulting the shared cache.
+                if let Some(chain) = AUTH_CHAIN_CACHE.get(&[auth_event_sn]) {
+                    found.extend(chain.iter().copied());
+                    continue;
+                }
                 tracing::trace!(
                     ?auth_event_id,
                     ?auth_event_sn,
