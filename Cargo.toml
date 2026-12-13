@@ -157,6 +157,11 @@ type_complexity = "allow"
 too_many_arguments = "allow"
 large_enum_variant = "allow"
 
+# Complement runs a dev binary and verifies every signature in a federation
+# snapshot. Keep curve arithmetic fast even with debug assertions enabled.
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+
 [profile.release]
 codegen-units = 1
 lto = true

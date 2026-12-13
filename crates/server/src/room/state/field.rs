@@ -118,6 +118,25 @@ pub async fn get_field_id(event_ty: &StateEventType, state_key: &str) -> AppResu
     Ok(data::room::get_state_field_id(event_ty, state_key).await?)
 }
 
+/// Reuse immutable field IDs within a single snapshot or predecessor walk.
+/// Multiple generations of a state event share the same field.
+#[derive(Default)]
+pub(crate) struct StateFieldIds(HashMap<(StateEventType, String), i64>);
+
+impl StateFieldIds {
+    pub(crate) async fn ensure(&mut self, ty: StateEventType, key: &str) -> AppResult<i64> {
+        use std::collections::hash_map::Entry;
+        match self.0.entry((ty, key.to_owned())) {
+            Entry::Occupied(entry) => Ok(*entry.get()),
+            Entry::Vacant(entry) => {
+                let (ty, key) = entry.key();
+                let id = ensure_field_id(ty, key).await?;
+                Ok(*entry.insert(id))
+            }
+        }
+    }
+}
+
 pub async fn ensure_field_id(event_ty: &StateEventType, state_key: &str) -> AppResult<i64> {
     Ok(data::room::ensure_state_field_id(event_ty, state_key).await?)
 }

@@ -175,6 +175,7 @@ pub(crate) async fn resolve_state_at_incoming(
 ) -> AppResult<Option<IndexMap<i64, OwnedEventId>>> {
     debug!("calculating state at event using state resolve");
     let mut resolving = HashSet::new();
+    let mut fields = state::StateFieldIds::default();
     // Legacy events and deep outlier chains can require walking their predecessor
     // DAG. Bound total work, not only recursion depth, so a wide malicious DAG
     // cannot expand unchecked, and walk iteratively so deep chains never overflow
@@ -248,9 +249,9 @@ pub(crate) async fn resolve_state_at_incoming(
                 if !prev_event.rejected()
                     && let Some(state_key) = &prev_event.state_key
                 {
-                    let state_key_id =
-                        state::ensure_field_id(&prev_event.event_ty.to_string().into(), state_key)
-                            .await?;
+                    let state_key_id = fields
+                        .ensure(prev_event.event_ty.to_string().into(), state_key)
+                        .await?;
                     leaf_state.insert(state_key_id, prev_event.event_id.clone());
                 }
                 resolved_after.insert(prev_event_id, leaf_state.clone());
@@ -303,8 +304,9 @@ pub(crate) async fn resolve_state_at_incoming(
         if !frame.pdu.rejected()
             && let Some(state_key) = &frame.pdu.state_key
         {
-            let state_key_id =
-                state::ensure_field_id(&frame.pdu.event_ty.to_string().into(), state_key).await?;
+            let state_key_id = fields
+                .ensure(frame.pdu.event_ty.to_string().into(), state_key)
+                .await?;
             state_before.insert(state_key_id, frame.pdu.event_id.clone());
         }
         resolved_after.insert(frame.pdu.event_id, state_before.clone());

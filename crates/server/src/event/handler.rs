@@ -761,6 +761,7 @@ async fn process_to_outlier_pdu_inner(
             &version_rules,
             &auth_events,
             &missing_auth_event_ids,
+            staged,
         )
         .await?
     {
@@ -777,14 +778,12 @@ async fn process_to_outlier_pdu_inner(
             }
             // Authorize snapshot outliers directly against their signed auth_events
             // rather than walking prev_events across a chain of frame-less outliers.
-            let mut declared = IndexMap::with_capacity(auth_events.len());
-            for ((ty, key), auth) in &auth_events {
-                declared.insert(
-                    state::ensure_field_id(ty, key).await?,
-                    auth.event_id.clone(),
-                );
-            }
-            auth_check_with_staged(&incoming_pdu, &version_rules, Some(&declared), staged).await
+            check_event_auth(
+                &incoming_pdu,
+                &version_rules.authorization,
+                AuthState::Declared(&auth_events, staged),
+            )
+            .await
         } else {
             auth_check(&incoming_pdu, &version_rules, None).await
         };
@@ -1236,34 +1235,58 @@ pub async fn auth_check(
     version_rules: &RoomVersionRules,
     state_at_incoming_event: Option<&IndexMap<i64, OwnedEventId>>,
 ) -> AppResult<()> {
-    auth_check_with_staged(incoming_pdu, version_rules, state_at_incoming_event, None).await
-}
-
-async fn auth_check_with_staged(
-    incoming_pdu: &PduEvent,
-    version_rules: &RoomVersionRules,
-    state_at_incoming_event: Option<&IndexMap<i64, OwnedEventId>>,
-    staged: Option<&HashMap<OwnedEventId, PduEvent>>,
-) -> AppResult<()> {
-    let auth_rules = &version_rules.authorization;
+    let resolved;
     let state_at_incoming_event = if let Some(state_at_incoming_event) = state_at_incoming_event {
-        state_at_incoming_event.to_owned()
+        state_at_incoming_event
     } else if let Some(state_at_incoming_event) =
         resolve_state_at_incoming(incoming_pdu, version_rules).await?
     {
-        state_at_incoming_event
+        resolved = state_at_incoming_event;
+        &resolved
     } else {
         return Err(AppError::internal(
             "cannot auth check event without state at event",
         ));
     };
 
+    check_event_auth(
+        incoming_pdu,
+        &version_rules.authorization,
+        AuthState::Resolved(state_at_incoming_event),
+    )
+    .await
+}
+
+enum AuthState<'a> {
+    Resolved(&'a IndexMap<i64, OwnedEventId>),
+    // Snapshot auth events are already keyed by (type, state_key). Converting
+    // them to database field IDs and back costs multiple queries per lookup.
+    Declared(
+        &'a HashMap<(StateEventType, String), SnPduEvent>,
+        Option<&'a HashMap<OwnedEventId, PduEvent>>,
+    ),
+}
+
+async fn check_event_auth(
+    incoming_pdu: &PduEvent,
+    auth_rules: &AuthorizationRules,
+    state: AuthState<'_>,
+) -> AppResult<()> {
+    let staged = match &state {
+        AuthState::Resolved(_) => None,
+        AuthState::Declared(_, staged) => *staged,
+    };
     debug!("performing auth check");
     // 11. Check the auth of the event passes based on the state of the event
     event_auth::auth_check(
         auth_rules,
         incoming_pdu,
         &async |event_id| {
+            if let AuthState::Declared(events, _) = &state
+                && let Some(pdu) = events.values().find(|pdu| pdu.event_id == event_id)
+            {
+                return Ok(pdu.pdu.clone());
+            }
             if let Some(pdu) = staged.and_then(|map| map.get(&event_id)) {
                 return Ok(pdu.clone());
             }
@@ -1273,14 +1296,29 @@ async fn auth_check_with_staged(
                 .map_err(|_| StateError::other("missing pdu in auth check event fetch"))
         },
         &async |k, s| {
-            let Ok(state_key_id) = state::ensure_field_id(&k.to_string().into(), &s).await else {
-                warn!("missing field id for state type: {k}, state_key: {s}");
-                return Err(StateError::other(format!(
-                    "missing field id for state type: {k}, state_key: {s}"
-                )));
+            let event_id = match &state {
+                AuthState::Resolved(ids) => {
+                    let field = state::ensure_field_id(&k, &s).await.map_err(|_| {
+                        StateError::other(format!(
+                            "missing field id for state type: {k}, state_key: {s}"
+                        ))
+                    })?;
+                    ids.get(&field)
+                }
+                AuthState::Declared(events, _) => {
+                    if let Some(pdu) = events.get(&(k.clone(), s.clone())) {
+                        if pdu.rejected()
+                            || pdu.room_id != incoming_pdu.room_id
+                            || pdu.event_id == incoming_pdu.event_id
+                        {
+                            return Err(StateError::NotFound(pdu.event_id.clone()));
+                        }
+                        return Ok(pdu.pdu.clone());
+                    }
+                    None
+                }
             };
-
-            match state_at_incoming_event.get(&state_key_id) {
+            match event_id {
                 Some(event_id) if *event_id == incoming_pdu.event_id => {
                     // Never allow an event to authorise against an after-state
                     // snapshot containing itself, and do not silently coerce that
@@ -1291,24 +1329,16 @@ async fn auth_check_with_staged(
                     );
                     Err(StateError::NotFound(event_id.clone()))
                 }
-                Some(event_id) => {
-                    if let Some(pdu) = staged.and_then(|map| map.get(event_id)) {
-                        if !pdu.rejected() && pdu.room_id == incoming_pdu.room_id {
-                            return Ok(pdu.clone());
-                        }
-                        return Err(StateError::NotFound(event_id.clone()));
+                Some(event_id) => match timeline::get_pdu(event_id).await {
+                    Ok(pdu) if !pdu.rejected() && pdu.room_id == incoming_pdu.room_id => {
+                        Ok(pdu.into_inner())
                     }
-                    match timeline::get_pdu(event_id).await {
-                        Ok(pdu) if !pdu.rejected() && pdu.room_id == incoming_pdu.room_id => {
-                            Ok(pdu.into_inner())
-                        }
-                        Ok(_) => Err(StateError::NotFound(event_id.clone())),
-                        Err(e) => {
-                            warn!("failed to get pdu {event_id} for state resolution: {}", e);
-                            Err(StateError::NotFound(event_id.clone()))
-                        }
+                    Ok(_) => Err(StateError::NotFound(event_id.clone())),
+                    Err(e) => {
+                        warn!("failed to get pdu {event_id} for state resolution: {}", e);
+                        Err(StateError::NotFound(event_id.clone()))
                     }
-                }
+                },
                 None => {
                     if auth_rules.room_create_event_id_as_room_id && k == StateEventType::RoomCreate
                     {
@@ -1333,11 +1363,11 @@ async fn auth_check_with_staged(
                     // Substituting current state would apply later memberships or
                     // power levels to historical authorization.
                     warn!(
-                        "missing state key id {state_key_id} for state type: {k}, state_key: {s}, room: {}",
+                        "missing state for state type: {k}, state_key: {s}, room: {}",
                         incoming_pdu.room_id
                     );
                     Err(StateError::other(format!(
-                        "missing state key id {state_key_id} for state type: {k}, state_key: {s}, room: {}",
+                        "missing state for state type: {k}, state_key: {s}, room: {}",
                         incoming_pdu.room_id
                     )))
                 }
@@ -1436,19 +1466,32 @@ async fn validate_room_create_reference(
     version_rules: &RoomVersionRules,
     auth_events: &HashMap<(StateEventType, String), SnPduEvent>,
     missing_auth_event_ids: &[OwnedEventId],
+    staged: Option<&HashMap<OwnedEventId, PduEvent>>,
 ) -> AppResult<Option<String>> {
-    let known_create_id = match crate::room::get_create(room_id).await {
-        Ok(create) => Some(create.event_id.clone()),
-        Err(_) => events::table
-            .filter(events::room_id.eq(room_id))
-            .filter(events::ty.eq("m.room.create"))
-            .filter(events::state_key.eq(""))
-            .filter(events::is_rejected.eq(false))
-            .order_by(events::sn.asc())
-            .select(events::id)
-            .first::<OwnedEventId>(&mut crate::data::db())
-            .await
-            .optional()?,
+    let derived_create_id = if version_rules.authorization.room_create_event_id_as_room_id {
+        EventId::parse(format!("${}", room_id.strip_sigil())).ok()
+    } else {
+        None
+    };
+    let known_create_id = if let Some(create) =
+        derived_create_id.as_ref().and_then(|id| staged?.get(id))
+        && create.event_ty == TimelineEventType::RoomCreate
+    {
+        Some(create.event_id.clone())
+    } else {
+        match crate::room::get_create(room_id).await {
+            Ok(create) => Some(create.event_id.clone()),
+            Err(_) => events::table
+                .filter(events::room_id.eq(room_id))
+                .filter(events::ty.eq("m.room.create"))
+                .filter(events::state_key.eq(""))
+                .filter(events::is_rejected.eq(false))
+                .order_by(events::sn.asc())
+                .select(events::id)
+                .first::<OwnedEventId>(&mut crate::data::db())
+                .await
+                .optional()?,
+        }
     };
 
     if incoming_pdu.event_ty == TimelineEventType::RoomCreate {
@@ -1457,13 +1500,12 @@ async fn validate_room_create_reference(
                 "m.room.create event must not have auth_events".to_owned(),
             ));
         }
-        if version_rules.authorization.room_create_event_id_as_room_id {
-            let expected_v12 = EventId::parse(format!("${}", room_id.strip_sigil())).ok();
-            if expected_v12.as_ref() != Some(&incoming_pdu.event_id) {
-                return Ok(Some(
-                    "incoming event refers to wrong create event".to_owned(),
-                ));
-            }
+        if version_rules.authorization.room_create_event_id_as_room_id
+            && derived_create_id.as_ref() != Some(&incoming_pdu.event_id)
+        {
+            return Ok(Some(
+                "incoming event refers to wrong create event".to_owned(),
+            ));
         }
         if let Some(existing_create_id) = known_create_id
             && existing_create_id != incoming_pdu.event_id
@@ -1476,7 +1518,6 @@ async fn validate_room_create_reference(
     }
 
     if version_rules.authorization.room_create_event_id_as_room_id {
-        let derived_create_id = EventId::parse(format!("${}", room_id.strip_sigil())).ok();
         if auth_events.contains_key(&(StateEventType::RoomCreate, String::new()))
             || known_create_id
                 .as_ref()
