@@ -7,8 +7,9 @@ use serde::Deserialize;
 use super::{
     AdminConfig, BlurhashConfig, CompressionConfig, DbConfig, DelayedEventsConfig,
     DelegatedAuthConfig, FederationConfig, HttpClientConfig, JwtConfig, LoggerConfig, MediaConfig,
-    OidcConfig, PresenceConfig, ProxyConfig, ReadReceiptConfig, RtcConfig, StorageConfig,
-    TurnConfig, TypingConfig, UrlPreviewConfig, WellKnownConfig,
+    OidcConfig, PresenceConfig, ProxyConfig, ReadReceiptConfig, RegistrationMode,
+    RegistrationPolicy, RtcConfig, StorageConfig, TurnConfig, TypingConfig, UrlPreviewConfig,
+    WellKnownConfig,
 };
 use crate::core::serde::{default_false, default_true};
 use crate::core::{OwnedRoomOrAliasId, OwnedServerName, RoomVersionId};
@@ -16,8 +17,6 @@ use crate::env_vars::required_var;
 use crate::macros::config_example;
 use crate::utils::sys;
 use crate::{AppError, AppResult};
-
-use super::{RegistrationMode, RegistrationPolicy};
 
 const DEPRECATED_KEYS: &[&str; 0] = &[];
 
