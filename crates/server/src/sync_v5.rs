@@ -2012,6 +2012,27 @@ async fn fetch_subscriptions(
     Ok(known_subscription_rooms)
 }
 
+// A field absent from this sync can be created on another worker before
+// the next request. Never let a cached miss outlive the response.
+async fn required_field_id(
+    misses: &mut HashSet<(StateEventType, String)>,
+    ty: &StateEventType,
+    key: &str,
+) -> AppResult<Option<i64>> {
+    let field = (ty.clone(), key.to_owned());
+    if misses.contains(&field) {
+        return Ok(None);
+    }
+    match state::get_field_id(ty, key).await {
+        Ok(id) => Ok(Some(id)),
+        Err(error) if error.is_not_found() => {
+            misses.insert(field);
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn process_rooms(
     SyncInfo {
@@ -2047,6 +2068,7 @@ async fn process_rooms(
     let acknowledged = entry.lock().unwrap().required_state_by_room.clone();
     let mut requested_state = RequiredStateMap::new();
     let mut sent_state = RequiredStateMap::new();
+    let mut field_misses = HashSet::new();
     let receipts_enabled = req_body.extensions.receipts.enabled.unwrap_or(false);
 
     for (
@@ -2247,12 +2269,11 @@ async fn process_rooms(
             }
         }
 
-        let mut candidates = BTreeMap::new();
-        let mut full_state = None;
+        let mut candidates: BTreeMap<(String, String), state::CompressedEvent> = BTreeMap::new();
         let mut lazy_senders_collected = false;
         // An invited or knocking user is sent the stripped state only, not the room's state.
         let own_membership = (StateEventType::RoomMember, "$ME".to_owned());
-        let required_state: Vec<_> = if is_member {
+        let required_state_specs: Vec<_> = if is_member {
             required_state.iter().collect()
         } else if has_left
             && required_state.iter().any(|(event_type, key)| {
@@ -2265,103 +2286,158 @@ async fn process_rooms(
         } else {
             Vec::new()
         };
-        for (event_type, key) in required_state {
-            let pdus: Vec<_> = match key.as_str() {
-                "$LAZY" if *event_type == StateEventType::RoomMember => {
-                    if lazy_senders_collected {
-                        continue;
-                    }
-                    lazy_senders_collected = true;
-                    // The users the timeline names: its senders, and the targets of its
-                    // membership events. An invite, kick or ban by another user changes the
-                    // target's membership, which reaches the client only as state.
-                    let mut users = BTreeSet::new();
-                    for pdu in timeline.events.values() {
-                        users.insert(pdu.sender.clone());
-                        if pdu.event_ty == TimelineEventType::RoomMember
-                            && let Some(Ok(target)) = pdu.state_key.as_deref().map(UserId::parse)
+        if !required_state_specs.is_empty()
+            && let Ok(frame) = room::get_frame_id(room_id, None).await
+        {
+            let layers = state::load_frame_info_arc(frame).await?;
+            let full_state_compressed = std::sync::Arc::clone(
+                &layers.last().expect("there is always one layer").full_state,
+            );
+            let mut full_state_fields = None;
+            for (event_type, key) in required_state_specs {
+                match key.as_str() {
+                    "$LAZY" if *event_type == StateEventType::RoomMember => {
+                        if lazy_senders_collected {
+                            continue;
+                        }
+                        lazy_senders_collected = true;
+                        // The users the timeline names: its senders, and the targets of its
+                        // membership events. An invite, kick or ban by another user changes the
+                        // target's membership, which reaches the client only as state.
+                        let mut users = BTreeSet::new();
+                        for pdu in timeline.events.values() {
+                            users.insert(pdu.sender.clone());
+                            if pdu.event_ty == TimelineEventType::RoomMember
+                                && let Some(Ok(target)) =
+                                    pdu.state_key.as_deref().map(UserId::parse)
+                            {
+                                users.insert(target);
+                            }
+                        }
+                        #[cfg(feature = "unstable-msc4480")]
+                        let users = {
+                            let mut all = users;
+                            if let Some(senders_in_sticky) = sticky_offer.senders.get(room_id) {
+                                all.extend(senders_in_sticky.iter().cloned());
+                            }
+                            all
+                        };
+                        for user in users
+                            .into_iter()
+                            .take(if cfg!(feature = "unstable-msc4480") {
+                                200
+                            } else {
+                                100
+                            })
                         {
-                            users.insert(target);
+                            if let Some(field_id) =
+                                required_field_id(&mut field_misses, event_type, user.as_str())
+                                    .await?
+                                && let Some(compressed) =
+                                    state::find_compressed_event(&full_state_compressed, field_id)
+                            {
+                                candidates.insert(
+                                    (event_type.to_string(), user.as_str().to_owned()),
+                                    compressed,
+                                );
+                            }
                         }
                     }
-                    #[cfg(feature = "unstable-msc4480")]
-                    let users = {
-                        let mut all = users;
-                        if let Some(senders_in_sticky) = sticky_offer.senders.get(room_id) {
-                            all.extend(senders_in_sticky.iter().cloned());
+                    "*" => {
+                        if full_state_fields.is_none() {
+                            let field_ids: Vec<i64> = full_state_compressed
+                                .iter()
+                                .map(state::CompressedEvent::field_id)
+                                .collect();
+                            full_state_fields = Some(state::get_fields(&field_ids).await?);
                         }
-                        all
-                    };
-                    let mut members = Vec::new();
-                    for user in users
-                        .into_iter()
-                        .take(if cfg!(feature = "unstable-msc4480") {
-                            200
-                        } else {
-                            100
-                        })
-                    {
-                        if let Ok(pdu) =
-                            room::get_state(room_id, event_type, user.as_str(), None).await
+                        if let Some(fields) = &full_state_fields {
+                            for compressed in full_state_compressed.iter() {
+                                if let Some(field) = fields.get(&compressed.field_id())
+                                    && field.event_ty == *event_type
+                                {
+                                    candidates.insert(
+                                        (field.event_ty.to_string(), field.state_key.clone()),
+                                        *compressed,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    "$ME" => {
+                        if let Some(field_id) =
+                            required_field_id(&mut field_misses, event_type, sender_id.as_str())
+                                .await?
+                            && let Some(compressed) =
+                                state::find_compressed_event(&full_state_compressed, field_id)
                         {
-                            members.push(pdu);
+                            candidates.insert(
+                                (event_type.to_string(), sender_id.as_str().to_owned()),
+                                compressed,
+                            );
                         }
                     }
-                    members
-                }
-                "*" => {
-                    if full_state.is_none()
-                        && let Ok(frame) = room::get_frame_id(room_id, None).await
-                    {
-                        full_state = state::get_full_state(frame).await.ok();
+                    key => {
+                        if let Some(field_id) =
+                            required_field_id(&mut field_misses, event_type, key).await?
+                            && let Some(compressed) =
+                                state::find_compressed_event(&full_state_compressed, field_id)
+                        {
+                            candidates.insert((event_type.to_string(), key.to_owned()), compressed);
+                        }
                     }
-                    full_state
-                        .as_ref()
-                        .into_iter()
-                        .flat_map(|state| state.iter())
-                        .filter(|((ty, _), _)| ty == event_type)
-                        .map(|(_, pdu)| pdu.clone())
-                        .collect()
-                }
-                "$ME" => room::get_state(room_id, event_type, sender_id.as_str(), None)
-                    .await
-                    .into_iter()
-                    .collect(),
-                key => room::get_state(room_id, event_type, key, None)
-                    .await
-                    .into_iter()
-                    .collect(),
-            };
-            for pdu in pdus {
-                if let Some(state_key) = pdu.state_key.clone() {
-                    candidates.insert((pdu.event_ty.to_string(), state_key), pdu);
                 }
             }
         }
-        let mut required_state = Vec::new();
-        for ((ty, key), pdu) in candidates {
+        // Compare event_sn against acknowledged state before loading any PDU from PostgreSQL.
+        let mut to_load = Vec::new();
+        for ((ty, key), compressed) in candidates {
+            let event_sn = compressed.event_sn();
             requested_state
                 .entry(room_id.clone())
                 .or_default()
                 .entry(ty.clone())
                 .or_default()
-                .insert(key.clone(), pdu.event_sn);
+                .insert(key.clone(), event_sn);
             if !is_new
                 && acknowledged
                     .get(room_id)
                     .and_then(|types| types.get(&ty))
                     .and_then(|keys| keys.get(&key))
-                    == Some(&pdu.event_sn)
+                    == Some(&event_sn)
             {
                 continue;
             }
-            sent_state
-                .entry(room_id.clone())
-                .or_default()
-                .entry(ty)
-                .or_default()
-                .insert(key, pdu.event_sn);
-            required_state.push(pdu.to_sync_state_event_for(sender_id, Some(device_id)));
+            let (_, event_id) = compressed.split().await?;
+            to_load.push((ty, key, event_sn, event_id));
+        }
+        let mut required_state = Vec::new();
+        if !to_load.is_empty() {
+            let mut unique_ids = Vec::with_capacity(to_load.len());
+            let mut seen_ids = HashSet::with_capacity(to_load.len());
+            for (_, _, _, event_id) in &to_load {
+                if seen_ids.insert(event_id.clone()) {
+                    unique_ids.push(event_id.clone());
+                }
+            }
+            let loaded_pdus: std::collections::HashMap<OwnedEventId, crate::SnPduEvent> =
+                room::timeline::get_pdus(&unique_ids)
+                    .await?
+                    .into_iter()
+                    .map(|pdu| (pdu.event_id.clone(), pdu))
+                    .collect();
+            for (ty, key, event_sn, event_id) in to_load {
+                let Some(pdu) = loaded_pdus.get(&event_id) else {
+                    continue;
+                };
+                sent_state
+                    .entry(room_id.clone())
+                    .or_default()
+                    .entry(ty)
+                    .or_default()
+                    .insert(key, event_sn);
+                required_state.push(pdu.to_sync_state_event_for(sender_id, Some(device_id)));
+            }
         }
         if !is_initial
             && timeline.events.is_empty()
