@@ -977,29 +977,33 @@ async fn load_joined_room_with_frames(
                 let response_frame = if full_state {
                     Some(current_frame_id)
                 } else if let Some((_, first_event)) = timeline.events.first() {
-                    match state::get_pdu_before_frame_id(&first_event.event_id).await {
-                        Ok(frame_id) => Some(frame_id),
-                        Err(e) if e.is_not_found() => {
-                            if first_event.state_key.is_none() {
-                                match state::get_pdu_frame_id(&first_event.event_id).await {
-                                    Ok(frame_id) => Some(frame_id),
-                                    Err(err) if err.is_not_found() => Some(current_frame_id),
-                                    Err(err) => return Err(err),
-                                }
-                            } else if let Some(pub_sn) =
-                                room::timeline::publication::position(room_id, first_event.event_sn)
-                                    .await?
-                                && pub_sn > 0
-                            {
-                                captured_sync_frames(&[room_id.to_owned()], pub_sn - 1)
-                                    .await?
-                                    .remove(room_id)
-                                    .map(|p| p.frame_id)
-                            } else {
-                                None
-                            }
+                    // Live events can come from a concurrent DAG branch. Use the
+                    // resolved publication snapshot, not the branch's local state.
+                    if let Some(position) =
+                        timeline::publication::position(room_id, first_event.event_sn).await?
+                    {
+                        // At creation there is no earlier state. Preserve the
+                        // room-name echo for filtered timelines starting with a name.
+                        let inclusive = matches!(
+                            first_event.event_ty,
+                            TimelineEventType::RoomCreate | TimelineEventType::RoomName
+                        );
+                        let until = if inclusive {
+                            position
+                        } else {
+                            position.saturating_sub(1)
+                        };
+                        captured_sync_frames(&[room_id.to_owned()], until)
+                            .await?
+                            .remove(room_id)
+                            .map(|publication| publication.frame_id)
+                    } else {
+                        // Backfilled history has no live publication position.
+                        match state::get_pdu_before_frame_id(&first_event.event_id).await {
+                            Ok(frame) => Some(frame),
+                            Err(error) if error.is_not_found() => None,
+                            Err(error) => return Err(error),
                         }
-                        Err(e) => return Err(e),
                     }
                 } else {
                     Some(current_frame_id)
@@ -1026,10 +1030,13 @@ async fn load_joined_room_with_frames(
                             .get(state_key_id)
                             .ok_or(diesel::result::Error::NotFound)?;
 
-                        // skip room name type is just for pass
-                        // TestSyncOmitsStateChangeOnFilteredEvents test
+                        // Retain the creation baseline and the room name even
+                        // when they also appear at the start of the timeline.
                         if timeline_pdu_ids.contains(event_id)
-                            && *event_ty != StateEventType::RoomName
+                            && !matches!(
+                                event_ty,
+                                StateEventType::RoomName | StateEventType::RoomCreate
+                            )
                         {
                             continue;
                         }
