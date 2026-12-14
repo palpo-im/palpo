@@ -1,0 +1,1 @@
+DROP TRIGGER IF EXISTS palpo_sync_wakeup_notify ON event_receipts_notification_cursors;

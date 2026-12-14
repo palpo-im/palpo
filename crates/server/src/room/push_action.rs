@@ -149,6 +149,8 @@ async fn upsert_push_action_locked(
     .bind::<BigInt, _>(stream_ordering)
     .execute(conn)
     .await?;
+    crate::data::room::receipt::publish_notification_change_with_conn(conn, user_id, room_id)
+        .await?;
     Ok(())
 }
 
@@ -304,16 +306,8 @@ pub async fn remove_actions_for_event_with_conn(
         .execute(conn)
         .await?;
         refresh_locked(conn, &user_id, room_id).await?;
-        diesel::sql_query(
-            "INSERT INTO event_receipts_notification_cursors (user_id, room_id, sn) \
-             VALUES ($1, $2, nextval('occur_sn_seq')) \
-             ON CONFLICT (user_id, room_id) DO UPDATE \
-             SET sn = GREATEST(event_receipts_notification_cursors.sn, EXCLUDED.sn)",
-        )
-        .bind::<Text, _>(user_id.as_str())
-        .bind::<Text, _>(room_id.as_str())
-        .execute(conn)
-        .await?;
+        crate::data::room::receipt::publish_notification_change_with_conn(conn, &user_id, room_id)
+            .await?;
     }
 
     Ok(())
@@ -410,7 +404,12 @@ pub async fn remove_actions_for_room(user_id: &UserId, room_id: &RoomId) -> AppR
             .bind::<Text, _>(room_id.as_str())
             .execute(conn)
             .await?;
-            refresh_locked(conn, user_id, room_id).await
+            refresh_locked(conn, user_id, room_id).await?;
+            crate::data::room::receipt::publish_notification_change_with_conn(
+                conn, user_id, room_id,
+            )
+            .await?;
+            Ok(())
         })
         .await
 }
@@ -419,7 +418,12 @@ pub async fn refresh_notify_summary(user_id: &UserId, room_id: &RoomId) -> AppRe
     crate::data::db()
         .transaction::<_, AppError, _>(async |conn| {
             lock_summary(conn, user_id, room_id).await?;
-            refresh_locked(conn, user_id, room_id).await
+            refresh_locked(conn, user_id, room_id).await?;
+            crate::data::room::receipt::publish_notification_change_with_conn(
+                conn, user_id, room_id,
+            )
+            .await?;
+            Ok(())
         })
         .await
 }

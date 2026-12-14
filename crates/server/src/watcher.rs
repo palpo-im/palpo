@@ -343,6 +343,8 @@ pub(crate) struct WatchSnapshot {
     #[diesel(sql_type = diesel::sql_types::BigInt)]
     account_data_sn: i64,
     #[diesel(sql_type = diesel::sql_types::BigInt)]
+    notification_cursor_sn: i64,
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
     profile_sn: i64,
 }
 
@@ -364,6 +366,7 @@ impl WatchSnapshot {
             || self.event_sn > previous.event_sn
             || self.sticky_sn > previous.sticky_sn
             || self.account_data_sn > previous.account_data_sn
+            || self.notification_cursor_sn > previous.notification_cursor_sn
             || self.profile_sn > previous.profile_sn
     }
 }
@@ -411,6 +414,7 @@ pub(crate) async fn load_watch_snapshot(
           COALESCE((SELECT MAX(live_published_sn) FROM event_points WHERE live_published_sn IS NOT NULL AND room_id IN (SELECT room_id FROM watched_rooms)), 0) AS event_sn,
           COALESCE((SELECT MAX(deliver_sn) FROM event_stickies WHERE deliver_sn IS NOT NULL AND room_id IN (SELECT room_id FROM watched_rooms)), 0) AS sticky_sn,
           COALESCE((SELECT MAX(occur_sn) FROM user_datas WHERE user_id = $1), 0) AS account_data_sn,
+          COALESCE((SELECT MAX(sn) FROM event_receipts_notification_cursors WHERE user_id = $1), 0) AS notification_cursor_sn,
           CASE WHEN $3 THEN COALESCE((
             SELECT MAX(occur_sn) FROM user_profile_changes WHERE user_id = $1 OR user_id IN (SELECT user_id FROM shared_users)
           ), 0) ELSE 0 END AS profile_sn",

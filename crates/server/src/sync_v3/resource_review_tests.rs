@@ -208,7 +208,7 @@ async fn filtered_batch() {
     assert_eq!(
         spy.snapshot()
             .iter()
-            .filter(|q| q.contains("DISTINCT ON"))
+            .filter(|q| q.contains("CROSS JOIN LATERAL"))
             .count(),
         2
     );
@@ -534,6 +534,29 @@ async fn notification_queries() {
     let thread_args: SyncEventsReqArgs =
         serde_json::from_value(json!({"since":since,"filter":thread_filter.to_string()})).unwrap();
     spy.reset();
+    // Without a notification cursor advance, unchanged rooms are skipped even with
+    // unread_thread_notifications enabled.
+    let quiet_threads = sync_events(&sender, "D".into(), &thread_args)
+        .await
+        .unwrap();
+    assert!(quiet_threads.rooms.join.is_empty());
+    assert!(
+        !spy.snapshot()
+            .iter()
+            .any(|q| q.contains("event_push_summaries"))
+    );
+
+    // Advancing the notification cursor (as push-action writes do) causes the room to
+    // be loaded with its thread notification counts.
+    crate::data::db()
+        .transaction::<_, crate::AppError, _>(async |conn| {
+            crate::data::room::receipt::publish_notification_change_with_conn(conn, &sender, &room)
+                .await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    spy.reset();
     let threads = sync_events(&sender, "D".into(), &thread_args)
         .await
         .unwrap();
@@ -546,8 +569,7 @@ async fn notification_queries() {
         body.unread_thread_notifications[&root].highlight_count,
         Some(1)
     );
-    assert!(body.unread_notifications.notification_count.is_none());
-    assert!(body.unread_count.is_none());
+    assert!(body.unread_notifications.notification_count.is_some());
     assert_eq!(
         spy.snapshot()
             .iter()

@@ -11,13 +11,14 @@ use serde_json::{Value, json};
 use super::*;
 use crate::core::UnixMillis;
 
-const EXPECTED_TRIGGER_TABLES: [&str; 14] = [
+const EXPECTED_TRIGGER_TABLES: [&str; 15] = [
     "device_inboxes",
     "e2e_fallback_keys",
     "e2e_key_change_history",
     "e2e_one_time_keys",
     "event_points",
     "event_receipts",
+    "event_receipts_notification_cursors",
     "event_stickies",
     "room_invite_admissions",
     "room_typings",
