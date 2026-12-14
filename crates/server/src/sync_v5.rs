@@ -279,7 +279,6 @@ struct PendingPresenceUsers {
     removed: BTreeSet<OwnedUserId>,
 }
 
-#[cfg(feature = "unstable-msc4494")]
 fn require_list_window_acknowledgements(cached: &mut SlidingSyncCache) {
     if !cached.list_window_acknowledgements {
         cached.list_windows.clear();
@@ -1070,15 +1069,12 @@ fn apply_acknowledgements(cached: &mut SlidingSyncCache, since: &crate::event::S
         // been prepared concurrently or lost in transit; replay is safe.
         cached.pending_required_state.clear();
     }
-    #[cfg(feature = "unstable-msc4494")]
+    require_list_window_acknowledgements(cached);
+    if let Some(token) = since.original.as_deref()
+        && let Some(windows) = cached.pending_list_windows.remove(token)
     {
-        require_list_window_acknowledgements(cached);
-        if let Some(token) = since.original.as_deref()
-            && let Some(windows) = cached.pending_list_windows.remove(token)
-        {
-            cached.list_windows.extend(windows);
-            cached.pending_list_windows.clear();
-        }
+        cached.list_windows.extend(windows);
+        cached.pending_list_windows.clear();
     }
     #[cfg(feature = "unstable-msc4262")]
     acknowledge_profile_updates(cached, since.event_sn);
@@ -1102,14 +1098,11 @@ async fn acknowledge_connection_deliveries(
             .original
             .as_deref()
             .is_some_and(|token| cached.pending_required_state.contains_key(token));
-        #[cfg(feature = "unstable-msc4494")]
         let needs_list_windows = !cached.list_window_acknowledgements
             || since
                 .original
                 .as_deref()
                 .is_some_and(|token| cached.pending_list_windows.contains_key(token));
-        #[cfg(not(feature = "unstable-msc4494"))]
-        let needs_list_windows = false;
         #[cfg(feature = "unstable-msc4262")]
         let needs_profiles = profile_acknowledgement_due(&cached, since.event_sn);
         #[cfg(not(feature = "unstable-msc4262"))]
@@ -1336,6 +1329,17 @@ async fn sync_events_at_position(
         snapshot: Default::default(),
     };
 
+    let previous_list_windows = load_or_create_connection(
+        &sender_id.to_owned(),
+        &device_id.to_owned(),
+        &req_body.conn_id,
+    )
+    .await
+    .lock()
+    .unwrap()
+    .list_windows
+    .clone();
+
     // Fast path: client's pos is ahead of curr_sn (the typical idle case where
     // a client immediately re-polls with the pos we just handed it). There are
     // no new events to deliver, but selected invitations or profiles may still
@@ -1347,25 +1351,9 @@ async fn sync_events_at_position(
     // request flood.
     if since_sn > curr_sn {
         let mut res = SyncEventsResBody::new(next_batch.to_string());
-        #[cfg(feature = "unstable-msc4494")]
-        let previous_list_windows = load_or_create_connection(
-            &sender_id.to_owned(),
-            &device_id.to_owned(),
-            &req_body.conn_id,
-        )
-        .await
-        .lock()
-        .unwrap()
-        .list_windows
-        .clone();
-        #[cfg(feature = "unstable-msc4494")]
         let mut lists_owe_update = false;
-        #[cfg(not(feature = "unstable-msc4494"))]
-        let lists_owe_update = false;
         #[cfg(feature = "unstable-msc4262")]
         let profiles_enabled = req_body.extensions.profiles.enabled.unwrap_or(false);
-        #[cfg(not(feature = "unstable-msc4262"))]
-        let profiles_enabled = false;
         #[cfg(feature = "unstable-msc4559")]
         let presence_enabled = req_body.extensions.presence.enabled.unwrap_or(false);
         #[cfg(not(feature = "unstable-msc4559"))]
@@ -1380,53 +1368,40 @@ async fn sync_events_at_position(
         let mut room_subset = BTreeSet::new();
         for (list_id, list) in &req_body.lists {
             let mut active_rooms = activity.candidates(list, &dm_rooms).await;
-            if cfg!(feature = "unstable-msc4494")
-                || profiles_enabled
-                || presence_enabled
-                || active_rooms
-                    .iter()
-                    .any(|room_id| invite_snapshot.has_pending_delivery(room_id))
-            {
-                activity.sort(&mut active_rooms).await?;
-                let mut selected = BTreeSet::new();
-                #[cfg(feature = "unstable-msc4494")]
-                let mut window = ListWindow::new();
-                let ranges = if list.ranges.is_empty() {
-                    vec![(0, 50)]
-                } else {
-                    list.ranges.clone()
-                };
-                for (start, inclusive_end) in ranges {
-                    let start = start.min(active_rooms.len());
-                    let end = inclusive_end.saturating_add(1).min(active_rooms.len());
-                    if start < end {
-                        #[cfg(feature = "unstable-msc4494")]
-                        window.extend(
-                            (start..end).zip(
-                                active_rooms[start..end]
-                                    .iter()
-                                    .map(|room_id| (*room_id).to_owned()),
-                            ),
-                        );
-                        selected.extend(
+            activity.sort(&mut active_rooms).await?;
+            let mut selected = BTreeSet::new();
+            let mut window = ListWindow::new();
+            let ranges = if list.ranges.is_empty() {
+                vec![(0, 50)]
+            } else {
+                list.ranges.clone()
+            };
+            for (start, inclusive_end) in ranges {
+                let start = start.min(active_rooms.len());
+                let end = inclusive_end.saturating_add(1).min(active_rooms.len());
+                if start < end {
+                    window.extend(
+                        (start..end).zip(
                             active_rooms[start..end]
                                 .iter()
                                 .map(|room_id| (*room_id).to_owned()),
-                        );
-                    }
+                        ),
+                    );
+                    selected.extend(
+                        active_rooms[start..end]
+                            .iter()
+                            .map(|room_id| (*room_id).to_owned()),
+                    );
                 }
-                #[cfg(feature = "unstable-msc4494")]
-                {
-                    lists_owe_update |= previous_list_windows.get(list_id) != Some(&window);
-                }
-                invites_owe_delivery |= selected
-                    .iter()
-                    .any(|room_id| invite_snapshot.has_pending_delivery(room_id));
-                #[cfg(feature = "unstable-msc4262")]
-                if profiles_enabled {
-                    room_subset.extend(selected.iter().cloned());
-                    listed_rooms.insert(list_id.clone(), selected);
-                }
+            }
+            lists_owe_update |= previous_list_windows.get(list_id) != Some(&window);
+            invites_owe_delivery |= selected
+                .iter()
+                .any(|room_id| invite_snapshot.has_pending_delivery(room_id));
+            #[cfg(feature = "unstable-msc4262")]
+            if profiles_enabled {
+                room_subset.extend(selected.iter().cloned());
+                listed_rooms.insert(list_id.clone(), selected);
             }
             res.lists.insert(
                 list_id.clone(),
@@ -1523,6 +1498,24 @@ async fn sync_events_at_position(
         &mut res_body,
     )
     .await?;
+
+    // known_rooms is updated when sending a response. Only the returned pos
+    // confirms delivery, so replay snapshots for rooms outside the last
+    // acknowledged window even when the previous attempt already selected them.
+    for (list_id, selected) in &listed_rooms {
+        let acknowledged: BTreeSet<_> = previous_list_windows
+            .get(list_id)
+            .into_iter()
+            .flat_map(|window| window.values())
+            .collect();
+        for room_id in selected {
+            if !acknowledged.contains(room_id)
+                && let Some(room) = todo_rooms.get_mut(room_id)
+            {
+                room.room_since_sn = 0;
+            }
+        }
+    }
 
     let known_subscription_rooms =
         fetch_subscriptions(sync_info, &all_invited_rooms, &mut todo_rooms, known_rooms).await?;
@@ -1765,7 +1758,6 @@ fn window_from_sync_ops(ops: &[SyncListOp]) -> ListWindow {
 
 /// Static SYNC operations are not updates; changed positions must reach the client
 /// even if there are no new room events and the list count has not changed.
-#[cfg(feature = "unstable-msc4494")]
 pub(crate) fn has_list_window_updates(
     response: &SyncEventsResBody,
     previous: &ListWindows,
@@ -1786,47 +1778,36 @@ fn apply_list_windows_sent(
     base: &str,
     fresh_suffix: &str,
 ) -> String {
-    #[cfg(feature = "unstable-msc4494")]
+    if windows
+        .iter()
+        .all(|(id, window)| cached.list_windows.get(id) == Some(window))
     {
-        if windows
-            .iter()
-            .all(|(id, window)| cached.list_windows.get(id) == Some(window))
-        {
-            return base.to_owned();
-        }
-        let fresh = format!("{base}_w{fresh_suffix}");
-        let token = cached
-            .pending_list_windows
-            .iter()
-            .find(|(token, offered)| {
-                // State delivery certifies this exact response payload.
-                // Another response with the same list window must not
-                // borrow its token and acknowledge state it never sent.
-                !cached.pending_required_state.contains_key(*token)
-                    && token
-                        .strip_prefix(base)
-                        .is_some_and(|suffix| suffix.starts_with("_w"))
-                    && **offered == *windows
-            })
-            .map(|(token, _)| token.clone())
-            .unwrap_or(fresh);
-        // Eviction only causes a safe refresh, never an acknowledgement.
-        if cached.pending_list_windows.len() >= 16 {
-            cached.pending_list_windows.clear();
-        }
-        cached
-            .pending_list_windows
-            .insert(token.clone(), windows.clone());
-        token
+        return base.to_owned();
     }
-    #[cfg(not(feature = "unstable-msc4494"))]
-    {
-        let _ = fresh_suffix;
-        cached.list_window_acknowledgements = false;
+    let fresh = format!("{base}_w{fresh_suffix}");
+    let token = cached
+        .pending_list_windows
+        .iter()
+        .find(|(token, offered)| {
+            // State delivery certifies this exact response payload.
+            // Another response with the same list window must not
+            // borrow its token and acknowledge state it never sent.
+            !cached.pending_required_state.contains_key(*token)
+                && token
+                    .strip_prefix(base)
+                    .is_some_and(|suffix| suffix.starts_with("_w"))
+                && **offered == *windows
+        })
+        .map(|(token, _)| token.clone())
+        .unwrap_or(fresh);
+    // Eviction only causes a safe refresh, never an acknowledgement.
+    if cached.pending_list_windows.len() >= 16 {
         cached.pending_list_windows.clear();
-        cached.list_windows.extend(windows.clone());
-        base.to_owned()
     }
+    cached
+        .pending_list_windows
+        .insert(token.clone(), windows.clone());
+    token
 }
 
 async fn record_list_windows_sent(
@@ -2826,7 +2807,6 @@ pub async fn update_sync_request_with_cache_and_generation(
     let original = req_body.clone();
     let (merged, known, list_counts, list_windows, generation) =
         update_connection_if_changed(&user_id, &device_id, &original.conn_id, |cached| {
-            #[cfg(feature = "unstable-msc4494")]
             require_list_window_acknowledgements(cached);
             let mut req_body = original.clone();
             let mut reset_required_state = false;
@@ -3586,6 +3566,157 @@ mod tests {
         assert_eq!(
             bad.take_json::<Value>().await.unwrap()["errcode"],
             "M_INVALID_PARAM"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL"]
+    async fn database_idle_sync_delivers_growing_room_list() {
+        use salvo::prelude::*;
+        use salvo::test::{ResponseExt, TestClient};
+        use serde_json::{Value, json};
+
+        crate::test_database::init();
+        crate::config::CONFIG.get_or_init(|| {
+            serde_json::from_value(json!({
+                "server_name": "growlist.example",
+                "db": {"url": "unused-test-config"},
+                "ip_range_denylist": [],
+            }))
+            .unwrap()
+        });
+        let service = Service::new(crate::routing::root());
+        let sync_url =
+            "http://localhost/_matrix/client/unstable/org.matrix.simplified_msc3575/sync";
+
+        let alice =
+            crate::core::UserId::parse(format!("@grow_alice:{}", crate::config::server_name()))
+                .unwrap();
+        crate::data::user::create_user(&crate::data::user::NewDbUser {
+            id: alice.clone(),
+            ty: None,
+            is_admin: false,
+            is_guest: false,
+            is_local: true,
+            localpart: alice.localpart().to_owned(),
+            server_name: alice.server_name().to_owned(),
+            appservice_id: None,
+            created_at: crate::core::UnixMillis::now(),
+        })
+        .await
+        .unwrap();
+        let dev: crate::core::OwnedDeviceId = "D".into();
+        crate::data::user::device::create_device(&alice, &dev, "grow-alice-tok", None, None)
+            .await
+            .unwrap();
+
+        let mut room_ids = Vec::new();
+        for i in 0..3 {
+            let mut res = TestClient::post("http://localhost/_matrix/client/v3/createRoom")
+                .add_header("Authorization", "Bearer grow-alice-tok", true)
+                .json(&json!({"name": format!("Grow Room {i}")}))
+                .send(&service)
+                .await;
+            assert_eq!(res.status_code, Some(StatusCode::OK));
+            room_ids.push(
+                res.take_json::<Value>().await.unwrap()["room_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            );
+        }
+
+        // 1. Initial sync asks for range [0, 0] -> receives 1 room and count=3.
+        let mut s1 = TestClient::post(format!("{sync_url}?timeout=0"))
+            .add_header("Authorization", "Bearer grow-alice-tok", true)
+            .json(&json!({
+                "conn_id": "grow-conn",
+                "lists": {
+                    "all": {
+                        "ranges": [[0, 0]],
+                        "timeline_limit": 0
+                    }
+                }
+            }))
+            .send(&service)
+            .await;
+        assert_eq!(s1.status_code, Some(StatusCode::OK));
+        let b1 = s1.take_json::<Value>().await.unwrap();
+        assert_eq!(b1["lists"]["all"]["count"], 3, "{b1}");
+        assert_eq!(b1["rooms"].as_object().unwrap().len(), 1, "{b1}");
+        let pos1 = b1["pos"].as_str().unwrap().to_owned();
+
+        // 2. Idle poll grows range to [0, 2] at the same event position -> must deliver the 2 new
+        //    rooms with initial=true!
+        let mut s2 = TestClient::post(format!("{sync_url}?timeout=0&pos={pos1}"))
+            .add_header("Authorization", "Bearer grow-alice-tok", true)
+            .json(&json!({
+                "conn_id": "grow-conn",
+                "lists": {
+                    "all": {
+                        "ranges": [[0, 2]],
+                        "timeline_limit": 0
+                    }
+                }
+            }))
+            .send(&service)
+            .await;
+        assert_eq!(s2.status_code, Some(StatusCode::OK));
+        let b2 = s2.take_json::<Value>().await.unwrap();
+        assert_eq!(b2["lists"]["all"]["count"], 3, "{b2}");
+        // The first room was already acknowledged by pos1. It may appear
+        // in the expanded response but need not be replayed on retry.
+        room_ids.retain(|id| b1["rooms"].get(id).is_none());
+        assert_eq!(room_ids.len(), 2, "{b1}");
+        for id in &room_ids {
+            assert_eq!(b2["rooms"][id]["initial"], true, "{b2}");
+        }
+        let pos2 = b2["pos"].as_str().unwrap().to_owned();
+
+        // 3. Retry with pos1 (simulating dropped s2 response) must still deliver the new window!
+        let mut s2_retry = TestClient::post(format!("{sync_url}?timeout=0&pos={pos1}"))
+            .add_header("Authorization", "Bearer grow-alice-tok", true)
+            .json(&json!({
+                "conn_id": "grow-conn",
+                "lists": {
+                    "all": {
+                        "ranges": [[0, 2]],
+                        "timeline_limit": 0
+                    }
+                }
+            }))
+            .send(&service)
+            .await;
+        assert_eq!(s2_retry.status_code, Some(StatusCode::OK));
+        let b2_retry = s2_retry.take_json::<Value>().await.unwrap();
+        assert!(
+            room_ids
+                .iter()
+                .all(|id| b2_retry["rooms"][id]["initial"] == true),
+            "unacknowledged grown range must be re-sent on retry: {b2_retry}"
+        );
+
+        // 4. Acknowledging pos2 with unchanged range [0, 2] returns count only (idle fast path).
+        let mut s3 = TestClient::post(format!("{sync_url}?timeout=0&pos={pos2}"))
+            .add_header("Authorization", "Bearer grow-alice-tok", true)
+            .json(&json!({
+                "conn_id": "grow-conn",
+                "lists": {
+                    "all": {
+                        "ranges": [[0, 2]],
+                        "timeline_limit": 0
+                    }
+                }
+            }))
+            .send(&service)
+            .await;
+        assert_eq!(s3.status_code, Some(StatusCode::OK));
+        let b3 = s3.take_json::<Value>().await.unwrap();
+        assert_eq!(b3["lists"]["all"]["count"], 3, "{b3}");
+        assert!(
+            b3.get("rooms")
+                .is_none_or(|r| r.as_object().unwrap().is_empty()),
+            "acknowledged unchanged range must return count only: {b3}"
         );
     }
 
