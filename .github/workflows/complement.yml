@@ -11,6 +11,9 @@ env:
 on:
   workflow_call:
     inputs:
+      revision:
+        type: string
+        required: false
       require_clean_suite:
         type: boolean
         default: true
@@ -50,6 +53,8 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.revision || github.sha }}
       - uses: actions/setup-go@v7
         with:
           go-version: stable
@@ -102,6 +107,8 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.revision || github.sha }}
       - uses: actions/setup-go@v7
         with:
           go-version: stable
@@ -154,6 +161,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.revision || github.sha }}
 
       - name: Install Go
         uses: actions/setup-go@v7
@@ -256,6 +265,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.revision || github.sha }}
 
       - name: Test mixed federation results gate
         run: python3 -m unittest discover -s tests -p 'mixed_federation*_test.py'
