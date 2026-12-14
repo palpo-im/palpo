@@ -3588,13 +3588,12 @@ mod tests {
         assert_eq!(s2.status_code, Some(StatusCode::OK));
         let b2 = s2.take_json::<Value>().await.unwrap();
         assert_eq!(b2["lists"]["all"]["count"], 3, "{b2}");
-        let rooms2 = b2["rooms"].as_object().unwrap();
-        assert!(
-            rooms2.len() >= 2,
-            "grown idle range must deliver newly entered rooms: {b2}"
-        );
-        for room_val in rooms2.values() {
-            assert_eq!(room_val["initial"], true, "{b2}");
+        // The first room was already acknowledged by pos1. It may appear
+        // in the expanded response but need not be replayed on retry.
+        room_ids.retain(|id| b1["rooms"].get(id).is_none());
+        assert_eq!(room_ids.len(), 2, "{b1}");
+        for id in &room_ids {
+            assert_eq!(b2["rooms"][id]["initial"], true, "{b2}");
         }
         let pos2 = b2["pos"].as_str().unwrap().to_owned();
 
@@ -3615,8 +3614,8 @@ mod tests {
         assert_eq!(s2_retry.status_code, Some(StatusCode::OK));
         let b2_retry = s2_retry.take_json::<Value>().await.unwrap();
         assert!(
-            rooms2
-                .keys()
+            room_ids
+                .iter()
                 .all(|id| b2_retry["rooms"][id]["initial"] == true),
             "unacknowledged grown range must be re-sent on retry: {b2_retry}"
         );
