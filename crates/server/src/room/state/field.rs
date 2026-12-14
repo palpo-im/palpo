@@ -1,7 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, Instant};
 
 use diesel::prelude::*;
 use horme::RunQueryDsl;
@@ -98,7 +97,6 @@ impl ShardedStateFieldIdCache {
     }
 
     pub fn insert(&self, event_ty: StateEventType, state_key: String, field_id: i64) {
-        STATE_FIELD_ID_MISS_CACHE.invalidate(&event_ty, &state_key);
         let shard = field_key_shard_index(&event_ty, &state_key);
         self.shards[shard]
             .lock()
@@ -107,7 +105,6 @@ impl ShardedStateFieldIdCache {
     }
 
     pub fn clear(&self) {
-        STATE_FIELD_ID_MISS_CACHE.clear();
         for shard in &self.shards {
             shard.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
@@ -124,62 +121,6 @@ impl ShardedStateFieldIdCache {
         self.len() == 0
     }
 }
-
-const FIELD_MISS_TTL: Duration = Duration::from_secs(5);
-
-pub struct ShardedStateFieldIdMissCache {
-    shards: [Mutex<LruCache<(StateEventType, String), Instant>>; FIELD_CACHE_SHARDS],
-}
-
-impl ShardedStateFieldIdMissCache {
-    pub fn new(total_capacity: usize) -> Self {
-        let per_shard = total_capacity.div_ceil(FIELD_CACHE_SHARDS).max(1);
-        Self {
-            shards: std::array::from_fn(|_| Mutex::new(LruCache::new(per_shard))),
-        }
-    }
-
-    pub fn is_recent_miss(&self, event_ty: &StateEventType, state_key: &str) -> bool {
-        let key = (event_ty.clone(), state_key.to_owned());
-        let mut shard = self.shards[field_key_shard_index(event_ty, state_key)]
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(recorded_at) = shard.get_mut(&key) {
-            if recorded_at.elapsed() < FIELD_MISS_TTL {
-                return true;
-            }
-            shard.remove(&key);
-        }
-        false
-    }
-
-    pub fn record_miss(&self, event_ty: StateEventType, state_key: String) {
-        let shard = field_key_shard_index(&event_ty, &state_key);
-        self.shards[shard]
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert((event_ty, state_key), Instant::now());
-    }
-
-    pub fn invalidate(&self, event_ty: &StateEventType, state_key: &str) {
-        let key = (event_ty.clone(), state_key.to_owned());
-        self.shards[field_key_shard_index(event_ty, state_key)]
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&key);
-    }
-
-    pub fn clear(&self) {
-        for shard in &self.shards {
-            shard.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        }
-    }
-}
-
-/// Short-lived negative cache for `(event_ty, state_key)` misses that have never been inserted.
-/// Invalidated immediately when a field is created or discovered in this process.
-pub static STATE_FIELD_ID_MISS_CACHE: LazyLock<ShardedStateFieldIdMissCache> =
-    LazyLock::new(|| ShardedStateFieldIdMissCache::new(50_000));
 
 /// Immutable `(id -> (event_ty, state_key))` dictionary cache sharded across 16 locks.
 pub static STATE_FIELD_CACHE: LazyLock<ShardedStateFieldCache> =
@@ -239,18 +180,7 @@ pub async fn get_field_id(event_ty: &StateEventType, state_key: &str) -> AppResu
     if let Some(id) = STATE_FIELD_ID_CACHE.get(event_ty, state_key) {
         return Ok(id);
     }
-    if STATE_FIELD_ID_MISS_CACHE.is_recent_miss(event_ty, state_key) {
-        return Err(diesel::result::Error::NotFound.into());
-    }
-    let id = match data::room::get_state_field_id(event_ty, state_key).await {
-        Ok(id) => id,
-        Err(err) => {
-            if err.is_not_found() {
-                STATE_FIELD_ID_MISS_CACHE.record_miss(event_ty.clone(), state_key.to_owned());
-            }
-            return Err(err.into());
-        }
-    };
+    let id = data::room::get_state_field_id(event_ty, state_key).await?;
     STATE_FIELD_ID_CACHE.insert(event_ty.clone(), state_key.to_owned(), id);
     STATE_FIELD_CACHE.insert(DbRoomStateField {
         id,
@@ -357,13 +287,6 @@ mod tests {
         cache.clear();
         assert!(cache.is_empty());
         assert_eq!(cache.get(&StateEventType::RoomCreate, ""), None);
-
-        let miss_cache = ShardedStateFieldIdMissCache::new(64);
-        assert!(!miss_cache.is_recent_miss(&StateEventType::RoomEncryption, ""));
-        miss_cache.record_miss(StateEventType::RoomEncryption, String::new());
-        assert!(miss_cache.is_recent_miss(&StateEventType::RoomEncryption, ""));
-        miss_cache.invalidate(&StateEventType::RoomEncryption, "");
-        assert!(!miss_cache.is_recent_miss(&StateEventType::RoomEncryption, ""));
     }
 
     #[tokio::test]

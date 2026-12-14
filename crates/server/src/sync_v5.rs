@@ -2012,6 +2012,27 @@ async fn fetch_subscriptions(
     Ok(known_subscription_rooms)
 }
 
+// A field absent from this sync can be created on another worker before
+// the next request. Never let a cached miss outlive the response.
+async fn required_field_id(
+    misses: &mut HashSet<(StateEventType, String)>,
+    ty: &StateEventType,
+    key: &str,
+) -> AppResult<Option<i64>> {
+    let field = (ty.clone(), key.to_owned());
+    if misses.contains(&field) {
+        return Ok(None);
+    }
+    match state::get_field_id(ty, key).await {
+        Ok(id) => Ok(Some(id)),
+        Err(error) if error.is_not_found() => {
+            misses.insert(field);
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn process_rooms(
     SyncInfo {
@@ -2047,6 +2068,7 @@ async fn process_rooms(
     let acknowledged = entry.lock().unwrap().required_state_by_room.clone();
     let mut requested_state = RequiredStateMap::new();
     let mut sent_state = RequiredStateMap::new();
+    let mut field_misses = HashSet::new();
     let receipts_enabled = req_body.extensions.receipts.enabled.unwrap_or(false);
 
     for (
@@ -2266,8 +2288,8 @@ async fn process_rooms(
         };
         if !required_state_specs.is_empty()
             && let Ok(frame) = room::get_frame_id(room_id, None).await
-            && let Ok(layers) = state::load_frame_info_arc(frame).await
         {
+            let layers = state::load_frame_info_arc(frame).await?;
             let full_state_compressed = std::sync::Arc::clone(
                 &layers.last().expect("there is always one layer").full_state,
             );
@@ -2308,8 +2330,9 @@ async fn process_rooms(
                                 100
                             })
                         {
-                            if let Ok(field_id) =
-                                state::get_field_id(event_type, user.as_str()).await
+                            if let Some(field_id) =
+                                required_field_id(&mut field_misses, event_type, user.as_str())
+                                    .await?
                                 && let Some(compressed) =
                                     state::find_compressed_event(&full_state_compressed, field_id)
                             {
@@ -2326,7 +2349,7 @@ async fn process_rooms(
                                 .iter()
                                 .map(state::CompressedEvent::field_id)
                                 .collect();
-                            full_state_fields = state::get_fields(&field_ids).await.ok();
+                            full_state_fields = Some(state::get_fields(&field_ids).await?);
                         }
                         if let Some(fields) = &full_state_fields {
                             for compressed in full_state_compressed.iter() {
@@ -2342,8 +2365,9 @@ async fn process_rooms(
                         }
                     }
                     "$ME" => {
-                        if let Ok(field_id) =
-                            state::get_field_id(event_type, sender_id.as_str()).await
+                        if let Some(field_id) =
+                            required_field_id(&mut field_misses, event_type, sender_id.as_str())
+                                .await?
                             && let Some(compressed) =
                                 state::find_compressed_event(&full_state_compressed, field_id)
                         {
@@ -2354,7 +2378,8 @@ async fn process_rooms(
                         }
                     }
                     key => {
-                        if let Ok(field_id) = state::get_field_id(event_type, key).await
+                        if let Some(field_id) =
+                            required_field_id(&mut field_misses, event_type, key).await?
                             && let Some(compressed) =
                                 state::find_compressed_event(&full_state_compressed, field_id)
                         {
@@ -2383,9 +2408,8 @@ async fn process_rooms(
             {
                 continue;
             }
-            if let Ok((_, event_id)) = compressed.split().await {
-                to_load.push((ty, key, event_sn, event_id));
-            }
+            let (_, event_id) = compressed.split().await?;
+            to_load.push((ty, key, event_sn, event_id));
         }
         let mut required_state = Vec::new();
         if !to_load.is_empty() {
@@ -2398,8 +2422,7 @@ async fn process_rooms(
             }
             let loaded_pdus: std::collections::HashMap<OwnedEventId, crate::SnPduEvent> =
                 room::timeline::get_pdus(&unique_ids)
-                    .await
-                    .unwrap_or_default()
+                    .await?
                     .into_iter()
                     .map(|pdu| (pdu.event_id.clone(), pdu))
                     .collect();
