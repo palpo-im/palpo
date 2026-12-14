@@ -2486,7 +2486,7 @@ async fn process_rooms(
     }
     Ok((rooms, requested_state, sent_state))
 }
-async fn read_receipts_until(
+pub(crate) async fn read_receipts_until(
     room_id: &RoomId,
     since_sn: Seqnum,
     until_sn: Seqnum,

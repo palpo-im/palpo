@@ -226,18 +226,29 @@ pub(crate) async fn for_sync(
     config: &crate::core::client::thread_updates::ThreadsConfig,
     rooms: &BTreeMap<OwnedRoomId, crate::core::client::sync_events::v5::SyncRoom>,
 ) -> AppResult<crate::core::client::thread_updates::Threads> {
-    use crate::core::client::thread_updates::{ThreadUpdate, Threads};
-    let mut result = Threads::new();
-    if !config.enabled || since >= upper {
-        return Ok(result);
-    }
     let mut delivered = BTreeSet::new();
-    if !config.include_roots {
+    if config.enabled && since < upper && !config.include_roots {
         for event in rooms.values().flat_map(|r| &r.timeline) {
             if let Some(id) = event.get_field::<OwnedEventId>("event_id")? {
                 delivered.insert(id);
             }
         }
+    }
+    for_sync_delivered(user, device, since, upper, config, &delivered).await
+}
+
+pub(crate) async fn for_sync_delivered(
+    user: &UserId,
+    device: &DeviceId,
+    since: i64,
+    upper: i64,
+    config: &crate::core::client::thread_updates::ThreadsConfig,
+    delivered: &BTreeSet<OwnedEventId>,
+) -> AppResult<crate::core::client::thread_updates::Threads> {
+    use crate::core::client::thread_updates::{ThreadUpdate, Threads};
+    let mut result = Threads::new();
+    if !config.enabled || since >= upper {
+        return Ok(result);
     }
     let limit = config.limit.map(u64::from).unwrap_or(100).clamp(1, 100) as usize;
     let page = scan(
@@ -249,7 +260,7 @@ pub(crate) async fn for_sync(
             before: upper,
         },
         limit,
-        (!config.include_roots).then_some(&delivered),
+        (!config.include_roots).then_some(delivered),
     )
     .await?;
     result.prev_batch = page.next_batch;

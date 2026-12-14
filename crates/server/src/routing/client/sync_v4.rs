@@ -11,7 +11,9 @@ use uuid::Uuid;
 
 use crate::core::client::filter::RoomEventFilter;
 use crate::core::client::sync_events::v4::{self, request, response};
-use crate::core::events::{StateEventType, TimelineEventType};
+use crate::core::events::receipt::combine_receipt_event_contents;
+use crate::core::events::{AnyRawAccountDataEvent, StateEventType, TimelineEventType};
+use crate::core::serde::RawJson;
 use crate::core::{
     DeviceId, OwnedDeviceId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId,
 };
@@ -29,6 +31,13 @@ struct Snapshot {
     invite_delivery: Option<i64>,
     rooms: BTreeMap<OwnedRoomId, Arc<SeenRoom>>,
     counts: BTreeMap<String, usize>,
+    e2ee_until: Option<i64>,
+    account_data_global_until: Option<i64>,
+    account_data_rooms_until: BTreeMap<OwnedRoomId, i64>,
+    receipts_rooms_until: BTreeMap<OwnedRoomId, i64>,
+    typing_until: Option<i64>,
+    #[cfg(feature = "unstable-msc4360")]
+    threads_until: Option<i64>,
 }
 
 #[derive(Default, Clone)]
@@ -134,11 +143,6 @@ pub(super) async fn sync(
         .await
         .map_err(|_| MatrixError::invalid_param("Invalid sliding sync request"))?;
     body.validate()?;
-    if !body.extensions.is_empty() {
-        return Err(
-            MatrixError::invalid_param("This build supports core v4 room sync only").into(),
-        );
-    }
     let id = body.conn_id.clone().unwrap_or_default();
 
     let slot = connection((user.to_owned(), device.to_owned(), id), body.pos.is_none())?;
@@ -166,6 +170,7 @@ pub(super) async fn sync(
     let (mut result, mut next) = compute(user, device, &body, &prior).await?;
     if result.rooms.is_empty()
         && prior.counts == next.counts
+        && !has_extension_updates(&result, &prior)
         && let Some(baseline) = baseline
     {
         if crate::watcher::wait_for_updates(timeout, user, device, false, None, &baseline).await? {
@@ -174,6 +179,26 @@ pub(super) async fn sync(
     }
     conn.offered = Some((result.pos.clone(), Arc::new(next)));
     json_ok(result)
+}
+
+fn has_extension_updates(result: &v4::SyncEventsResBody, prior: &Snapshot) -> bool {
+    let ext = &result.extensions;
+    let mut has = !ext.account_data.is_empty()
+        || !ext.receipts.is_empty()
+        || !ext.typing.is_empty()
+        || ext
+            .to_device
+            .as_ref()
+            .is_some_and(|td| !td.messages.is_empty())
+        || ext
+            .e2ee
+            .as_ref()
+            .is_some_and(|e| !e.device_lists.is_empty() || prior.e2ee_until.is_none());
+    #[cfg(feature = "unstable-msc4360")]
+    {
+        has |= !ext.threads.is_empty();
+    }
+    has
 }
 
 #[derive(QueryableByName)]
@@ -352,10 +377,16 @@ async fn compute(
     let rooms = inventory(user, until).await?;
     let retained: BTreeSet<_> = rooms.iter().map(|m| &m.room_id).collect();
     next.rooms.retain(|id, _| retained.contains(id));
+    next.account_data_rooms_until
+        .retain(|id, _| retained.contains(id));
+    next.receipts_rooms_until
+        .retain(|id, _| retained.contains(id));
     let mut selected: BTreeMap<&RoomId, Selection<'_>> = BTreeMap::new();
+    let mut list_rooms: BTreeMap<String, BTreeSet<OwnedRoomId>> = BTreeMap::new();
     next.counts.clear();
     for (name, list) in &body.lists {
         let mut count = 0usize;
+        let list_entry = list_rooms.entry(name.clone()).or_default();
         for m in &rooms {
             let stripped = match m.membership.as_str() {
                 "invite" => match invites.rooms.get(&m.room_id) {
@@ -387,6 +418,7 @@ async fn compute(
                 .range
                 .is_none_or(|(lo, hi)| (u64::from(lo)..=u64::from(hi)).contains(&(count as u64)))
             {
+                list_entry.insert(m.room_id.clone());
                 let selection = selected.entry(&m.room_id).or_default();
                 selection.lists.push(name.clone());
                 selection.add(&list.required_state, list.timeline_limit);
@@ -533,7 +565,273 @@ async fn compute(
         .map(|(id, _)| id.as_ref())
         .collect::<Vec<_>>();
     next.invite_delivery = invites.record_returned(&returned).await?;
+    collect_extensions(
+        user,
+        device,
+        body,
+        prior,
+        &mut next,
+        &rooms,
+        &list_rooms,
+        now,
+        until,
+        &mut result,
+    )
+    .await?;
     Ok((result, next))
+}
+
+fn extension_target_rooms(
+    lists_filter: Option<&[String]>,
+    rooms_filter: Option<&[OwnedRoomId]>,
+    list_rooms: &BTreeMap<String, BTreeSet<OwnedRoomId>>,
+    subscriptions: &BTreeMap<OwnedRoomId, request::RoomSubscription>,
+    allowed: &BTreeSet<OwnedRoomId>,
+) -> BTreeSet<OwnedRoomId> {
+    let mut targets = BTreeSet::new();
+    match lists_filter {
+        None => {
+            for room_ids in list_rooms.values() {
+                targets.extend(room_ids.iter().filter(|id| allowed.contains(*id)).cloned());
+            }
+        }
+        Some(names) => {
+            for name in names {
+                if let Some(room_ids) = list_rooms.get(name) {
+                    targets.extend(room_ids.iter().filter(|id| allowed.contains(*id)).cloned());
+                }
+            }
+        }
+    }
+    match rooms_filter {
+        None => {
+            targets.extend(
+                subscriptions
+                    .keys()
+                    .filter(|id| allowed.contains(*id))
+                    .cloned(),
+            );
+        }
+        Some(room_ids) => {
+            targets.extend(room_ids.iter().filter(|id| allowed.contains(*id)).cloned());
+        }
+    }
+    targets
+}
+
+fn parse_to_device_since(since: Option<&str>) -> AppResult<Option<i64>> {
+    since
+        .map(|token| {
+            token
+                .parse::<i64>()
+                .map_err(|_| MatrixError::invalid_param("Invalid to_device since token").into())
+        })
+        .transpose()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn collect_extensions(
+    user: &UserId,
+    device: &DeviceId,
+    body: &v4::SyncEventsReqBody,
+    prior: &Snapshot,
+    next: &mut Snapshot,
+    rooms: &[MemberRoom],
+    list_rooms: &BTreeMap<String, BTreeSet<OwnedRoomId>>,
+    now: i64,
+    until: i64,
+    result: &mut v4::SyncEventsResBody,
+) -> AppResult<()> {
+    let all_known_rooms: BTreeSet<OwnedRoomId> = rooms.iter().map(|m| m.room_id.clone()).collect();
+    let joined_rooms: BTreeSet<OwnedRoomId> = rooms
+        .iter()
+        .filter(|m| m.membership == "join")
+        .map(|m| m.room_id.clone())
+        .collect();
+
+    // To-device extension (MSC4538): independent acknowledgement via `since`/`next_batch`.
+    if body.extensions.to_device.enabled {
+        let since_sn = parse_to_device_since(body.extensions.to_device.since.as_deref())?;
+        if let Some(ack_sn) = since_sn {
+            data::user::device::remove_to_device_events(user, device, ack_sn).await?;
+        }
+        let limit = body
+            .extensions
+            .to_device
+            .limit
+            .map(u64::from)
+            .unwrap_or(100)
+            .clamp(1, 100) as usize;
+        let (rows, _has_more) =
+            data::user::device::to_device_events_from(user, device, since_sn, limit).await?;
+        let next_batch = rows
+            .last()
+            .map(|(sn, _)| *sn)
+            .or(since_sn)
+            .unwrap_or(0)
+            .to_string();
+        let messages = rows.into_iter().map(|(_, event)| event).collect();
+        result.extensions.to_device = Some(response::ToDevice::new(next_batch, messages));
+    }
+
+    // E2EE extension (MSC4543): device list deltas + current OTK and fallback key state.
+    if body.extensions.e2ee.enabled {
+        let e2ee_since = prior.e2ee_until.unwrap_or(0);
+        let device_lists = crate::user::device_lists::changes(user, e2ee_since, until).await?;
+        let otk_count = data::user::count_one_time_keys(user, device)
+            .await?
+            .into_iter()
+            .map(|(alg, count)| {
+                (
+                    crate::core::OneTimeKeyAlgorithm::from(alg.as_str()),
+                    v4::UInt::try_from(count).unwrap_or(v4::UInt::MAX),
+                )
+            })
+            .collect();
+        let unused_fallback = data::user::key::unused_fallback_key_types(user, device)
+            .await?
+            .into_iter()
+            .map(|alg| crate::core::OneTimeKeyAlgorithm::from(alg.as_str()))
+            .collect();
+        let mut e2ee = response::E2EE::new(otk_count, unused_fallback);
+        e2ee.device_lists = device_lists;
+        result.extensions.e2ee = Some(e2ee);
+        next.e2ee_until = Some(until);
+    }
+
+    // Account data extension (MSC4548): global + scoped room account data.
+    if body.extensions.account_data.enabled {
+        let global_since = prior.account_data_global_until.unwrap_or(0);
+        let global = data::user::data_changes(None, user, global_since, Some(now))
+            .await?
+            .into_iter()
+            .filter_map(|e| match e {
+                AnyRawAccountDataEvent::Global(ev) => Some(ev),
+                AnyRawAccountDataEvent::Room(_) => None,
+            })
+            .collect();
+        result.extensions.account_data.global = global;
+        next.account_data_global_until = Some(until);
+
+        let target_rooms = extension_target_rooms(
+            body.extensions.account_data.lists.as_deref(),
+            body.extensions.account_data.rooms.as_deref(),
+            list_rooms,
+            &body.room_subscriptions,
+            &all_known_rooms,
+        );
+        for room_id in target_rooms {
+            let room_since = prior
+                .account_data_rooms_until
+                .get(&room_id)
+                .copied()
+                .unwrap_or(0);
+            let room_data: Vec<_> =
+                data::user::data_changes(Some(&room_id), user, room_since, Some(now))
+                    .await?
+                    .into_iter()
+                    .filter_map(|e| match e {
+                        AnyRawAccountDataEvent::Room(ev) => Some(ev),
+                        AnyRawAccountDataEvent::Global(_) => None,
+                    })
+                    .collect();
+            if !room_data.is_empty() {
+                result
+                    .extensions
+                    .account_data
+                    .rooms
+                    .insert(room_id.clone(), room_data);
+            }
+            next.account_data_rooms_until.insert(room_id, until);
+        }
+    }
+
+    // Receipts extension (MSC4551): joined rooms only, with ignored-user and private-receipt rules.
+    if body.extensions.receipts.enabled {
+        let ignored_users = crate::user::ignored_users(user).await;
+        let target_rooms = extension_target_rooms(
+            body.extensions.receipts.lists.as_deref(),
+            body.extensions.receipts.rooms.as_deref(),
+            list_rooms,
+            &body.room_subscriptions,
+            &joined_rooms,
+        );
+        for room_id in target_rooms {
+            let room_since = prior
+                .receipts_rooms_until
+                .get(&room_id)
+                .copied()
+                .unwrap_or(0);
+            let receipts: Vec<_> =
+                crate::sync_v5::read_receipts_until(&room_id, room_since, until, Some(user))
+                    .await?
+                    .into_iter()
+                    .filter_map(|(read_user, content)| {
+                        (!ignored_users.contains(&read_user)).then_some(content)
+                    })
+                    .collect();
+            if !receipts.is_empty() {
+                let combined = combine_receipt_event_contents(receipts);
+                result
+                    .extensions
+                    .receipts
+                    .rooms
+                    .insert(room_id.clone(), RawJson::new(&combined)?);
+            }
+            next.receipts_rooms_until.insert(room_id, until);
+        }
+    }
+
+    // Typing extension (MSC4508): joined rooms only.
+    if body.extensions.typing.enabled {
+        let typing_since = prior.typing_until.unwrap_or(0);
+        let target_rooms = extension_target_rooms(
+            body.extensions.typing.lists.as_deref(),
+            body.extensions.typing.rooms.as_deref(),
+            list_rooms,
+            &body.room_subscriptions,
+            &joined_rooms,
+        );
+        let candidate_refs: Vec<&RoomId> = target_rooms.iter().map(AsRef::as_ref).collect();
+        if !candidate_refs.is_empty() {
+            let typings = room::typing::typings_for_sync(&candidate_refs, typing_since).await?;
+            result.extensions.typing.rooms = typings
+                .into_iter()
+                .map(|(room_id, event)| (room_id, event.content))
+                .collect();
+        }
+        next.typing_until = Some(until);
+    }
+
+    // Threads extension (MSC4360): cross-room thread updates reusing shared thread_activity logic.
+    #[cfg(feature = "unstable-msc4360")]
+    if body.extensions.threads.enabled {
+        let threads_since = prior.threads_until.unwrap_or(0);
+        let mut delivered = BTreeSet::new();
+        if !body.extensions.threads.include_roots {
+            for room_data in result.rooms.values() {
+                if let response::RoomData::Full(full) = &room_data.data {
+                    for event in &full.timeline {
+                        if let Some(id) = event.get_field::<OwnedEventId>("event_id")? {
+                            delivered.insert(id);
+                        }
+                    }
+                }
+            }
+        }
+        result.extensions.threads = crate::room::thread::updates::for_sync_delivered(
+            user,
+            device,
+            threads_since,
+            until,
+            &body.extensions.threads,
+            &delivered,
+        )
+        .await?;
+        next.threads_until = Some(until);
+    }
+
+    Ok(())
 }
 
 async fn full_room(
@@ -792,5 +1090,54 @@ async fn visible_bump(user: &UserId, room_id: &RoomId, mut before: i64) -> AppRe
         if !more {
             return Ok(None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extension_target_rooms_honors_none_empty_and_explicit_filters() {
+        let r1 = RoomId::parse("!r1:example.org").unwrap();
+        let r2 = RoomId::parse("!r2:example.org").unwrap();
+        let r3 = RoomId::parse("!r3:example.org").unwrap();
+        let forbidden = RoomId::parse("!forbidden:example.org").unwrap();
+
+        let list_rooms = BTreeMap::from([
+            ("a".to_owned(), BTreeSet::from([r1.clone()])),
+            ("b".to_owned(), BTreeSet::from([r2.clone()])),
+        ]);
+        let subscriptions = BTreeMap::from([(
+            r3.clone(),
+            request::RoomSubscription::new(request::RequiredState::new(), v4::UInt::default()),
+        )]);
+        let allowed = BTreeSet::from([r1.clone(), r2.clone(), r3.clone()]);
+
+        // None / None -> all lists + all room subscriptions.
+        let all = extension_target_rooms(None, None, &list_rooms, &subscriptions, &allowed);
+        assert_eq!(all, BTreeSet::from([r1.clone(), r2.clone(), r3.clone()]));
+
+        // Empty lists + empty rooms -> nothing.
+        let none =
+            extension_target_rooms(Some(&[]), Some(&[]), &list_rooms, &subscriptions, &allowed);
+        assert!(none.is_empty());
+
+        // Specific list + explicit rooms (with forbidden filtered out).
+        let subset = extension_target_rooms(
+            Some(&["a".to_owned()]),
+            Some(&[r2.clone(), forbidden]),
+            &list_rooms,
+            &subscriptions,
+            &allowed,
+        );
+        assert_eq!(subset, BTreeSet::from([r1, r2]));
+    }
+
+    #[test]
+    fn parse_to_device_since_validates_numeric_tokens() {
+        assert_eq!(parse_to_device_since(None).unwrap(), None);
+        assert_eq!(parse_to_device_since(Some("42")).unwrap(), Some(42));
+        assert!(parse_to_device_since(Some("not-a-number")).is_err());
     }
 }

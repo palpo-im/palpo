@@ -392,6 +392,19 @@ fn supported_versions_body(delayed_events: bool) -> VersionsResBody {
     #[cfg(feature = "unstable-msc4559")]
     unstable_features.insert("org.continuwuity.presence_v2.msc4559".to_owned(), true);
 
+    #[cfg(feature = "sync-v4")]
+    {
+        unstable_features.insert(
+            crate::core::client::sync_events::v4::FEATURE_FLAG.to_owned(),
+            true,
+        );
+        unstable_features.insert("org.matrix.msc4508.stable".to_owned(), true);
+        unstable_features.insert("org.matrix.msc4538.stable".to_owned(), true);
+        unstable_features.insert("org.matrix.msc4543.stable".to_owned(), true);
+        unstable_features.insert("org.matrix.msc4548.stable".to_owned(), true);
+        unstable_features.insert("org.matrix.msc4551.stable".to_owned(), true);
+    }
+
     // Only advertised when the extension is actually compiled in, so a build without it
     // does not promise a sliding sync extension it will silently ignore.
     // Profile updates in sliding sync (https://github.com/matrix-org/matrix-spec-proposals/pull/4262)
@@ -416,6 +429,22 @@ mod supported_versions_tests {
     use serde_json::{json, to_value as to_json_value};
 
     use super::{SUPPORTED_MATRIX_VERSIONS, supported_versions_body};
+
+    #[test]
+    fn sync_v4_flags_are_advertised_only_when_built_in() {
+        let features = supported_versions_body(false).unstable_features;
+        let expected = cfg!(feature = "sync-v4").then_some(true);
+        for flag in [
+            "org.matrix.simplified_msc3575.stable",
+            "org.matrix.msc4508.stable",
+            "org.matrix.msc4538.stable",
+            "org.matrix.msc4543.stable",
+            "org.matrix.msc4548.stable",
+            "org.matrix.msc4551.stable",
+        ] {
+            assert_eq!(features.get(flag).copied(), expected, "flag {flag}");
+        }
+    }
 
     #[test]
     fn msc4484_is_advertised_only_when_built_in() {

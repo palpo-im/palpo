@@ -297,3 +297,295 @@ async fn v4_room_sync() {
     let other=post(&service,"v4-outsider",path.into(),json!({"room_subscriptions":{(&second_room):{"timeline_limit":1,"required_state":{"include":[{}]}}}})).await;
     assert!(other.get("rooms").is_none(), "{other}");
 }
+
+#[cfg(feature = "sync-v4")]
+#[test]
+#[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL"]
+fn database_v4_sync_extensions_and_threads() {
+    run_database_test("v4-sync-extensions", v4_sync_extensions);
+}
+
+#[cfg(feature = "sync-v4")]
+async fn v4_sync_extensions() {
+    configure();
+    let alice = create_user("v4-ext-alice", "v4-ext-alice").await;
+    let bob = create_user("v4-ext-bob", "v4-ext-bob").await;
+    let service = Service::new(crate::routing::root());
+    let path = "http://localhost/_matrix/client/v4/sync";
+
+    let room_id = client_api(
+        &service,
+        "v4-ext-alice",
+        "createRoom",
+        json!({"room_version": "11", "preset": "public_chat", "name": "Ext Room"}),
+    )
+    .await["room_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    client_api(
+        &service,
+        "v4-ext-bob",
+        &format!("join/{room_id}"),
+        json!({}),
+    )
+    .await;
+
+    // 1. Seed global + room account data for alice.
+    let res = send(
+        TestClient::put(format!(
+            "http://localhost/_matrix/client/v3/user/{alice}/account_data/com.example.global"
+        ))
+        .add_header("Authorization", "Bearer v4-ext-alice", true)
+        .json(&json!({"v": 1})),
+        &service,
+    )
+    .await;
+    assert_eq!(res.status_code, Some(StatusCode::OK));
+    let res = send(
+        TestClient::put(format!(
+            "http://localhost/_matrix/client/v3/user/{alice}/rooms/{room_id}/account_data/com.example.room"
+        ))
+        .add_header("Authorization", "Bearer v4-ext-alice", true)
+        .json(&json!({"r": 1})),
+        &service,
+    )
+    .await;
+    assert_eq!(res.status_code, Some(StatusCode::OK));
+
+    // 2. Seed two to-device messages for alice's device `D`.
+    let res = send(
+        TestClient::put("http://localhost/_matrix/client/v3/sendToDevice/com.example.ping/txn1")
+            .add_header("Authorization", "Bearer v4-ext-bob", true)
+            .json(&json!({
+                "messages": {
+                    alice.as_str(): { "D": { "seq": 1 } }
+                }
+            })),
+        &service,
+    )
+    .await;
+    assert_eq!(res.status_code, Some(StatusCode::OK));
+    let res = send(
+        TestClient::put("http://localhost/_matrix/client/v3/sendToDevice/com.example.ping/txn2")
+            .add_header("Authorization", "Bearer v4-ext-bob", true)
+            .json(&json!({
+                "messages": {
+                    alice.as_str(): { "D": { "seq": 2 } }
+                }
+            })),
+        &service,
+    )
+    .await;
+    assert_eq!(res.status_code, Some(StatusCode::OK));
+
+    // 3. Seed a message, read receipt, and typing event from bob.
+    let mut msg_res = send(
+        TestClient::put(format!(
+            "http://localhost/_matrix/client/v3/rooms/{room_id}/send/m.room.message/v4-msg-1"
+        ))
+        .add_header("Authorization", "Bearer v4-ext-bob", true)
+        .json(&json!({"msgtype": "m.text", "body": "root message"})),
+        &service,
+    )
+    .await;
+    assert_eq!(msg_res.status_code, Some(StatusCode::OK));
+    let root_id = msg_res.take_json::<Value>().await.unwrap()["event_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let rcpt_res = send(
+        TestClient::post(format!(
+            "http://localhost/_matrix/client/v3/rooms/{room_id}/receipt/m.read/{root_id}"
+        ))
+        .add_header("Authorization", "Bearer v4-ext-bob", true)
+        .json(&json!({})),
+        &service,
+    )
+    .await;
+    assert_eq!(rcpt_res.status_code, Some(StatusCode::OK));
+
+    let typ_res = send(
+        TestClient::put(format!(
+            "http://localhost/_matrix/client/v3/rooms/{room_id}/typing/{bob}"
+        ))
+        .add_header("Authorization", "Bearer v4-ext-bob", true)
+        .json(&json!({"typing": true, "timeout": 30000})),
+        &service,
+    )
+    .await;
+    assert_eq!(typ_res.status_code, Some(StatusCode::OK));
+
+    #[cfg(feature = "unstable-msc4360")]
+    {
+        let reply_res = send(
+            TestClient::put(format!(
+                "http://localhost/_matrix/client/v3/rooms/{room_id}/send/m.room.message/v4-reply-1"
+            ))
+            .add_header("Authorization", "Bearer v4-ext-bob", true)
+            .json(&json!({
+                "msgtype": "m.text",
+                "body": "thread reply",
+                "m.relates_to": {
+                    "rel_type": "m.thread",
+                    "event_id": root_id,
+                    "is_falling_back": true,
+                    "m.in_reply_to": { "event_id": root_id }
+                }
+            })),
+            &service,
+        )
+        .await;
+        assert_eq!(reply_res.status_code, Some(StatusCode::OK));
+    }
+
+    // 4. Initial /v4/sync with all core extensions (+ MSC4360 threads when compiled in).
+    let mut extensions = json!({
+        "to_device": { "enabled": true, "limit": 1 },
+        "e2ee": { "enabled": true },
+        "account_data": { "enabled": true },
+        "receipts": { "enabled": true },
+        "typing": { "enabled": true }
+    });
+    #[cfg(feature = "unstable-msc4360")]
+    {
+        extensions["io.element.msc4360.threads"] = json!({
+            "enabled": true,
+            "include_roots": true
+        });
+    }
+
+    let first = post(
+        &service,
+        "v4-ext-alice",
+        path.into(),
+        json!({
+            "conn_id": "ext-test",
+            "lists": {
+                "all": {
+                    "required_state": { "include": [] },
+                    "timeline_limit": 0
+                }
+            },
+            "extensions": extensions
+        }),
+    )
+    .await;
+
+    // Verify to_device limit=1 delivered first message only.
+    let td1 = &first["extensions"]["to_device"];
+    assert_eq!(td1["messages"].as_array().unwrap().len(), 1, "{first}");
+    assert_eq!(td1["messages"][0]["content"]["seq"], 1, "{first}");
+    let td_since_1 = td1["next_batch"].as_str().unwrap().to_owned();
+
+    // Verify e2ee returned key counts and fallback array.
+    assert!(
+        first["extensions"]["e2ee"]["device_one_time_keys_count"].is_object(),
+        "{first}"
+    );
+    assert!(
+        first["extensions"]["e2ee"]["device_unused_fallback_key_types"].is_array(),
+        "{first}"
+    );
+
+    // Verify global and room account_data delivered.
+    assert!(
+        first["extensions"]["account_data"]["global"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["type"] == "com.example.global"),
+        "{first}"
+    );
+    assert!(
+        first["extensions"]["account_data"]["rooms"][&room_id]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["type"] == "com.example.room"),
+        "{first}"
+    );
+
+    // Verify receipts and typing delivered for joined room.
+    assert!(
+        first["extensions"]["receipts"]["rooms"][&room_id][&root_id]["m.read"][bob.as_str()]
+            .is_object(),
+        "{first}"
+    );
+    assert!(
+        first["extensions"]["typing"]["rooms"][&room_id]["user_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u == bob.as_str()),
+        "{first}"
+    );
+
+    #[cfg(feature = "unstable-msc4360")]
+    {
+        assert!(
+            first["extensions"]["io.element.msc4360.threads"]["updates"][&room_id][&root_id]
+                ["thread_root"]
+                .is_object(),
+            "{first}"
+        );
+    }
+
+    // 5. Incremental /v4/sync acknowledging first pos and first to_device batch: must deliver
+    //    second to-device message and omit unchanged account_data/receipts/typing.
+    extensions["to_device"] = json!({ "enabled": true, "since": td_since_1 });
+    let second = post(
+        &service,
+        "v4-ext-alice",
+        path.into(),
+        json!({
+            "conn_id": "ext-test",
+            "pos": first["pos"],
+            "lists": {
+                "all": {
+                    "required_state": { "include": [] },
+                    "timeline_limit": 0
+                }
+            },
+            "extensions": extensions
+        }),
+    )
+    .await;
+    let td2 = &second["extensions"]["to_device"];
+    assert_eq!(td2["messages"].as_array().unwrap().len(), 1, "{second}");
+    assert_eq!(td2["messages"][0]["content"]["seq"], 2, "{second}");
+    assert!(
+        second["extensions"].get("account_data").is_none(),
+        "{second}"
+    );
+    assert!(second["extensions"].get("receipts").is_none(), "{second}");
+
+    // 6. Acknowledging second to_device batch clears inbox.
+    let td_since_2 = td2["next_batch"].as_str().unwrap().to_owned();
+    extensions["to_device"] = json!({ "enabled": true, "since": td_since_2 });
+    let third = post(
+        &service,
+        "v4-ext-alice",
+        path.into(),
+        json!({
+            "conn_id": "ext-test",
+            "pos": second["pos"],
+            "lists": {
+                "all": {
+                    "required_state": { "include": [] },
+                    "timeline_limit": 0
+                }
+            },
+            "extensions": extensions
+        }),
+    )
+    .await;
+    assert!(
+        third["extensions"]["to_device"]["messages"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "{third}"
+    );
+}
