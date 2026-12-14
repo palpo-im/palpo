@@ -299,9 +299,19 @@ mod tests {
         use crate::core::room::RoomType;
 
         crate::test_database::init();
+        crate::config::CONFIG.get_or_init(|| {
+            serde_json::from_value(json!({
+                "server_name": "cache.example",
+                "db": {"url": "unused-test-config"},
+                "ip_range_denylist": [],
+            }))
+            .unwrap()
+        });
         let service = Service::new(crate::routing::root());
 
-        let alice: crate::core::OwnedUserId = "@cache_alice:example.org".try_into().unwrap();
+        let alice =
+            crate::core::UserId::parse(format!("@cache_alice:{}", crate::config::server_name()))
+                .unwrap();
         let device_id: crate::core::OwnedDeviceId = "CACHE_DEV".into();
         let token = "cache_alice_token";
         crate::data::user::create_user(&crate::data::user::NewDbUser {
