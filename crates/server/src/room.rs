@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
 use diesel::prelude::*;
@@ -761,10 +762,104 @@ pub async fn get_power_levels_event_content(
     .await
 }
 
+const ROOM_META_CACHE_SHARDS: usize = 16;
+
+#[inline]
+fn room_id_shard_index(room_id: &RoomId) -> usize {
+    let mut hasher = DefaultHasher::new();
+    room_id.hash(&mut hasher);
+    (hasher.finish() as usize) & (ROOM_META_CACHE_SHARDS - 1)
+}
+
+pub struct ShardedRoomTypeCache {
+    shards: [Mutex<LruCache<OwnedRoomId, Option<RoomType>>>; ROOM_META_CACHE_SHARDS],
+}
+
+impl ShardedRoomTypeCache {
+    pub fn new(total_capacity: usize) -> Self {
+        let per_shard = total_capacity.div_ceil(ROOM_META_CACHE_SHARDS).max(1);
+        Self {
+            shards: std::array::from_fn(|_| Mutex::new(LruCache::new(per_shard))),
+        }
+    }
+
+    pub fn get(&self, room_id: &RoomId) -> Option<Option<RoomType>> {
+        self.shards[room_id_shard_index(room_id)]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(room_id)
+            .cloned()
+    }
+
+    pub fn insert(&self, room_id: OwnedRoomId, room_type: Option<RoomType>) {
+        let shard = room_id_shard_index(&room_id);
+        self.shards[shard]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(room_id, room_type);
+    }
+
+    pub fn clear(&self) {
+        for shard in &self.shards {
+            shard.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+    }
+}
+
+/// Immutable `(room_id -> room_type)` cache fixed by the room's `m.room.create` event.
+pub static ROOM_TYPE_CACHE: LazyLock<ShardedRoomTypeCache> =
+    LazyLock::new(|| ShardedRoomTypeCache::new(100_000));
+
+pub struct ShardedEncryptedRoomCache {
+    shards: [Mutex<LruCache<OwnedRoomId, ()>>; ROOM_META_CACHE_SHARDS],
+}
+
+impl ShardedEncryptedRoomCache {
+    pub fn new(total_capacity: usize) -> Self {
+        let per_shard = total_capacity.div_ceil(ROOM_META_CACHE_SHARDS).max(1);
+        Self {
+            shards: std::array::from_fn(|_| Mutex::new(LruCache::new(per_shard))),
+        }
+    }
+
+    pub fn contains(&self, room_id: &RoomId) -> bool {
+        self.shards[room_id_shard_index(room_id)]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(room_id)
+            .is_some()
+    }
+
+    pub fn insert(&self, room_id: OwnedRoomId) {
+        let shard = room_id_shard_index(&room_id);
+        self.shards[shard]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(room_id, ());
+    }
+
+    pub fn clear(&self) {
+        for shard in &self.shards {
+            shard.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+    }
+}
+
+/// Positive-only cache of encrypted rooms: Matrix room encryption cannot be disabled once set.
+/// Negative answers are never cached because encryption may be enabled later.
+pub static ENCRYPTED_ROOM_CACHE: LazyLock<ShardedEncryptedRoomCache> =
+    LazyLock::new(|| ShardedEncryptedRoomCache::new(100_000));
+
 pub async fn get_room_type(room_id: &RoomId) -> AppResult<Option<RoomType>> {
-    get_state_content::<RoomCreateEventContent>(room_id, &StateEventType::RoomCreate, "", None)
-        .await
-        .map(|c| c.room_type)
+    if let Some(room_type) = ROOM_TYPE_CACHE.get(room_id) {
+        return Ok(room_type);
+    }
+    let room_type =
+        get_state_content::<RoomCreateEventContent>(room_id, &StateEventType::RoomCreate, "", None)
+            .await
+            .map(|c| c.room_type)?;
+    ROOM_TYPE_CACHE.insert(room_id.to_owned(), room_type.clone());
+    Ok(room_type)
 }
 
 pub async fn get_history_visibility(room_id: &RoomId) -> AppResult<HistoryVisibility> {
@@ -817,9 +912,16 @@ pub async fn get_encryption(room_id: &RoomId) -> AppResult<EventEncryptionAlgori
 }
 
 pub async fn is_encrypted(room_id: &RoomId) -> bool {
-    get_state(room_id, &StateEventType::RoomEncryption, "", None)
+    if ENCRYPTED_ROOM_CACHE.contains(room_id) {
+        return true;
+    }
+    let encrypted = get_state(room_id, &StateEventType::RoomEncryption, "", None)
         .await
-        .is_ok()
+        .is_ok();
+    if encrypted {
+        ENCRYPTED_ROOM_CACHE.insert(room_id.to_owned());
+    }
+    encrypted
 }
 
 /// Gets the room ID of the admin room
@@ -933,4 +1035,32 @@ pub fn get_version_rules(room_version: &RoomVersionId) -> AppResult<RoomVersionR
             "Cannot verify event for unknown room version {room_version:?}."
         ))
     })
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn sharded_room_type_and_encrypted_caches_behave_correctly() {
+        let room_a = RoomId::parse("!room_a:example.org").unwrap();
+        let room_b = RoomId::parse("!room_b:example.org").unwrap();
+
+        let type_cache = ShardedRoomTypeCache::new(64);
+        assert_eq!(type_cache.get(&room_a), None);
+        type_cache.insert(room_a.clone(), Some(RoomType::Space));
+        type_cache.insert(room_b.clone(), None);
+        assert_eq!(type_cache.get(&room_a), Some(Some(RoomType::Space)));
+        assert_eq!(type_cache.get(&room_b), Some(None));
+        type_cache.clear();
+        assert_eq!(type_cache.get(&room_a), None);
+
+        let enc_cache = ShardedEncryptedRoomCache::new(64);
+        assert!(!enc_cache.contains(&room_a));
+        enc_cache.insert(room_a.clone());
+        assert!(enc_cache.contains(&room_a));
+        assert!(!enc_cache.contains(&room_b));
+        enc_cache.clear();
+        assert!(!enc_cache.contains(&room_a));
+    }
 }

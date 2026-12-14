@@ -1066,6 +1066,7 @@ mod shutdown_and_index_review_tests {
         .await;
         let msg_event_id = msg_res["event_id"].as_str().unwrap().to_owned();
 
+        crate::event::EVENT_ID_BY_SN_CACHE.clear();
         let spy = crate::test_database::sql_spy::SqlSpy::install().await;
         let inc_sync = authed_json(
             TestClient::get("http://localhost/_matrix/client/v3/sync")
