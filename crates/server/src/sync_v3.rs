@@ -90,41 +90,46 @@ async fn captured_sync_frames(
             "SELECT r.room_id, p.frame_id, p.sn
              FROM unnest($1::text[]) AS r(room_id)
              CROSS JOIN LATERAL (
-                 SELECT candidate.frame_id, candidate.sn
-                 FROM (
+                 (
+                     SELECT candidate.frame_id, candidate.sn
+                     FROM (
+                         SELECT ep.live_published_frame_id AS frame_id,
+                                ep.live_published_sn AS sn,
+                                e.is_outlier,
+                                e.soft_failed,
+                                e.is_rejected,
+                                e.stream_ordering
+                         FROM event_points ep
+                         INNER JOIN events e
+                           ON e.id = ep.event_id AND e.room_id = ep.room_id
+                         WHERE ep.room_id = r.room_id
+                           AND ep.live_published_frame_id IS NOT NULL
+                           AND ep.live_published_sn <= $2
+                         ORDER BY ep.live_published_sn DESC
+                         LIMIT 1
+                     ) AS candidate
+                     WHERE NOT candidate.is_outlier
+                       AND NOT candidate.soft_failed
+                       AND NOT candidate.is_rejected
+                       AND candidate.stream_ordering >= 0
+                 )
+                 UNION ALL
+                 (
                      SELECT ep.live_published_frame_id AS frame_id,
-                            ep.live_published_sn AS sn,
-                            e.is_outlier,
-                            e.soft_failed,
-                            e.is_rejected,
-                            e.stream_ordering
+                            ep.live_published_sn AS sn
                      FROM event_points ep
                      INNER JOIN events e
                        ON e.id = ep.event_id AND e.room_id = ep.room_id
                      WHERE ep.room_id = r.room_id
                        AND ep.live_published_frame_id IS NOT NULL
                        AND ep.live_published_sn <= $2
+                       AND NOT e.is_outlier
+                       AND NOT e.soft_failed
+                       AND NOT e.is_rejected
+                       AND e.stream_ordering >= 0
                      ORDER BY ep.live_published_sn DESC
                      LIMIT 1
-                 ) AS candidate
-                 WHERE NOT candidate.is_outlier
-                   AND NOT candidate.soft_failed
-                   AND NOT candidate.is_rejected
-                   AND candidate.stream_ordering >= 0
-                 UNION ALL
-                 SELECT ep.live_published_frame_id AS frame_id,
-                        ep.live_published_sn AS sn
-                 FROM event_points ep
-                 INNER JOIN events e
-                   ON e.id = ep.event_id AND e.room_id = ep.room_id
-                 WHERE ep.room_id = r.room_id
-                   AND ep.live_published_frame_id IS NOT NULL
-                   AND ep.live_published_sn <= $2
-                   AND NOT e.is_outlier
-                   AND NOT e.soft_failed
-                   AND NOT e.is_rejected
-                   AND e.stream_ordering >= 0
-                 ORDER BY ep.live_published_sn DESC
+                 )
                  LIMIT 1
              ) AS p",
         )
