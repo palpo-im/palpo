@@ -236,8 +236,13 @@
 # Returns known active local profiles only, without federation lookups.
 # enable_batch_profile_queries = false
 
-# Enables registration. If set to false, no users can register on this
-# server.
+# Set to "closed" to block local self-registration including registration
+# tokens, guests and new OIDC identities. "open" retains channel restrictions.
+# Omit this key to keep legacy behavior. Delegated signups are controlled by
+# the identity service.
+# registration_mode = "closed"
+
+# Allows ordinary local registration. Token registration is independent.
 #
 # If set to true without a token configured, users can register with no
 # form of 2nd-step only if you set the following option to true:

@@ -249,7 +249,18 @@ async fn audit_contract_extensions(service: &Service, owner: &crate::core::UserI
         service,
     )
     .await;
+    let policy = ok(
+        admin(TestClient::get(
+            "http://localhost/_palpo/admin/v1/registration-policy",
+        )),
+        service,
+    )
+    .await;
+    assert_eq!(policy["authority"], "palpo");
+    assert!(policy["local_registration_enabled"].is_boolean());
+    assert!(policy.get("registration_token").is_none());
     for name in [
+        "registration_policy",
         "room_aliases",
         "room_members_pagination",
         "alias_delete_preserves_state",

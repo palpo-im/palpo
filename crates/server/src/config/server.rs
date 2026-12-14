@@ -7,8 +7,9 @@ use serde::Deserialize;
 use super::{
     AdminConfig, BlurhashConfig, CompressionConfig, DbConfig, DelayedEventsConfig,
     DelegatedAuthConfig, FederationConfig, HttpClientConfig, JwtConfig, LoggerConfig, MediaConfig,
-    OidcConfig, PresenceConfig, ProxyConfig, ReadReceiptConfig, RtcConfig, StorageConfig,
-    TurnConfig, TypingConfig, UrlPreviewConfig, WellKnownConfig,
+    OidcConfig, PresenceConfig, ProxyConfig, ReadReceiptConfig, RegistrationMode,
+    RegistrationPolicy, RtcConfig, StorageConfig, TurnConfig, TypingConfig, UrlPreviewConfig,
+    WellKnownConfig,
 };
 use crate::core::serde::{default_false, default_true};
 use crate::core::{OwnedRoomOrAliasId, OwnedServerName, RoomVersionId};
@@ -383,8 +384,12 @@ pub struct ServerConfig {
     #[serde(default)]
     pub enable_stripped_state: bool,
 
-    /// Enables registration. If set to false, no users can register on this
-    /// server.
+    /// Set to "closed" to deny all local self-registration, including tokens,
+    /// guests and new OIDC identities. "open" retains each channel's own checks.
+    #[serde(default)]
+    pub registration_mode: Option<RegistrationMode>,
+
+    /// Allows ordinary local registration. A configured token can also permit registration.
     ///
     /// If set to true without a token configured, users can register with no
     /// form of 2nd-step only if you set the following option to true:
@@ -870,6 +875,21 @@ pub struct ServerConfig {
 }
 
 impl ServerConfig {
+    pub fn registration_policy(&self) -> RegistrationPolicy {
+        RegistrationPolicy {
+            mode: self.registration_mode,
+            delegated: self.enabled_delegated_auth().is_some(),
+            local: self.allow_registration,
+            token: self.registration_token.is_some(),
+            email: self.registration_email.is_some(),
+            guest: self.allow_guest_registration,
+            jwt: self.enabled_jwt().is_some_and(|jwt| jwt.register_user),
+            oidc: self
+                .enabled_oidc()
+                .is_some_and(|oidc| oidc.allow_registration),
+        }
+    }
+
     // pub fn enabled_ldap(&self) -> Option<&LdapConfig> {
     //     if let Some(ldap) = self.ldap.as_ref() {
     //         if ldap.enable { Some(ldap) } else { None }
