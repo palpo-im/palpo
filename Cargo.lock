@@ -2215,7 +2215,7 @@ dependencies = [
  "idna",
  "ipnet",
  "jni",
- "rand 0.10.4",
+ "rand 0.10.5",
  "thiserror 2.0.21",
  "tinyvec",
  "tokio",
@@ -2235,7 +2235,7 @@ dependencies = [
  "jni",
  "once_cell",
  "prefix-trie",
- "rand 0.10.4",
+ "rand 0.10.5",
  "ring",
  "thiserror 2.0.21",
  "tinyvec",
@@ -2260,7 +2260,7 @@ dependencies = [
  "ndk-context",
  "once_cell",
  "parking_lot 0.12.5",
- "rand 0.10.4",
+ "rand 0.10.5",
  "resolv-conf",
  "smallvec",
  "system-configuration 0.8.0",
@@ -3755,7 +3755,7 @@ dependencies = [
  "palpo-data",
  "palpo-server-macros",
  "path-slash",
- "rand 0.10.4",
+ "rand 0.10.5",
  "regex",
  "regex-automata",
  "regex-syntax",
@@ -3840,7 +3840,7 @@ dependencies = [
  "phf 0.14.0",
  "pkcs8",
  "pulldown-cmark",
- "rand 0.10.4",
+ "rand 0.10.5",
  "regex",
  "reqwest",
  "salvo",
@@ -3923,7 +3923,7 @@ dependencies = [
  "palpo-core",
  "path-slash",
  "pq-sys",
- "rand 0.10.4",
+ "rand 0.10.5",
  "regex",
  "reqwest",
  "ring",
@@ -3966,7 +3966,7 @@ dependencies = [
  "aes-gcm 0.11.1",
  "chrono",
  "palpo-core",
- "rand 0.10.4",
+ "rand 0.10.5",
  "reqwest",
  "rusqlite",
  "salvo",
@@ -4288,7 +4288,7 @@ dependencies = [
  "hmac 0.13.0",
  "md-5",
  "memchr",
- "rand 0.10.4",
+ "rand 0.10.5",
  "sha2 0.11.3",
  "stringprep",
 ]
@@ -4507,7 +4507,7 @@ dependencies = [
  "bytes",
  "getrandom 0.4.2",
  "lru-slab",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rand_pcg",
  "ring",
  "rustc-hash",
@@ -4589,9 +4589,9 @@ dependencies = [
 
 [[package]]
 name = "rand"
-version = "0.10.4"
+version = "0.10.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f6fa277c67e6ea590466f04c3fe82cb509f0864fe470643e5570de9514a9b11"
+checksum = "c3c39e495a89562f371647a166266ac5e2e5e1734a9961edbf41222eab2697d7"
 dependencies = [
  "chacha20",
  "getrandom 0.4.2",
@@ -5407,7 +5407,7 @@ dependencies = [
  "percent-encoding",
  "pin-project",
  "quinn",
- "rand 0.10.4",
+ "rand 0.10.5",
  "regex",
  "rustls",
  "salvo_macros",
@@ -6112,7 +6112,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.2",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -6329,7 +6329,7 @@ dependencies = [
  "pin-project-lite",
  "postgres-protocol",
  "postgres-types",
- "rand 0.10.4",
+ "rand 0.10.5",
  "socket2",
  "tokio",
  "tokio-util",
@@ -6672,7 +6672,7 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "947dde63b6d514cc5e044edad4e0ca7261afd1099d16c83d942cb2b2f348689c"
 dependencies = [
- "rand 0.10.4",
+ "rand 0.10.5",
  "web-time",
 ]
 
