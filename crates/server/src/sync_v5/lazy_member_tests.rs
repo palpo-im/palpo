@@ -456,6 +456,25 @@ async fn v4_sync_extensions() {
         });
     }
 
+    // Invalid acknowledgements and limits must fail before deleting anything.
+    for (fields, code) in [
+        (json!({"limit": 0}), "M_BAD_JSON"),
+        (json!({"limit": -1}), "M_BAD_JSON"),
+        (json!({"since": "9223372036854775807"}), "M_INVALID_PARAM"),
+    ] {
+        let mut td = fields;
+        td["enabled"] = json!(true);
+        let mut res = send(
+            TestClient::post(path)
+                .add_header("Authorization", "Bearer v4-ext-alice", true)
+                .json(&json!({"extensions": {"to_device": td}})),
+            &service,
+        )
+        .await;
+        assert_eq!(res.status_code, Some(StatusCode::BAD_REQUEST));
+        assert_eq!(res.take_json::<Value>().await.unwrap()["errcode"], code);
+    }
+
     let first = post(
         &service,
         "v4-ext-alice",
@@ -478,6 +497,23 @@ async fn v4_sync_extensions() {
     assert_eq!(td1["messages"].as_array().unwrap().len(), 1, "{first}");
     assert_eq!(td1["messages"][0]["content"]["seq"], 1, "{first}");
     let td_since_1 = td1["next_batch"].as_str().unwrap().to_owned();
+
+    assert!(
+        first["extensions"]["e2ee"].get("device_lists").is_none(),
+        "{first}"
+    );
+    let mut wrong_owner = send(
+        TestClient::post(path)
+            .add_header("Authorization", "Bearer v4-ext-bob", true)
+            .json(&json!({"extensions": {"to_device": {"enabled": true, "since": td_since_1}}})),
+        &service,
+    )
+    .await;
+    assert_eq!(wrong_owner.status_code, Some(StatusCode::BAD_REQUEST));
+    assert_eq!(
+        wrong_owner.take_json::<Value>().await.unwrap()["errcode"],
+        "M_INVALID_PARAM"
+    );
 
     // Verify e2ee returned key counts and fallback array.
     assert!(
@@ -507,10 +543,10 @@ async fn v4_sync_extensions() {
         "{first}"
     );
 
-    // Verify receipts and typing delivered for joined room.
+    // Bob's receipt is outside the initial empty timeline.
     assert!(
         first["extensions"]["receipts"]["rooms"][&room_id][&root_id]["m.read"][bob.as_str()]
-            .is_object(),
+            .is_null(),
         "{first}"
     );
     assert!(
@@ -535,6 +571,8 @@ async fn v4_sync_extensions() {
     // 5. Incremental /v4/sync acknowledging first pos and first to_device batch: must deliver
     //    second to-device message and omit unchanged account_data/receipts/typing.
     extensions["to_device"] = json!({ "enabled": true, "since": td_since_1 });
+    extensions["typing"]["lists"] = json!([]);
+    extensions["typing"]["rooms"] = json!([room_id]);
     let second = post(
         &service,
         "v4-ext-alice",
@@ -565,6 +603,8 @@ async fn v4_sync_extensions() {
     // 6. Acknowledging second to_device batch clears inbox.
     let td_since_2 = td2["next_batch"].as_str().unwrap().to_owned();
     extensions["to_device"] = json!({ "enabled": true, "since": td_since_2 });
+    // Re-enter typing scope and expand the timeline to include Bob's receipt.
+    extensions["typing"] = json!({"enabled": true});
     let third = post(
         &service,
         "v4-ext-alice",
@@ -575,7 +615,7 @@ async fn v4_sync_extensions() {
             "lists": {
                 "all": {
                     "required_state": { "include": [] },
-                    "timeline_limit": 0
+                    "timeline_limit": 10
                 }
             },
             "extensions": extensions
@@ -587,6 +627,16 @@ async fn v4_sync_extensions() {
             .as_array()
             .unwrap()
             .is_empty(),
+        "{third}"
+    );
+    assert!(
+        third["extensions"]["receipts"]["rooms"][&room_id][&root_id]["m.read"][bob.as_str()]
+            .is_object(),
+        "{third}"
+    );
+    assert_eq!(
+        third["extensions"]["typing"]["rooms"][&room_id]["user_ids"],
+        json!([bob]),
         "{third}"
     );
 }

@@ -3,9 +3,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use diesel::prelude::*;
 use diesel::sql_types::{BigInt, Bool, Json, Nullable, Text};
 use horme::RunQueryDsl;
+use ring::hmac;
 use salvo::prelude::*;
 use uuid::Uuid;
 
@@ -144,8 +147,20 @@ pub(super) async fn sync(
     let body: v4::SyncEventsReqBody = req
         .parse_json()
         .await
-        .map_err(|_| MatrixError::invalid_param("Invalid sliding sync request"))?;
+        .map_err(|_| MatrixError::bad_json("Invalid sliding sync request"))?;
     body.validate()?;
+    let td = &body.extensions.to_device;
+    if td.enabled && td.limit.is_some_and(|limit| u64::from(limit) == 0) {
+        return Err(MatrixError::bad_json("to_device limit must be positive").into());
+    }
+    let since_sn = if td.enabled {
+        td.since
+            .as_deref()
+            .map(|token| parse_to_device_since(token, user, device))
+            .transpose()?
+    } else {
+        None
+    };
     let id = body.conn_id.clone().unwrap_or_default();
 
     let slot = connection((user.to_owned(), device.to_owned(), id), body.pos.is_none())?;
@@ -170,14 +185,14 @@ pub(super) async fn sync(
     } else {
         None
     };
-    let (mut result, mut next) = compute(user, device, &body, &prior).await?;
+    let (mut result, mut next) = compute(user, device, &body, &prior, since_sn).await?;
     if result.rooms.is_empty()
         && prior.counts == next.counts
         && !has_extension_updates(&result, &prior)
         && let Some(baseline) = baseline
     {
         if crate::watcher::wait_for_updates(timeout, user, device, false, None, &baseline).await? {
-            (result, next) = compute(user, device, &body, &prior).await?;
+            (result, next) = compute(user, device, &body, &prior, since_sn).await?;
         }
     }
     conn.offered = Some((result.pos.clone(), Arc::new(next)));
@@ -186,7 +201,7 @@ pub(super) async fn sync(
 
 fn has_extension_updates(result: &v4::SyncEventsResBody, prior: &Snapshot) -> bool {
     let ext = &result.extensions;
-    let mut has = !ext.account_data.is_empty()
+    let has = !ext.account_data.is_empty()
         || !ext.receipts.is_empty()
         || !ext.typing.is_empty()
         || ext
@@ -200,9 +215,7 @@ fn has_extension_updates(result: &v4::SyncEventsResBody, prior: &Snapshot) -> bo
                 || prior.e2ee_unused_fallback.as_ref() != Some(&e.device_unused_fallback_key_types)
         });
     #[cfg(feature = "unstable-msc4360")]
-    {
-        has |= !ext.threads.is_empty();
-    }
+    let has = has || !ext.threads.is_empty();
     has
 }
 
@@ -360,6 +373,7 @@ async fn compute(
     device: &DeviceId,
     body: &v4::SyncEventsReqBody,
     prior: &Snapshot,
+    since_sn: Option<i64>,
 ) -> AppResult<(v4::SyncEventsResBody, Snapshot)> {
     let now = crate::event::sticky::curr_sn_after_sync_writes(user, device).await?;
     let until = now
@@ -386,7 +400,7 @@ async fn compute(
         .retain(|id, _| retained.contains(id));
     next.receipts_rooms_until
         .retain(|id, _| retained.contains(id));
-    next.typing_delivered.retain(|id, _| retained.contains(id));
+    next.typing_delivered.clear();
     let mut selected: BTreeMap<&RoomId, Selection<'_>> = BTreeMap::new();
     let mut list_rooms: BTreeMap<String, BTreeSet<OwnedRoomId>> = BTreeMap::new();
     next.counts.clear();
@@ -579,6 +593,7 @@ async fn compute(
         &mut next,
         &rooms,
         &list_rooms,
+        since_sn,
         now,
         until,
         &mut result,
@@ -619,20 +634,49 @@ fn extension_target_rooms(
             );
         }
         Some(room_ids) => {
-            targets.extend(room_ids.iter().filter(|id| allowed.contains(*id)).cloned());
+            targets.extend(
+                room_ids
+                    .iter()
+                    .filter(|id| subscriptions.contains_key(*id) && allowed.contains(*id))
+                    .cloned(),
+            );
         }
     }
     targets
 }
 
-fn parse_to_device_since(since: Option<&str>) -> AppResult<Option<i64>> {
-    since
-        .map(|token| {
-            token
-                .parse::<i64>()
-                .map_err(|_| MatrixError::invalid_param("Invalid to_device since token").into())
-        })
-        .transpose()
+// Acknowledging this cursor deletes inbox rows. Bind it to the same device across connections.
+fn inbox_key() -> hmac::Key {
+    hmac::Key::new(
+        hmac::HMAC_SHA256,
+        &*crate::config::keypair().derive_secret(b"palpo/sync-v4/to-device/v1"),
+    )
+}
+
+fn to_device_token(sn: i64, user: &UserId, device: &DeviceId) -> AppResult<String> {
+    let tag = hmac::sign(&inbox_key(), &serde_json::to_vec(&(user, device, sn))?);
+    Ok(format!("{sn}.{}", URL_SAFE_NO_PAD.encode(tag)))
+}
+
+fn parse_to_device_since(token: &str, user: &UserId, device: &DeviceId) -> AppResult<i64> {
+    let invalid = || MatrixError::invalid_param("Invalid to_device since token");
+    let (sn, tag) = token.split_once('.').ok_or_else(invalid)?;
+    let sn = sn.parse::<i64>().map_err(|_| invalid())?;
+    let mut signature = [0u8; 32];
+    if URL_SAFE_NO_PAD
+        .decode_slice(tag, &mut signature)
+        .map_err(|_| invalid())?
+        != signature.len()
+    {
+        return Err(invalid().into());
+    }
+    hmac::verify(
+        &inbox_key(),
+        &serde_json::to_vec(&(user, device, sn))?,
+        &signature,
+    )
+    .map_err(|_| invalid())?;
+    Ok(sn)
 }
 
 fn diff_typing_snapshots(
@@ -680,6 +724,7 @@ async fn collect_extensions(
     next: &mut Snapshot,
     rooms: &[MemberRoom],
     list_rooms: &BTreeMap<String, BTreeSet<OwnedRoomId>>,
+    since_sn: Option<i64>,
     now: i64,
     until: i64,
     result: &mut v4::SyncEventsResBody,
@@ -693,7 +738,6 @@ async fn collect_extensions(
 
     // To-device extension (MSC4538): independent acknowledgement via `since`/`next_batch`.
     if body.extensions.to_device.enabled {
-        let since_sn = parse_to_device_since(body.extensions.to_device.since.as_deref())?;
         if let Some(ack_sn) = since_sn {
             data::user::device::remove_to_device_events(user, device, ack_sn).await?;
         }
@@ -703,23 +747,17 @@ async fn collect_extensions(
             .limit
             .map(u64::from)
             .unwrap_or(100)
-            .clamp(1, 100) as usize;
+            .min(100) as usize;
         let (rows, _has_more) =
             data::user::device::to_device_events_from(user, device, since_sn, limit).await?;
-        let next_batch = rows
-            .last()
-            .map(|(sn, _)| *sn)
-            .or(since_sn)
-            .unwrap_or(0)
-            .to_string();
+        let last_sn = rows.last().map(|(sn, _)| *sn).or(since_sn).unwrap_or(0);
+        let next_batch = to_device_token(last_sn, user, device)?;
         let messages = rows.into_iter().map(|(_, event)| event).collect();
         result.extensions.to_device = Some(response::ToDevice::new(next_batch, messages));
     }
 
     // E2EE extension (MSC4543): device list deltas + current OTK and fallback key state.
     if body.extensions.e2ee.enabled {
-        let e2ee_since = prior.e2ee_until.unwrap_or(0);
-        let device_lists = crate::user::device_lists::changes(user, e2ee_since, until).await?;
         let otk_count: BTreeMap<crate::core::OneTimeKeyAlgorithm, v4::UInt> =
             data::user::count_one_time_keys(user, device)
                 .await?
@@ -741,9 +779,13 @@ async fn collect_extensions(
         next.e2ee_otk_count = Some(otk_count.clone());
         next.e2ee_unused_fallback = Some(unused_fallback.clone());
         let mut e2ee = response::E2EE::new(otk_count, unused_fallback);
-        e2ee.device_lists = device_lists;
+        if let Some(from) = prior.until {
+            e2ee.device_lists = crate::user::device_lists::changes(user, from, until).await?;
+        }
         result.extensions.e2ee = Some(e2ee);
         next.e2ee_until = Some(until);
+    } else {
+        next.e2ee_until = None;
     }
 
     // Account data extension (MSC4548): global + scoped room account data.
@@ -804,17 +846,35 @@ async fn collect_extensions(
             &joined_rooms,
         );
         for room_id in target_rooms {
-            let room_since = prior
-                .receipts_rooms_until
-                .get(&room_id)
-                .copied()
-                .unwrap_or(0);
+            let room_since = prior.receipts_rooms_until.get(&room_id).copied();
+            let mut timeline = BTreeSet::new();
+            if let Some(entry) = result.rooms.get(&room_id)
+                && let response::RoomData::Full(full) = &entry.data
+                && (room_since.is_none() || full.initial || full.expanded_timeline)
+            {
+                for event in &full.timeline {
+                    if let Some(id) = event.get_field::<OwnedEventId>("event_id")? {
+                        timeline.insert(id);
+                    }
+                }
+            }
+            // Expanded timelines need older receipts in addition to incremental changes.
+            let lower = if timeline.is_empty() {
+                room_since.unwrap_or(0)
+            } else {
+                0
+            };
             let receipts: Vec<_> =
-                crate::sync_v5::read_receipts_until(&room_id, room_since, until, Some(user))
+                crate::sync_v5::read_receipts_until(&room_id, lower, until, Some(user))
                     .await?
                     .into_iter()
-                    .filter_map(|(read_user, content)| {
-                        (!ignored_users.contains(&read_user)).then_some(content)
+                    .filter_map(|(sn, read_user, content)| {
+                        let changed = room_since.is_some_and(|since| sn >= since);
+                        let own_initial = room_since.is_none() && read_user == user;
+                        let on_timeline = content.keys().any(|id| timeline.contains(id));
+                        (!ignored_users.contains(&read_user)
+                            && (changed || own_initial || on_timeline))
+                            .then_some(content)
                     })
                     .collect();
             if !receipts.is_empty() {
@@ -1181,19 +1241,12 @@ mod tests {
         // Specific list + explicit rooms (with forbidden filtered out).
         let subset = extension_target_rooms(
             Some(&["a".to_owned()]),
-            Some(&[r2.clone(), forbidden]),
+            Some(&[r2.clone(), r3.clone(), forbidden]),
             &list_rooms,
             &subscriptions,
             &allowed,
         );
-        assert_eq!(subset, BTreeSet::from([r1, r2]));
-    }
-
-    #[test]
-    fn parse_to_device_since_validates_numeric_tokens() {
-        assert_eq!(parse_to_device_since(None).unwrap(), None);
-        assert_eq!(parse_to_device_since(Some("42")).unwrap(), Some(42));
-        assert!(parse_to_device_since(Some("not-a-number")).is_err());
+        assert_eq!(subset, BTreeSet::from([r1, r3]));
     }
 
     #[test]
