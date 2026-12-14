@@ -1280,6 +1280,13 @@ async fn sync_events_at_position(
     let invite_snapshot =
         crate::membership::invited_rooms_for_sync(sender_id, 0, device_id, curr_sn).await?;
     let next_batch = curr_sn + 1;
+    let to_device = collect_to_device(
+        sender_id,
+        device_id,
+        &req_body.extensions.to_device,
+        next_batch,
+    )
+    .await?;
 
     let all_joined_rooms = data::user::joined_rooms(sender_id).await?;
     let ignored_users = crate::user::ignored_users(sender_id).await;
@@ -1445,6 +1452,7 @@ async fn sync_events_at_position(
             && !required_state_owed
             && !sticky_enabled
         {
+            res.extensions.to_device = to_device;
             return Ok(res);
         }
     }
@@ -1469,7 +1477,7 @@ async fn sync_events_at_position(
             sticky_events: Default::default(),
             account_data: collect_account_data(sync_info, curr_sn).await?,
             e2ee: collect_e2ee(sync_info, &all_joined_rooms, curr_sn).await?,
-            to_device: collect_to_device(sync_info, next_batch).await,
+            to_device,
             receipts: collect_receipts(sync_info),
             // Who is typing is for the members of a room, not for a user it has not let in.
             typing: collect_typing(sync_info, next_batch, all_joined_rooms.iter().cloned()).await?,
@@ -2559,32 +2567,43 @@ async fn collect_e2ee(
     })
 }
 
+fn parse_to_device_since(since: Option<&str>, next_batch: Seqnum) -> AppResult<Option<Seqnum>> {
+    let Some(raw) = since else {
+        return Ok(None);
+    };
+    let parsed = raw
+        .parse::<Seqnum>()
+        .map_err(|_| crate::MatrixError::invalid_param("Invalid to_device since token"))?;
+    if parsed < 0 || parsed > next_batch {
+        return Err(crate::MatrixError::invalid_param("Invalid to_device since token").into());
+    }
+    Ok(Some(parsed))
+}
+
 async fn collect_to_device(
-    SyncInfo {
-        sender_id,
-        device_id,
-        since_sn,
-        req_body,
-    }: SyncInfo<'_>,
+    sender_id: &UserId,
+    device_id: &DeviceId,
+    config: &sync_events::v5::ToDeviceConfig,
     next_batch: Seqnum,
-) -> Option<sync_events::v5::ToDevice> {
-    if !req_body.extensions.to_device.enabled.unwrap_or(false) {
-        return None;
+) -> AppResult<Option<sync_events::v5::ToDevice>> {
+    if !config.enabled.unwrap_or(false) {
+        return Ok(None);
     }
 
-    data::user::device::remove_to_device_events(sender_id, device_id, since_sn - 1)
-        .await
-        .ok()?;
+    if let Some(ack_sn) = parse_to_device_since(config.since.as_deref(), next_batch)?
+        && ack_sn > 0
+    {
+        data::user::device::remove_to_device_events(sender_id, device_id, ack_sn - 1).await?;
+    }
 
     let events =
         data::user::device::get_to_device_events(sender_id, device_id, None, Some(next_batch))
-            .await
-            .ok()?;
+            .await?;
 
-    Some(sync_events::v5::ToDevice {
+    Ok(Some(sync_events::v5::ToDevice {
         next_batch: next_batch.to_string(),
         events,
-    })
+    }))
 }
 
 fn collect_receipts(SyncInfo { req_body, .. }: SyncInfo<'_>) -> sync_events::v5::Receipts {
@@ -3250,6 +3269,209 @@ mod tests {
 
     fn rid(s: &str) -> OwnedRoomId {
         RoomId::parse(s).unwrap().to_owned()
+    }
+
+    #[test]
+    fn to_device_since_token_validation_bounds() {
+        assert_eq!(super::parse_to_device_since(None, 10).unwrap(), None);
+        assert_eq!(
+            super::parse_to_device_since(Some("0"), 10).unwrap(),
+            Some(0)
+        );
+        assert_eq!(
+            super::parse_to_device_since(Some("10"), 10).unwrap(),
+            Some(10)
+        );
+        assert!(super::parse_to_device_since(Some("-1"), 10).is_err());
+        assert!(super::parse_to_device_since(Some("11"), 10).is_err());
+        assert!(super::parse_to_device_since(Some("abc"), 10).is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL"]
+    async fn database_idle_sync_delivers_and_independently_acknowledges_to_device() {
+        use salvo::prelude::*;
+        use salvo::test::{ResponseExt, TestClient};
+        use serde_json::{Value, json};
+
+        crate::test_database::init();
+        crate::config::CONFIG.get_or_init(|| {
+            serde_json::from_value(json!({
+                "server_name": "todevice.example",
+                "db": {"url": "unused-test-config"},
+                "ip_range_denylist": [],
+            }))
+            .unwrap()
+        });
+        let service = Service::new(crate::routing::root());
+        let sync_url =
+            "http://localhost/_matrix/client/unstable/org.matrix.simplified_msc3575/sync";
+
+        let alice =
+            crate::core::UserId::parse(format!("@td_alice:{}", crate::config::server_name()))
+                .unwrap();
+        let bob = crate::core::UserId::parse(format!("@td_bob:{}", crate::config::server_name()))
+            .unwrap();
+        for (user, token) in [(&alice, "td-alice-tok"), (&bob, "td-bob-tok")] {
+            crate::data::user::create_user(&crate::data::user::NewDbUser {
+                id: user.clone(),
+                ty: None,
+                is_admin: false,
+                is_guest: false,
+                is_local: true,
+                localpart: user.localpart().to_owned(),
+                server_name: user.server_name().to_owned(),
+                appservice_id: None,
+                created_at: crate::core::UnixMillis::now(),
+            })
+            .await
+            .unwrap();
+            let dev: crate::core::OwnedDeviceId = "D".into();
+            crate::data::user::device::create_device(user, &dev, token, None, None)
+                .await
+                .unwrap();
+        }
+
+        // Send first to-device message while to_device extension is not yet enabled on alice's
+        // connection.
+        let r1 = TestClient::put(
+            "http://localhost/_matrix/client/v3/sendToDevice/com.example.td/txn-td-1",
+        )
+        .add_header("Authorization", "Bearer td-bob-tok", true)
+        .json(&json!({"messages": {alice.as_str(): {"D": {"seq": 1}}}}))
+        .send(&service)
+        .await;
+        assert_eq!(r1.status_code, Some(StatusCode::OK));
+
+        // Initial sync WITHOUT to_device enabled advances `pos` past message 1.
+        let mut s0 = TestClient::post(format!("{sync_url}?timeout=0"))
+            .add_header("Authorization", "Bearer td-alice-tok", true)
+            .json(&json!({"conn_id": "td-conn"}))
+            .send(&service)
+            .await;
+        assert_eq!(s0.status_code, Some(StatusCode::OK));
+        let pos0 = s0.take_json::<Value>().await.unwrap()["pos"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Enabling to_device on an idle poll at pos0 must STILL deliver message 1 (not deleted by
+        // pos!).
+        let mut s1 = TestClient::post(format!("{sync_url}?timeout=0&pos={pos0}"))
+            .add_header("Authorization", "Bearer td-alice-tok", true)
+            .json(&json!({
+                "conn_id": "td-conn",
+                "extensions": { "to_device": { "enabled": true } }
+            }))
+            .send(&service)
+            .await;
+        assert_eq!(s1.status_code, Some(StatusCode::OK));
+        let body1 = s1.take_json::<Value>().await.unwrap();
+        let events1 = body1["extensions"]["to_device"]["events"]
+            .as_array()
+            .unwrap();
+        assert_eq!(events1.len(), 1, "{body1}");
+        assert_eq!(events1[0]["content"]["seq"], 1, "{body1}");
+        let td_batch1 = body1["extensions"]["to_device"]["next_batch"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let pos1 = body1["pos"].as_str().unwrap().to_owned();
+
+        // Send message 2.
+        let r2 = TestClient::put(
+            "http://localhost/_matrix/client/v3/sendToDevice/com.example.td/txn-td-2",
+        )
+        .add_header("Authorization", "Bearer td-bob-tok", true)
+        .json(&json!({"messages": {alice.as_str(): {"D": {"seq": 2}}}}))
+        .send(&service)
+        .await;
+        assert_eq!(r2.status_code, Some(StatusCode::OK));
+
+        // Advancing `pos` without `to_device.since` must NOT delete message 1: both 1 and 2 are
+        // returned.
+        let mut s2 = TestClient::post(format!("{sync_url}?timeout=0&pos={pos1}"))
+            .add_header("Authorization", "Bearer td-alice-tok", true)
+            .json(&json!({
+                "conn_id": "td-conn",
+                "extensions": { "to_device": { "enabled": true } }
+            }))
+            .send(&service)
+            .await;
+        assert_eq!(s2.status_code, Some(StatusCode::OK));
+        let body2 = s2.take_json::<Value>().await.unwrap();
+        assert_eq!(
+            body2["extensions"]["to_device"]["events"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2,
+            "{body2}"
+        );
+        let pos2 = body2["pos"].as_str().unwrap().to_owned();
+
+        // Passing td_batch1 as `since` removes only message 1 and returns message 2.
+        let mut s3 = TestClient::post(format!("{sync_url}?timeout=0&pos={pos2}"))
+            .add_header("Authorization", "Bearer td-alice-tok", true)
+            .json(&json!({
+                "conn_id": "td-conn",
+                "extensions": { "to_device": { "enabled": true, "since": td_batch1 } }
+            }))
+            .send(&service)
+            .await;
+        assert_eq!(s3.status_code, Some(StatusCode::OK));
+        let body3 = s3.take_json::<Value>().await.unwrap();
+        let events3 = body3["extensions"]["to_device"]["events"]
+            .as_array()
+            .unwrap();
+        assert_eq!(events3.len(), 1, "{body3}");
+        assert_eq!(events3[0]["content"]["seq"], 2, "{body3}");
+        let td_batch3 = body3["extensions"]["to_device"]["next_batch"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let pos3 = body3["pos"].as_str().unwrap().to_owned();
+
+        // Passing td_batch3 clears the queue. Empty `to_device.events` (and an otherwise empty
+        // `extensions` object) are omitted on serialization by `skip_serializing_if`.
+        let mut s4 = TestClient::post(format!("{sync_url}?timeout=0&pos={pos3}"))
+            .add_header("Authorization", "Bearer td-alice-tok", true)
+            .json(&json!({
+                "conn_id": "td-conn",
+                "extensions": { "to_device": { "enabled": true, "since": td_batch3 } }
+            }))
+            .send(&service)
+            .await;
+        assert_eq!(s4.status_code, Some(StatusCode::OK));
+        let body4 = s4.take_json::<Value>().await.unwrap();
+        assert!(
+            body4["extensions"]["to_device"]
+                .get("events")
+                .is_none_or(|events| events.as_array().is_some_and(Vec::is_empty)),
+            "{body4}"
+        );
+        let alice_dev: crate::core::OwnedDeviceId = "D".into();
+        assert!(
+            crate::data::user::device::get_to_device_events(&alice, &alice_dev, None, None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Invalid since values must be rejected with 400 M_INVALID_PARAM.
+        let mut bad = TestClient::post(format!("{sync_url}?timeout=0&pos={pos3}"))
+            .add_header("Authorization", "Bearer td-alice-tok", true)
+            .json(&json!({
+                "conn_id": "td-conn",
+                "extensions": { "to_device": { "enabled": true, "since": "not-a-number" } }
+            }))
+            .send(&service)
+            .await;
+        assert_eq!(bad.status_code, Some(StatusCode::BAD_REQUEST));
+        assert_eq!(
+            bad.take_json::<Value>().await.unwrap()["errcode"],
+            "M_INVALID_PARAM"
+        );
     }
 
     #[tokio::test]

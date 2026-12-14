@@ -129,11 +129,28 @@ OpenAPI metadata is disabled by default. To include it, build with `cargo build 
 
 For proxy setups and media migration, read the [Compose guide](deploy/docker/README.md) before replacing an existing container.
 
-```bash
-# Pull the image
-docker pull ghcr.io/palpo-im/palpo:latest
+Only the highest stable GitHub Release designated as latest can update `:latest`.
+Before the first stable release or to follow main, use GHCR `:edge` or `:main`.
+Release images go to Docker Hub and GHCR. Snapshots go to GHCR only.
 
-# Run with docker-compose
+| Source | Tags in addition to `sha-<7 hex digits>` |
+| --- | --- |
+| Push to main or manual main snapshot | `edge`, `main` |
+| Manual snapshot on another branch | Sanitized branch name, e.g. `release-1.x` |
+| Stable `v0.6.0` | `0.6.0`, eligible `0.6`, `latest` |
+| Stable `v1.2.3` | `1.2.3`, eligible `1.2`, `1`, `latest` |
+| Backport `v1.1.1` after `v1.2.0` | `1.1.1`, eligible `1.1` |
+| SemVer prerelease or GitHub prerelease | Exact version only, e.g. `1.2.0-rc.1` |
+| Other release | Original tag if safe, e.g. `nightly` |
+| Pull request to main | Runner-local build and version check only, no published tags |
+
+For production, pin `PALPO_IMAGE=ghcr.io/palpo-im/palpo@sha256:<digest>`.
+See [image releases, digest pinning and Docker Hub token rotation](docs/container-images.md).
+
+```bash
+export PALPO_IMAGE=ghcr.io/palpo-im/palpo:edge
+docker pull "$PALPO_IMAGE"
+
 cd deploy/docker
 test -e .env || cp .env.example .env
 # Set PALPO_POSTGRES_PASSWORD in .env and configure your domain in palpo.toml

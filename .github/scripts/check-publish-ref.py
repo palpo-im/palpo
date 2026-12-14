@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from urllib.parse import quote
 
 
 def main():
@@ -26,8 +27,8 @@ def main():
             raise ValueError("invalid publication repository")
 
         publish = True
-        if ref in ("refs/heads/main", "refs/heads/next"):
-            branch = ref.removeprefix("refs/heads/")
+        if ref.startswith("refs/heads/") and not os.environ.get("RELEASE_TAG"):
+            branch = quote(ref.removeprefix("refs/heads/"), safe="/")
             result = subprocess.run(
                 ["gh", "api", "--method", "GET", f"repos/{repository}/git/ref/heads/{branch}"],
                 stdout=subprocess.PIPE,
