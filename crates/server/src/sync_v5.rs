@@ -3471,7 +3471,8 @@ mod tests {
             .to_owned();
         let pos3 = body3["pos"].as_str().unwrap().to_owned();
 
-        // Passing td_batch3 clears the queue.
+        // Passing td_batch3 clears the queue. Empty `to_device.events` (and an otherwise empty
+        // `extensions` object) are omitted on serialization by `skip_serializing_if`.
         let mut s4 = TestClient::post(format!("{sync_url}?timeout=0&pos={pos3}"))
             .add_header("Authorization", "Bearer td-alice-tok", true)
             .json(&json!({
@@ -3483,11 +3484,17 @@ mod tests {
         assert_eq!(s4.status_code, Some(StatusCode::OK));
         let body4 = s4.take_json::<Value>().await.unwrap();
         assert!(
-            body4["extensions"]["to_device"]["events"]
-                .as_array()
-                .unwrap()
-                .is_empty(),
+            body4["extensions"]["to_device"]
+                .get("events")
+                .is_none_or(|events| events.as_array().is_some_and(Vec::is_empty)),
             "{body4}"
+        );
+        let alice_dev: crate::core::OwnedDeviceId = "D".into();
+        assert!(
+            crate::data::user::device::get_to_device_events(&alice, &alice_dev, None, None)
+                .await
+                .unwrap()
+                .is_empty()
         );
 
         // Invalid since values must be rejected with 400 M_INVALID_PARAM.
