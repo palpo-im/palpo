@@ -2191,7 +2191,7 @@ async fn process_rooms(
                 read_receipts_until(room_id, *room_since_sn, next_batch, Some(sender_id))
                     .await?
                     .into_iter()
-                    .filter_map(|(read_user, content)| {
+                    .filter_map(|(_, read_user, content)| {
                         if !ignored_users.contains(&read_user) {
                             Some(content)
                         } else {
@@ -2486,12 +2486,12 @@ async fn process_rooms(
     }
     Ok((rooms, requested_state, sent_state))
 }
-async fn read_receipts_until(
+pub(crate) async fn read_receipts_until(
     room_id: &RoomId,
     since_sn: Seqnum,
     until_sn: Seqnum,
     viewer: Option<&UserId>,
-) -> DataResult<Vec<(OwnedUserId, ReceiptEventContent)>> {
+) -> DataResult<Vec<(Seqnum, OwnedUserId, ReceiptEventContent)>> {
     if since_sn >= until_sn {
         return Ok(Vec::new());
     }
@@ -2528,7 +2528,7 @@ async fn read_receipts_until(
                 )]),
             )]),
         )]));
-        receipts.push((item.user_id, content));
+        receipts.push((item.sn, item.user_id, content));
     }
     Ok(receipts)
 }
