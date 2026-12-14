@@ -3235,6 +3235,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "mime-infer"
+version = "5.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0880fad9c29c499859f26e487007ebe42b231c64b2a2f66ee48e9e2d7d1b3d15"
+dependencies = [
+ "mime",
+ "unicase",
+]
+
+[[package]]
 name = "minimad"
 version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3719,7 +3729,7 @@ dependencies = [
  "lru-cache",
  "maplit",
  "mime",
- "mime-infer",
+ "mime-infer 5.0.0",
  "opendal",
  "palpo-core",
  "palpo-data",
@@ -3889,7 +3899,7 @@ dependencies = [
  "lru-cache",
  "maplit",
  "mime",
- "mime-infer",
+ "mime-infer 5.0.0",
  "palpo-core",
  "path-slash",
  "pq-sys",
@@ -5250,7 +5260,7 @@ dependencies = [
  "http",
  "indexmap",
  "inventory",
- "mime-infer",
+ "mime-infer 4.1.0",
  "parking_lot 0.13.0",
  "regex",
  "rust-embed",
@@ -5336,7 +5346,7 @@ checksum = "79da8daf48b8937d782e6eed00933fdca0f33f7737e21e2fcae31478dd8063d4"
 dependencies = [
  "hex",
  "mime",
- "mime-infer",
+ "mime-infer 4.1.0",
  "path-slash",
  "percent-encoding",
  "rust-embed",
@@ -5375,7 +5385,7 @@ dependencies = [
  "hyper-util",
  "indexmap",
  "mime",
- "mime-infer",
+ "mime-infer 4.1.0",
  "multimap",
  "multra",
  "parking_lot 0.13.0",
