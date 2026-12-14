@@ -277,7 +277,7 @@ async fn login(
                 })?;
 
             if !data::user::user_exists(&user_id).await? {
-                if !jwt_conf.register_user {
+                if !conf.registration_policy().jwt_enabled() {
                     return Err(
                         MatrixError::not_found("user is not registered on this server.").into(),
                     );

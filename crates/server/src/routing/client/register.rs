@@ -486,20 +486,22 @@ fn ensure_registration_admission(
     authenticated_appservice: bool,
     is_guest: bool,
 ) -> crate::AppResult<()> {
-    if !conf.allow_registration && !authenticated_appservice && conf.registration_token.is_none() {
-        return Err(MatrixError::forbidden("registration has been disabled", None).into());
+    let policy = conf.registration_policy();
+    if !authenticated_appservice && !policy.local_enabled() {
+        let reason = if policy.delegated {
+            "Local registration is disabled while delegated authentication is enabled. Use SSO/OIDC registration."
+        } else {
+            "registration has been disabled"
+        };
+        return Err(MatrixError::forbidden(reason, None).into());
     }
-    if conf.enabled_delegated_auth().is_some() && !authenticated_appservice {
-        return Err(MatrixError::forbidden(
-            "Local registration is disabled while delegated authentication is enabled. Use SSO/OIDC registration.",
-            None,
-        ).into());
-    }
-    // Guests skip UIAA, so they cannot satisfy a required token or email stage.
+    // Authenticated application services do not run UIAA.
     if is_guest
-        && (!conf.allow_guest_registration
-            || (!authenticated_appservice
-                && (conf.registration_token.is_some() || conf.registration_email.is_some())))
+        && !(if authenticated_appservice {
+            policy.guest
+        } else {
+            policy.guest_enabled()
+        })
     {
         return Err(MatrixError::forbidden("Guest registration is not allowed.", None).into());
     }
@@ -523,6 +525,9 @@ async fn available(
     req: &mut Request,
 ) -> JsonResult<AvailableResBody> {
     hoops::check_registration_available_rate(req)?;
+    if config::get().registration_policy().closed() {
+        return Err(MatrixError::forbidden("Registration is closed.", None).into());
+    }
     if config::get().enabled_delegated_auth().is_some() {
         return Err(MatrixError::forbidden(
             "Local registration is disabled while delegated authentication is enabled.",
@@ -581,13 +586,14 @@ async fn validate_token(
 ) -> JsonResult<ValidateTokenResBody> {
     hoops::check_registration_token_rate(req)?;
     let token = token.into_inner();
-    let valid = config::get()
-        .registration_token
-        .as_deref()
-        .is_some_and(|expected| {
-            let supplied = token.trim().as_bytes();
-            supplied.len() == expected.len() && supplied.ct_eq(expected.as_bytes()).into()
-        });
+    let valid = !config::get().registration_policy().closed()
+        && config::get()
+            .registration_token
+            .as_deref()
+            .is_some_and(|expected| {
+                let supplied = token.trim().as_bytes();
+                supplied.len() == expected.len() && supplied.ct_eq(expected.as_bytes()).into()
+            });
     Ok(Json(ValidateTokenResBody { valid }))
 }
 
@@ -982,6 +988,40 @@ mod registration_admission_tests {
         assert!(args.from_appservice);
         assert!(ensure_registration_admission(&conf, false, false).is_err());
         assert!(ensure_registration_admission(&conf, true, false).is_ok());
+    }
+
+    #[test]
+    fn registration_mode_preserves_legacy_token_but_closed_blocks_self_service() {
+        let mut conf = configuration();
+        assert_eq!(conf.registration_mode, None);
+        conf.oidc = Some(config::OidcConfig {
+            enable: true,
+            allow_registration: true,
+            ..Default::default()
+        });
+        assert!(conf.registration_policy().oidc_enabled());
+        conf.jwt = Some(config::JwtConfig {
+            enable: true,
+            register_user: true,
+            ..Default::default()
+        });
+        assert!(conf.registration_policy().jwt_enabled());
+        conf.registration_token = Some("token".into());
+        assert!(ensure_registration_admission(&conf, false, false).is_ok());
+        conf.registration_mode = Some(config::RegistrationMode::Closed);
+        assert!(!conf.registration_policy().local_enabled());
+        assert!(!conf.registration_policy().oidc_enabled());
+        assert!(!conf.registration_policy().jwt_enabled());
+        assert!(ensure_registration_admission(&conf, false, false).is_err());
+        assert!(ensure_registration_admission(&conf, true, false).is_ok());
+        conf.registration_token = None;
+        conf.allow_registration = true;
+        conf.allow_guest_registration = true;
+        assert!(ensure_registration_admission(&conf, false, true).is_err());
+        conf.registration_mode = Some(config::RegistrationMode::Open);
+        conf.allow_registration = false;
+        assert!(ensure_registration_admission(&conf, false, false).is_err());
+        assert!(serde_json::from_value::<config::RegistrationMode>(json!("unknown")).is_err());
     }
 
     #[test]

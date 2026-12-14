@@ -13,6 +13,8 @@ use ipaddress::IPAddress;
 use kdl::{KdlDocument, KdlNode, KdlValue};
 use serde_saphyr::figment::Yaml;
 
+mod registration;
+pub use registration::*;
 mod server;
 pub use server::*;
 mod admin;

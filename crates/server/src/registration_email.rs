@@ -39,9 +39,7 @@ pub fn secret_hash(secret: &str) -> AppResult<String> {
 }
 fn enabled() -> AppResult<config::RegistrationEmailConfig> {
     let conf = config::get();
-    if (!conf.allow_registration && conf.registration_token.is_none())
-        || conf.enabled_delegated_auth().is_some()
-    {
+    if !conf.registration_policy().local_enabled() {
         return Err(MatrixError::forbidden("Local registration is unavailable.", None).into());
     }
     conf.registration_email
