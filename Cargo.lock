@@ -3218,9 +3218,9 @@ dependencies = [
 
 [[package]]
 name = "memchr"
-version = "2.8.0"
+version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8ca58f447f06ed17d5fc4043ce1b10dd205e060fb3ce5b979b8ed8e59ff3f79"
+checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "miette"
@@ -3360,9 +3360,9 @@ dependencies = [
 
 [[package]]
 name = "multra"
-version = "1.0.1"
+version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9de3f58a19fd337ad34dfba18efda0470f8fb3a618d088d2e5b9f94843fd4619"
+checksum = "a450c123544e5275622baac4e8ec87d0ed0027f023f9a1c1c897a0de7dbd1ace"
 dependencies = [
  "bytes",
  "encoding_rs",
@@ -3371,7 +3371,6 @@ dependencies = [
  "httparse",
  "memchr",
  "mime",
- "spin",
 ]
 
 [[package]]
@@ -5345,9 +5344,9 @@ dependencies = [
 
 [[package]]
 name = "salvo-serde-util"
-version = "1.2.2"
+version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41c6b8850b8212218796c0cac971a5b6f4638712f5dc59f0e792619da99f4825"
+checksum = "043605e84a42cb511ec78d45d59b9fbfe295fd10289a9b17300e5dbed71c7276"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5376,9 +5375,9 @@ dependencies = [
 
 [[package]]
 name = "salvo_core"
-version = "1.2.2"
+version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7276ded944e97ad02ab29109c2431ac4b64e591fb3e8663f7e549ccf14f20dfd"
+checksum = "f281a550d27aec11bf8a17ce0652033f891a01ee3b8b35bf7c5cf91faff7efd7"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -5416,6 +5415,7 @@ dependencies = [
  "serde-xml-rs",
  "serde_json",
  "serde_urlencoded",
+ "smallvec",
  "sync_wrapper",
  "tempfile",
  "thiserror 2.0.21",
@@ -5444,9 +5444,9 @@ dependencies = [
 
 [[package]]
 name = "salvo_macros"
-version = "1.2.2"
+version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0567daaa56ff99882be2b30991f471bb2f06e8c5b2a772b31c28fcc01d19ead4"
+checksum = "141115f27b329c12189a0c926ac4c3230cc6454edf0ab7942b1b4cd9291f6572"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
