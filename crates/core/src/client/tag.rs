@@ -127,5 +127,21 @@ pub struct OperateTagReqArgs {
 #[derive(Deserialize, Debug)]
 pub struct UpsertTagReqBody {
     /// Info about the tag.
+    #[serde(flatten)]
     pub tag_info: TagInfo,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upsert_tag_req_body_deserializes_flat_tag_info() {
+        let with_order: UpsertTagReqBody =
+            serde_json::from_str(r#"{"order": 0.25}"#).expect("flat tag_info with order");
+        assert_eq!(with_order.tag_info.order, Some(0.25));
+
+        let empty: UpsertTagReqBody = serde_json::from_str("{}").expect("empty flat tag_info");
+        assert_eq!(empty.tag_info.order, None);
+    }
 }

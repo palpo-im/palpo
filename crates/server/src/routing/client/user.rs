@@ -2,6 +2,7 @@ mod account;
 mod filter;
 mod openid;
 mod room;
+mod tag;
 
 use salvo::prelude::*;
 
@@ -32,6 +33,15 @@ pub fn authed_router() -> Router {
                     Router::with_path("rooms/{room_id}/account_data/{event_type}")
                         .get(account::get_room_data)
                         .put(account::set_room_data),
+                )
+                .push(
+                    Router::with_path("rooms/{room_id}/tags")
+                        .get(tag::list_tags)
+                        .push(
+                            Router::with_path("{tag}")
+                                .put(tag::upsert_tag)
+                                .delete(tag::delete_tag),
+                        ),
                 ),
         )
 }
