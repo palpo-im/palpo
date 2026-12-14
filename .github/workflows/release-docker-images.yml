@@ -1,246 +1,220 @@
-name: Release docker images
+name: Publish container images
 
 on:
+  release:
+    types: [published]
   push:
-    tags:
-      - "v[0-9]+.[0-9]+.[0-9]+"
-    branches: [main, next]
-  workflow_dispatch: # A build was manually requested
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Published GitHub Release tag (empty for a branch snapshot)
+        type: string
+        required: false
+        default: ''
 
 permissions:
   contents: read
 
+concurrency:
+  group: images-${{ github.event_name }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
+
 env:
-  REGISTRY: ghcr.io
+  RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag || '' }}
+  IMAGES: ${{ (github.event.release.tag_name || inputs.release_tag) && 'ghcr.io/palpo-im/palpo,docker.io/palpo/palpo' || 'ghcr.io/palpo-im/palpo' }}
 
 jobs:
-  validate:
-    name: Validate the exact release commit
-    if: github.repository_owner == 'palpo-im' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
-    uses: ./.github/workflows/release-checks.yml
+  pr:
+    if: github.event_name == 'pull_request'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s .github/scripts
+      - run: bash .github/scripts/test-publish-images.sh
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: build/docker/Dockerfile.palpo
+          load: true
+          push: false
+          tags: palpo:pr
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=pr-${{ github.event.number }}
+      - run: docker run --rm palpo:pr /var/palpo/palpo --version
 
-  binaries:
-    name: Release binary artifacts
-    needs: validate
-    if: github.repository_owner == 'palpo-im' && github.event_name == 'push' && github.ref_type == 'tag'
-    permissions:
-      contents: write
-    uses: ./.github/workflows/publish-binaries.yml
+  prepare:
+    if: github.repository == 'palpo-im/palpo' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    outputs:
+      revision: ${{ steps.resolve.outputs.revision }}
+      version: ${{ steps.resolve.outputs.version }}
+      short: ${{ steps.commit.outputs.short }}
+    steps:
+      - name: Require Docker Hub credentials for releases
+        if: env.RELEASE_TAG != ''
+        env:
+          USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [[ -z "$USERNAME" || -z "$TOKEN" ]]; then
+            echo "::error::Set both DOCKERHUB_USERNAME and DOCKERHUB_TOKEN"
+            exit 1
+          fi
+          printf '%s' "$TOKEN" | docker login --username "$USERNAME" --password-stdin
+          docker logout
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/images.py prepare
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.resolve.outputs.revision }}
+          persist-credentials: false
+      - id: commit
+        run: echo "short=$(git rev-parse --short=7 HEAD | cut -c1-7)" >> "$GITHUB_OUTPUT"
+
+  validate:
+    needs: prepare
+    uses: ./.github/workflows/release-checks.yml
+    with:
+      revision: ${{ needs.prepare.outputs.revision }}
 
   build:
-    needs: validate
-    if: github.repository_owner == 'palpo-im'
+    needs: [prepare, validate]
     permissions:
       contents: read
       packages: write
-    name: Build image for ${{ matrix.platform }}
-    runs-on: ${{ matrix.runs_on }}
+    runs-on: ${{ matrix.runner }}
     strategy:
       matrix:
         include:
-          - platform: linux/amd64
-            runs_on: ubuntu-latest
-            suffix: linux-amd64
-          - platform: linux/arm64
-            runs_on: ubuntu-24.04-arm
-            suffix: linux-arm64
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
     steps:
-      - name: Set up Docker Buildx
-        id: buildx
-        uses: docker/setup-buildx-action@v4
-
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Extract version from Cargo.toml
-        # Note: explicitly requesting bash will mean bash is invoked with `-eo pipefail`, see
-        # https://docs.github.com/en/actions/using-workflows/workflow-syntax-for-github-actions#jobsjob_idstepsshell
-        shell: bash
-        run: |
-          echo "PALPO_VERSION=$(sed -nE 's/^\s*version = "(.*?)"/\1/p' Cargo.toml)" >> $GITHUB_ENV
-
-      - name: Log in to DockerHub
-        uses: docker/login-action@v4
+      - uses: actions/checkout@v7
         with:
-          username: ${{ vars.DOCKERHUB_USER || secrets.DOCKERHUB_USER }}
+          ref: ${{ needs.prepare.outputs.revision }}
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        if: env.RELEASE_TAG != ''
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      - name: Log in to GHCR
-        uses: docker/login-action@v4
+      - uses: docker/login-action@v4
         with:
           registry: ghcr.io
-          username: ${{ github.repository_owner }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-
-      - name: Define if stable and latest release
-        id: check-tag-format
-        run: |
-          escaped_tag=$(printf "%q" ${{ github.ref_name }})
-          echo "latest=false" >> $GITHUB_OUTPUT
-
-          if [[ ${{ github.event_name }} != 'push' ]]; then
-            echo "stable=false" >> $GITHUB_OUTPUT
-          elif [[ $escaped_tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "stable=true" >> $GITHUB_OUTPUT
-            echo "latest=$(sh .github/scripts/is-latest-release.sh)" >> $GITHUB_OUTPUT
-          else
-            echo "stable=false" >> $GITHUB_OUTPUT
-          fi
-
-      - name: Docker metadata
-        id: meta
-        uses: docker/metadata-action@v6
-        with:
-          images: palpo-im/palpo
-          # Prevent `latest` to be updated for each new tag pushed.
-          # We need latest and `vX.Y` tags to only be pushed for the stable Palpo releases.
-          flavor: latest=false
-          tags: |
-            type=sha
-            type=ref,event=tag
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=next,enable=${{ github.ref == 'refs/heads/next' }}
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
-            # type=raw,value=nightly,enable=${{ github.event_name != 'push' }}
-            # type=semver,pattern=v{{major}}.{{minor}},enable=${{ steps.check-tag-format.outputs.stable == 'true' }}
-            # type=semver,pattern=v{{major}},enable=${{ steps.check-tag-format.outputs.stable == 'true' }}
-            # type=raw,value=latest,enable=${{ steps.check-tag-format.outputs.stable == 'true' && steps.check-tag-format.outputs.latest == 'true' }}
-
-      - name: Record build date
-        id: build-metadata
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - id: metadata
         run: echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
-
-      - name: Build and push by digest
+      - name: Push native image by digest only
         id: build
         uses: docker/build-push-action@v7
         with:
-          push: true
-          labels: |
-            gitsha1=${{ github.sha }}
-            org.opencontainers.image.version=${{ env.PALPO_VERSION }}
-          tags: |
-            docker.io/palpo/palpo
-            ghcr.io/palpo-im/palpo
           context: .
-          file: ./build/docker/Dockerfile.palpo
-          platforms: ${{ matrix.platform }}
-          outputs: type=image,push-by-digest=true,name-canonical=true,push=true
+          file: build/docker/Dockerfile.palpo
+          platforms: linux/${{ matrix.arch }}
+          outputs: |
+            type=image,"name=${{ env.IMAGES }}",push-by-digest=true,name-canonical=true,push=true
+          sbom: true
+          provenance: mode=max
+          labels: |
+            gitsha1=${{ needs.prepare.outputs.revision }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ needs.prepare.outputs.revision }}
+            org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
           build-args: |
-            COMMIT_SHA=${{ github.sha }}
-            COMMIT_DATE=${{ steps.build-metadata.outputs.date }}
-            GIT_TAG=${{ github.ref_name }}
-
-      - name: Export digest
+            COMMIT_SHA=${{ needs.prepare.outputs.revision }}
+            COMMIT_DATE=${{ steps.metadata.outputs.date }}
+            GIT_TAG=${{ env.RELEASE_TAG || github.ref_name }}
+      - env:
+          DIGEST: ${{ steps.build.outputs.digest }}
         run: |
-          mkdir -p ${{ runner.temp }}/digests
-          digest="${{ steps.build.outputs.digest }}"
-          touch "${{ runner.temp }}/digests/${digest#sha256:}"
-
-      - name: Upload digest
-        uses: actions/upload-artifact@v7
+          [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+          mkdir -p "$RUNNER_TEMP/digests"
+          touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
+      - uses: actions/upload-artifact@v7
         with:
-          name: digests-${{ matrix.suffix }}
+          name: digests-${{ matrix.arch }}
           path: ${{ runner.temp }}/digests/*
           if-no-files-found: error
           retention-days: 1
 
   merge:
-    name: Push merged images to ${{ matrix.repository }}
+    needs: [prepare, build]
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      contents: write
       packages: write
-      id-token: write # needed for signing the images with GitHub OIDC Token
-    # FIFO follows queue arrival, not commit order. Keep the lock through signing
-    # and also reject a stale branch revision after acquiring it.
+      id-token: write
+    # All release lines share floating tags. Re-evaluate eligibility inside the lock.
     concurrency:
-      group: image-publication-${{ github.ref }}-${{ matrix.repository }}
+      group: image-publication
       cancel-in-progress: false
       queue: max
-    strategy:
-      matrix:
-        repository:
-          - docker.io/palpo/palpo
-          - ghcr.io/palpo-im/palpo
-
-    needs:
-      - build
+    env:
+      REVISION: ${{ needs.prepare.outputs.revision }}
+      SHORT: ${{ needs.prepare.outputs.short }}
     steps:
-      - name: Checkout publication guard
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
-          ref: ${{ github.sha }}
           persist-credentials: false
-
-      - name: Check publication ref while holding the publisher lock
-        id: publish_ref
+      - id: publish_ref
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 .github/scripts/check-publish-ref.py
-
-      - name: Download digests
+      - uses: actions/download-artifact@v8
         if: steps.publish_ref.outputs.publish == 'true'
-        uses: actions/download-artifact@v8
         with:
           path: ${{ runner.temp }}/digests
           pattern: digests-*
           merge-multiple: true
-
-      - name: Log in to DockerHub
-        uses: docker/login-action@v4
-        if: ${{ steps.publish_ref.outputs.publish == 'true' && startsWith(matrix.repository, 'docker.io') }}
+      - uses: docker/login-action@v4
+        if: steps.publish_ref.outputs.publish == 'true' && env.RELEASE_TAG != ''
         with:
-          username: ${{ vars.DOCKERHUB_USER || secrets.DOCKERHUB_USER }}
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      - name: Log in to GHCR
-        uses: docker/login-action@v4
-        if: ${{ steps.publish_ref.outputs.publish == 'true' && startsWith(matrix.repository, 'ghcr.io') }}
+      - uses: docker/login-action@v4
+        if: steps.publish_ref.outputs.publish == 'true'
         with:
           registry: ghcr.io
-          username: ${{ github.repository_owner }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Set up Docker Buildx
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: docker/setup-buildx-action@v4
         if: steps.publish_ref.outputs.publish == 'true'
-        uses: docker/setup-buildx-action@v4
-
-      - name: Install Cosign
+      - uses: sigstore/cosign-installer@v3
         if: steps.publish_ref.outputs.publish == 'true'
-        uses: sigstore/cosign-installer@v3
-
-      - name: Calculate docker image tag
-        if: steps.publish_ref.outputs.publish == 'true'
-        uses: docker/metadata-action@v6
-        with:
-          images: ${{ matrix.repository }}
-          flavor: |
-            latest=false
-          tags: |
-            type=raw,value=next,enable=${{ github.ref == 'refs/heads/next' }}
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
-            type=pep440,pattern={{raw}}
-            type=sha
-
-      - name: Create manifest list and push
-        if: steps.publish_ref.outputs.publish == 'true'
-        working-directory: ${{ runner.temp }}/digests
-        env:
-          REPOSITORY: ${{ matrix.repository }}
-        run: |
-          docker buildx imagetools create $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
-            $(printf "$REPOSITORY@sha256:%s " *)
-
-      - name: Sign each manifest
+      - id: plan
         if: steps.publish_ref.outputs.publish == 'true'
         env:
-          REPOSITORY: ${{ matrix.repository }}
-        run: |
-          DIGESTS=""
-          for TAG in $(echo "$DOCKER_METADATA_OUTPUT_JSON" | jq -r '.tags[]'); do
-            DIGEST="$(docker buildx imagetools inspect $TAG --format '{{json .Manifest}}' | jq -r '.digest')"
-            DIGESTS="$DIGESTS $REPOSITORY@$DIGEST"
-          done
-          cosign sign --yes $DIGESTS
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/images.py plan
+      - name: Publish, verify and sign manifests
+        if: steps.publish_ref.outputs.publish == 'true'
+        env:
+          TAGS: ${{ steps.plan.outputs.tags }}
+        run: bash .github/scripts/publish-images.sh
+      - name: Update release notes
+        if: steps.publish_ref.outputs.publish == 'true' && env.RELEASE_TAG != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ steps.plan.outputs.release_id }}
+          REPORT: ${{ runner.temp }}/images.md
+        run: python3 .github/scripts/images.py notes

@@ -5,6 +5,10 @@ permissions:
 
 on:
   workflow_call:
+    inputs:
+      revision:
+        type: string
+        required: false
   pull_request:
     types: [opened, synchronize, reopened]
     paths:
@@ -29,8 +33,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Publication ref guard regressions
-        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .github/scripts -p 'test_check_publish_ref.py'
+        with:
+          ref: ${{ inputs.revision || github.sha }}
+      - name: Container publication regressions
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .github/scripts
       - name: Typos check with custom config file
         uses: crate-ci/typos@v1.53.0
 
@@ -39,6 +45,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.revision || github.sha }}
       - name: Validate advisory exception policy
         run: |
           python3 -m unittest discover -s tests -p 'dependency_policy_test.py'
@@ -56,6 +64,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.revision || github.sha }}
       # rustfmt.toml enables unstable options (unstable_features = true),
       # which only nightly rustfmt honors.
       - uses: dtolnay/rust-toolchain@master
@@ -84,6 +94,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.revision || github.sha }}
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: stable
@@ -109,6 +121,8 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.revision || github.sha }}
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ matrix.version }}

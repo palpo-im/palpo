@@ -1,5 +1,11 @@
 # Palpo with Docker Compose
 
+Compose defaults to `:latest`, reserved for the highest stable GitHub Release
+designated as latest. Before the first stable release or to track main, set
+`PALPO_IMAGE=ghcr.io/palpo-im/palpo:edge` (or `:main`) in `deploy/docker/.env`.
+For production, pin the manifest digest from the release notes. See the
+[image guide](../../docs/container-images.md) · [中文](../../docs/container-images.zh-CN.md).
+
 Use Compose v2.23.1 or later in `deploy/docker`. Before changing an existing
 installation, read [Upgrading](#upgrading).
 

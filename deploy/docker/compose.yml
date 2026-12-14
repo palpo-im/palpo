@@ -18,7 +18,7 @@ services:
       - internal
 
   palpo:
-    image: ghcr.io/palpo-im/palpo:latest
+    image: ${PALPO_IMAGE:-ghcr.io/palpo-im/palpo:latest}
     environment:
       PALPO_CONFIG: '/var/palpo/palpo.toml'
       PALPO_DB__URL: postgres://palpo:${PALPO_POSTGRES_PASSWORD:?set PALPO_POSTGRES_PASSWORD in deploy/docker/.env}@postgres:5432/palpo
