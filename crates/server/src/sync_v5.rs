@@ -1329,6 +1329,17 @@ async fn sync_events_at_position(
         snapshot: Default::default(),
     };
 
+    let previous_list_windows = load_or_create_connection(
+        &sender_id.to_owned(),
+        &device_id.to_owned(),
+        &req_body.conn_id,
+    )
+    .await
+    .lock()
+    .unwrap()
+    .list_windows
+    .clone();
+
     // Fast path: client's pos is ahead of curr_sn (the typical idle case where
     // a client immediately re-polls with the pos we just handed it). There are
     // no new events to deliver, but selected invitations or profiles may still
@@ -1340,16 +1351,6 @@ async fn sync_events_at_position(
     // request flood.
     if since_sn > curr_sn {
         let mut res = SyncEventsResBody::new(next_batch.to_string());
-        let previous_list_windows = load_or_create_connection(
-            &sender_id.to_owned(),
-            &device_id.to_owned(),
-            &req_body.conn_id,
-        )
-        .await
-        .lock()
-        .unwrap()
-        .list_windows
-        .clone();
         let mut lists_owe_update = false;
         #[cfg(feature = "unstable-msc4262")]
         let profiles_enabled = req_body.extensions.profiles.enabled.unwrap_or(false);
@@ -1497,6 +1498,24 @@ async fn sync_events_at_position(
         &mut res_body,
     )
     .await?;
+
+    // known_rooms is updated when sending a response. Only the returned pos
+    // confirms delivery, so replay snapshots for rooms outside the last
+    // acknowledged window even when the previous attempt already selected them.
+    for (list_id, selected) in &listed_rooms {
+        let acknowledged: BTreeSet<_> = previous_list_windows
+            .get(list_id)
+            .into_iter()
+            .flat_map(|window| window.values())
+            .collect();
+        for room_id in selected {
+            if !acknowledged.contains(room_id)
+                && let Some(room) = todo_rooms.get_mut(room_id)
+            {
+                room.room_since_sn = 0;
+            }
+        }
+    }
 
     let known_subscription_rooms =
         fetch_subscriptions(sync_info, &all_invited_rooms, &mut todo_rooms, known_rooms).await?;
@@ -3596,7 +3615,9 @@ mod tests {
         assert_eq!(s2_retry.status_code, Some(StatusCode::OK));
         let b2_retry = s2_retry.take_json::<Value>().await.unwrap();
         assert!(
-            b2_retry["rooms"].as_object().unwrap().len() >= 2,
+            rooms2
+                .keys()
+                .all(|id| b2_retry["rooms"][id]["initial"] == true),
             "unacknowledged grown range must be re-sent on retry: {b2_retry}"
         );
 
