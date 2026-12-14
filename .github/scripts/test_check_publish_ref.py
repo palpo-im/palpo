@@ -59,7 +59,7 @@ class PublicationRefTests(unittest.TestCase):
         return stdout.getvalue()
 
     def test_current_main_and_next_use_read_only_ref_lookup(self):
-        for branch in ("main", "next"):
+        for branch in ("main", "next", "release/example"):
             with self.subTest(branch=branch):
                 self.env["GITHUB_REF"] = f"refs/heads/{branch}"
                 self.respond(FIRST, self.env["GITHUB_REF"])
@@ -68,7 +68,7 @@ class PublicationRefTests(unittest.TestCase):
                 self.assertEqual(call, ["api", "--method", "GET", f"repos/palpo-im/palpo/git/ref/heads/{branch}"])
 
     def test_stale_main_and_next_skip_publication(self):
-        for branch in ("main", "next"):
+        for branch in ("main", "next", "release/example"):
             with self.subTest(branch=branch):
                 self.env["GITHUB_REF"] = f"refs/heads/{branch}"
                 self.respond(SECOND, self.env["GITHUB_REF"])
@@ -84,10 +84,11 @@ class PublicationRefTests(unittest.TestCase):
         self.check(publish=False)
         self.assertEqual(len(self.calls), 3)
 
-    def test_tag_and_nonmoving_branch_preserve_existing_publication_without_api(self):
+    def test_release_uses_separate_tag_guard_even_when_dispatched_from_main(self):
         self.return_code = 1
         self.reply = "not a response"
-        for ref in ("refs/tags/v1.2.3", "refs/heads/release/example"):
+        self.env["RELEASE_TAG"] = "v1.2.3"
+        for ref in ("refs/tags/v1.2.3", "refs/heads/main"):
             with self.subTest(ref=ref):
                 self.env["GITHUB_REF"] = ref
                 self.check()
@@ -128,7 +129,7 @@ class PublicationRefTests(unittest.TestCase):
     def test_workflow_holds_lock_and_guards_entire_publication_chain(self):
         text = (ROOT / ".github/workflows/release-docker-images.yml").read_text()
         merge = text.split("\n  merge:\n", 1)[1]
-        self.assertIn("group: image-publication-${{ github.ref }}-${{ matrix.repository }}", merge)
+        self.assertIn("group: image-publication", merge)
         self.assertIn("cancel-in-progress: false", merge)
         self.assertIn("queue: max", merge)
         self.assertLess(merge.index("concurrency:"), merge.index("steps:"))
@@ -139,10 +140,9 @@ class PublicationRefTests(unittest.TestCase):
         for step in steps[guard + 1:]:
             with self.subTest(step=step.splitlines()[0]):
                 self.assertIn("steps.publish_ref.outputs.publish == 'true'", step)
-        self.assertIn("type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}", merge)
-        self.assertIn("type=raw,value=next,enable=${{ github.ref == 'refs/heads/next' }}", merge)
-        self.assertIn("type=pep440,pattern={{raw}}", merge)
-        self.assertIn("type=sha", merge)
+        self.assertIn("images.py plan", merge)
+        self.assertIn("publish-images.sh", merge)
+        self.assertIn("images.py notes", merge)
 
 
 if __name__ == "__main__":

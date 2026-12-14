@@ -2,6 +2,10 @@ name: Release checks
 
 on:
   workflow_call:
+    inputs:
+      revision:
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -10,9 +14,12 @@ jobs:
   quality:
     name: Validate release quality
     uses: ./.github/workflows/quality-control.yml
+    with:
+      revision: ${{ inputs.revision }}
 
   federation:
     name: Validate release interoperability
     uses: ./.github/workflows/complement.yml
     with:
+      revision: ${{ inputs.revision }}
       require_clean_suite: true

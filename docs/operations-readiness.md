@@ -1,5 +1,11 @@
 # Liveness and readiness
 
+Compose defaults to `:latest`, reserved for the highest stable GitHub Release
+designated as latest. Before the first stable release or to track main, set
+`PALPO_IMAGE=ghcr.io/palpo-im/palpo:edge` (or `:main`) in `deploy/docker/.env`.
+For production, pin the manifest digest from the release notes. See the
+[image guide](container-images.md) · [中文](container-images.zh-CN.md).
+
 Standalone Palpo exposes two different operational checks:
 
 - `GET /health` and `GET /healthz` return HTTP 200 and `ok` while the HTTP
