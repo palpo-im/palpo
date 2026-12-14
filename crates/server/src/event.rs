@@ -9,9 +9,11 @@ mod outlier;
 pub mod search;
 pub mod sticky;
 use std::collections::BTreeSet;
+use std::sync::{LazyLock, Mutex};
 
 use diesel::prelude::*;
 use horme::{OptionalExtension as _, RunQueryDsl};
+use lru_cache::LruCache;
 pub use outlier::*;
 
 use crate::core::identifiers::*;
@@ -131,13 +133,78 @@ pub async fn get_historic_token_by_sn(event_sn: Seqnum) -> AppResult<BatchToken>
         .map_err(Into::into)
 }
 
+const EVENT_ID_CACHE_SHARDS: usize = 16;
+
+#[inline]
+fn event_sn_shard_index(event_sn: Seqnum) -> usize {
+    let mut z = event_sn as u64;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    (z as usize) & (EVENT_ID_CACHE_SHARDS - 1)
+}
+
+pub struct ShardedEventIdBySnCache {
+    shards: [Mutex<LruCache<Seqnum, OwnedEventId>>; EVENT_ID_CACHE_SHARDS],
+}
+
+impl ShardedEventIdBySnCache {
+    pub fn new(total_capacity: usize) -> Self {
+        let per_shard = total_capacity.div_ceil(EVENT_ID_CACHE_SHARDS).max(1);
+        Self {
+            shards: std::array::from_fn(|_| Mutex::new(LruCache::new(per_shard))),
+        }
+    }
+
+    pub fn get(&self, event_sn: Seqnum) -> Option<OwnedEventId> {
+        self.shards[event_sn_shard_index(event_sn)]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&event_sn)
+            .cloned()
+    }
+
+    pub fn insert(&self, event_sn: Seqnum, event_id: OwnedEventId) {
+        self.shards[event_sn_shard_index(event_sn)]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(event_sn, event_id);
+    }
+
+    pub fn clear(&self) {
+        for shard in &self.shards {
+            shard.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|shard| shard.lock().unwrap_or_else(|e| e.into_inner()).len())
+            .sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Immutable `(event_sn -> event_id)` cache sharded across 16 locks.
+/// Sequence numbers in `event_points` are assigned once and never reassigned.
+pub static EVENT_ID_BY_SN_CACHE: LazyLock<ShardedEventIdBySnCache> =
+    LazyLock::new(|| ShardedEventIdBySnCache::new(200_000));
+
 pub async fn get_event_id_by_sn(event_sn: Seqnum) -> AppResult<OwnedEventId> {
-    event_points::table
+    if let Some(event_id) = EVENT_ID_BY_SN_CACHE.get(event_sn) {
+        return Ok(event_id);
+    }
+    let event_id = event_points::table
         .filter(event_points::event_sn.eq(event_sn))
         .select(event_points::event_id)
         .first::<OwnedEventId>(&mut crate::data::db())
-        .await
-        .map_err(Into::into)
+        .await?;
+    EVENT_ID_BY_SN_CACHE.insert(event_sn, event_id.clone());
+    Ok(event_id)
 }
 
 pub async fn get_event_for_timestamp(
@@ -503,5 +570,26 @@ mod tests {
         member.insert("state_key".to_owned(), "@alice:example.org".into());
         let event_id = gen_event_id(&member, &RoomVersionId::V12).unwrap();
         check_create_event_for_room(&room_id, &RoomVersionId::V12, &event_id, &member).unwrap();
+    }
+
+    #[test]
+    fn sharded_event_id_by_sn_cache_roundtrip_and_clear() {
+        let cache = ShardedEventIdBySnCache::new(64);
+        assert!(cache.is_empty());
+        assert_eq!(cache.get(1), None);
+
+        let ev1: OwnedEventId = "$ev1".try_into().unwrap();
+        let ev2: OwnedEventId = "$ev2".try_into().unwrap();
+        cache.insert(1, ev1.clone());
+        cache.insert(2, ev2.clone());
+
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.get(1), Some(ev1));
+        assert_eq!(cache.get(2), Some(ev2));
+        assert_eq!(cache.get(3), None);
+
+        cache.clear();
+        assert!(cache.is_empty());
+        assert_eq!(cache.get(1), None);
     }
 }
