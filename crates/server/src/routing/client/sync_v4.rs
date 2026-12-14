@@ -32,10 +32,13 @@ struct Snapshot {
     rooms: BTreeMap<OwnedRoomId, Arc<SeenRoom>>,
     counts: BTreeMap<String, usize>,
     e2ee_until: Option<i64>,
+    e2ee_otk_count: Option<BTreeMap<crate::core::OneTimeKeyAlgorithm, v4::UInt>>,
+    e2ee_unused_fallback: Option<Vec<crate::core::OneTimeKeyAlgorithm>>,
     account_data_global_until: Option<i64>,
     account_data_rooms_until: BTreeMap<OwnedRoomId, i64>,
     receipts_rooms_until: BTreeMap<OwnedRoomId, i64>,
     typing_until: Option<i64>,
+    typing_delivered: BTreeMap<OwnedRoomId, BTreeSet<OwnedUserId>>,
     #[cfg(feature = "unstable-msc4360")]
     threads_until: Option<i64>,
 }
@@ -190,10 +193,12 @@ fn has_extension_updates(result: &v4::SyncEventsResBody, prior: &Snapshot) -> bo
             .to_device
             .as_ref()
             .is_some_and(|td| !td.messages.is_empty())
-        || ext
-            .e2ee
-            .as_ref()
-            .is_some_and(|e| !e.device_lists.is_empty() || prior.e2ee_until.is_none());
+        || ext.e2ee.as_ref().is_some_and(|e| {
+            !e.device_lists.is_empty()
+                || prior.e2ee_until.is_none()
+                || prior.e2ee_otk_count.as_ref() != Some(&e.device_one_time_keys_count)
+                || prior.e2ee_unused_fallback.as_ref() != Some(&e.device_unused_fallback_key_types)
+        });
     #[cfg(feature = "unstable-msc4360")]
     {
         has |= !ext.threads.is_empty();
@@ -381,6 +386,7 @@ async fn compute(
         .retain(|id, _| retained.contains(id));
     next.receipts_rooms_until
         .retain(|id, _| retained.contains(id));
+    next.typing_delivered.retain(|id, _| retained.contains(id));
     let mut selected: BTreeMap<&RoomId, Selection<'_>> = BTreeMap::new();
     let mut list_rooms: BTreeMap<String, BTreeSet<OwnedRoomId>> = BTreeMap::new();
     next.counts.clear();
@@ -629,6 +635,42 @@ fn parse_to_device_since(since: Option<&str>) -> AppResult<Option<i64>> {
         .transpose()
 }
 
+fn diff_typing_snapshots(
+    target_rooms: &BTreeSet<OwnedRoomId>,
+    observed: BTreeMap<OwnedRoomId, crate::core::events::typing::TypingEventContent>,
+    prior_delivered: &BTreeMap<OwnedRoomId, BTreeSet<OwnedUserId>>,
+    next_delivered: &mut BTreeMap<OwnedRoomId, BTreeSet<OwnedUserId>>,
+) -> BTreeMap<OwnedRoomId, crate::core::events::typing::TypingEventContent> {
+    let mut delta = BTreeMap::new();
+    for (room_id, content) in &observed {
+        let current_users: BTreeSet<OwnedUserId> = content.user_ids.iter().cloned().collect();
+        let prev_users = prior_delivered.get(room_id);
+        let unchanged = match prev_users {
+            Some(prev) => prev == &current_users,
+            None => current_users.is_empty(),
+        };
+        if current_users.is_empty() {
+            next_delivered.remove(room_id);
+        } else {
+            next_delivered.insert(room_id.clone(), current_users);
+        }
+        if !unchanged {
+            delta.insert(room_id.clone(), content.clone());
+        }
+    }
+    // Clear any previously non-empty typing indicator that expired or vanished from observed.
+    for room_id in target_rooms {
+        if !observed.contains_key(room_id) && prior_delivered.contains_key(room_id) {
+            next_delivered.remove(room_id);
+            delta.insert(
+                room_id.clone(),
+                crate::core::events::typing::TypingEventContent::new(Vec::new()),
+            );
+        }
+    }
+    delta
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn collect_extensions(
     user: &UserId,
@@ -678,21 +720,26 @@ async fn collect_extensions(
     if body.extensions.e2ee.enabled {
         let e2ee_since = prior.e2ee_until.unwrap_or(0);
         let device_lists = crate::user::device_lists::changes(user, e2ee_since, until).await?;
-        let otk_count = data::user::count_one_time_keys(user, device)
-            .await?
-            .into_iter()
-            .map(|(alg, count)| {
-                (
-                    crate::core::OneTimeKeyAlgorithm::from(alg.as_str()),
-                    v4::UInt::try_from(count).unwrap_or(v4::UInt::MAX),
-                )
-            })
-            .collect();
-        let unused_fallback = data::user::key::unused_fallback_key_types(user, device)
-            .await?
-            .into_iter()
-            .map(|alg| crate::core::OneTimeKeyAlgorithm::from(alg.as_str()))
-            .collect();
+        let otk_count: BTreeMap<crate::core::OneTimeKeyAlgorithm, v4::UInt> =
+            data::user::count_one_time_keys(user, device)
+                .await?
+                .into_iter()
+                .map(|(alg, count)| {
+                    (
+                        crate::core::OneTimeKeyAlgorithm::from(alg.as_str()),
+                        v4::UInt::try_from(count).unwrap_or(v4::UInt::MAX),
+                    )
+                })
+                .collect();
+        let mut unused_fallback: Vec<crate::core::OneTimeKeyAlgorithm> =
+            data::user::key::unused_fallback_key_types(user, device)
+                .await?
+                .into_iter()
+                .map(|alg| crate::core::OneTimeKeyAlgorithm::from(alg.as_str()))
+                .collect();
+        unused_fallback.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        next.e2ee_otk_count = Some(otk_count.clone());
+        next.e2ee_unused_fallback = Some(unused_fallback.clone());
         let mut e2ee = response::E2EE::new(otk_count, unused_fallback);
         e2ee.device_lists = device_lists;
         result.extensions.e2ee = Some(e2ee);
@@ -782,7 +829,7 @@ async fn collect_extensions(
         }
     }
 
-    // Typing extension (MSC4508): joined rooms only.
+    // Typing extension (MSC4508): joined rooms only; suppress unchanged active snapshots.
     if body.extensions.typing.enabled {
         let typing_since = prior.typing_until.unwrap_or(0);
         let target_rooms = extension_target_rooms(
@@ -793,13 +840,21 @@ async fn collect_extensions(
             &joined_rooms,
         );
         let candidate_refs: Vec<&RoomId> = target_rooms.iter().map(AsRef::as_ref).collect();
-        if !candidate_refs.is_empty() {
-            let typings = room::typing::typings_for_sync(&candidate_refs, typing_since).await?;
-            result.extensions.typing.rooms = typings
+        let observed = if !candidate_refs.is_empty() {
+            room::typing::typings_for_sync(&candidate_refs, typing_since)
+                .await?
                 .into_iter()
                 .map(|(room_id, event)| (room_id, event.content))
-                .collect();
-        }
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
+        result.extensions.typing.rooms = diff_typing_snapshots(
+            &target_rooms,
+            observed,
+            &prior.typing_delivered,
+            &mut next.typing_delivered,
+        );
         next.typing_until = Some(until);
     }
 
@@ -1139,5 +1194,90 @@ mod tests {
         assert_eq!(parse_to_device_since(None).unwrap(), None);
         assert_eq!(parse_to_device_since(Some("42")).unwrap(), Some(42));
         assert!(parse_to_device_since(Some("not-a-number")).is_err());
+    }
+
+    #[test]
+    fn typing_diff_suppresses_unchanged_active_typers_and_clears_stopped() {
+        use crate::core::events::typing::TypingEventContent;
+
+        let room = RoomId::parse("!r1:example.org").unwrap();
+        let bob = UserId::parse("@bob:example.org").unwrap();
+        let target_rooms = BTreeSet::from([room.clone()]);
+
+        let prior = BTreeMap::new();
+        let mut next = prior.clone();
+
+        // First observation of bob typing must be emitted and recorded.
+        let delta1 = diff_typing_snapshots(
+            &target_rooms,
+            BTreeMap::from([(room.clone(), TypingEventContent::new(vec![bob.clone()]))]),
+            &prior,
+            &mut next,
+        );
+        assert_eq!(delta1.get(&room).unwrap().user_ids, vec![bob.clone()]);
+        assert_eq!(next.get(&room), Some(&BTreeSet::from([bob.clone()])));
+
+        // Repeating the identical active-typer snapshot must be suppressed so long-polling waits.
+        let prior2 = next.clone();
+        let mut next2 = prior2.clone();
+        let delta2 = diff_typing_snapshots(
+            &target_rooms,
+            BTreeMap::from([(room.clone(), TypingEventContent::new(vec![bob.clone()]))]),
+            &prior2,
+            &mut next2,
+        );
+        assert!(delta2.is_empty());
+        assert_eq!(next2.get(&room), Some(&BTreeSet::from([bob])));
+
+        // When bob stops typing (or expires), an empty typing event must be emitted once.
+        let prior3 = next2.clone();
+        let mut next3 = prior3.clone();
+        let delta3 = diff_typing_snapshots(&target_rooms, BTreeMap::new(), &prior3, &mut next3);
+        assert!(delta3.get(&room).unwrap().user_ids.is_empty());
+        assert!(!next3.contains_key(&room));
+
+        // Subsequent empty observations must stay quiet.
+        let prior4 = next3.clone();
+        let mut next4 = prior4.clone();
+        let delta4 = diff_typing_snapshots(
+            &target_rooms,
+            BTreeMap::from([(room.clone(), TypingEventContent::new(Vec::new()))]),
+            &prior4,
+            &mut next4,
+        );
+        assert!(delta4.is_empty());
+    }
+
+    #[test]
+    fn has_extension_updates_detects_e2ee_key_inventory_changes() {
+        use crate::core::OneTimeKeyAlgorithm;
+
+        let alg = OneTimeKeyAlgorithm::SignedCurve25519;
+        let otk_10 = BTreeMap::from([(alg.clone(), v4::UInt::from(10u32))]);
+        let otk_9 = BTreeMap::from([(alg.clone(), v4::UInt::from(9u32))]);
+        let fb_present = vec![alg.clone()];
+        let fb_empty = Vec::new();
+
+        let prior = Snapshot {
+            e2ee_until: Some(5),
+            e2ee_otk_count: Some(otk_10.clone()),
+            e2ee_unused_fallback: Some(fb_present.clone()),
+            ..Default::default()
+        };
+
+        // Unchanged OTK count and fallback keys -> no update (allow long-poll).
+        let mut unchanged = v4::SyncEventsResBody::new("p6".to_owned());
+        unchanged.extensions.e2ee = Some(response::E2EE::new(otk_10.clone(), fb_present.clone()));
+        assert!(!has_extension_updates(&unchanged, &prior));
+
+        // Decreased OTK count -> immediate update.
+        let mut otk_changed = v4::SyncEventsResBody::new("p6".to_owned());
+        otk_changed.extensions.e2ee = Some(response::E2EE::new(otk_9, fb_present));
+        assert!(has_extension_updates(&otk_changed, &prior));
+
+        // Fallback key claimed -> immediate update.
+        let mut fb_changed = v4::SyncEventsResBody::new("p6".to_owned());
+        fb_changed.extensions.e2ee = Some(response::E2EE::new(otk_10, fb_empty));
+        assert!(has_extension_updates(&fb_changed, &prior));
     }
 }

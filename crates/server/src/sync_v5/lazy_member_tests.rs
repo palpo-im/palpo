@@ -560,6 +560,7 @@ async fn v4_sync_extensions() {
         "{second}"
     );
     assert!(second["extensions"].get("receipts").is_none(), "{second}");
+    assert!(second["extensions"].get("typing").is_none(), "{second}");
 
     // 6. Acknowledging second to_device batch clears inbox.
     let td_since_2 = td2["next_batch"].as_str().unwrap().to_owned();
