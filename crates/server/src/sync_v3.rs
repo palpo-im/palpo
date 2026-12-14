@@ -940,6 +940,8 @@ async fn load_joined_room_with_frames(
     )?;
     let (heroes, joined_member_count, invited_member_count, joined_since_last_sync, state_events) =
         if !full_state
+            && !initial_sync
+            && !joined_since_incremental
             && timeline.events.is_empty()
             && (since_frame_id == Some(current_frame_id) || since_frame_id.is_none())
         {
@@ -973,13 +975,43 @@ async fn load_joined_room_with_frames(
                 let (joined_member_count, invited_member_count, heroes) =
                     calculate_counts().await?;
                 let response_frame = if full_state {
-                    current_frame_id
+                    Some(current_frame_id)
+                } else if let Some((_, first_event)) = timeline.events.first() {
+                    match state::get_pdu_before_frame_id(&first_event.event_id).await {
+                        Ok(frame_id) => Some(frame_id),
+                        Err(e) if e.is_not_found() => {
+                            if first_event.state_key.is_none() {
+                                match state::get_pdu_frame_id(&first_event.event_id).await {
+                                    Ok(frame_id) => Some(frame_id),
+                                    Err(err) if err.is_not_found() => Some(current_frame_id),
+                                    Err(err) => return Err(err),
+                                }
+                            } else if let Some(pub_sn) =
+                                room::timeline::publication::position(room_id, first_event.event_sn)
+                                    .await?
+                                && pub_sn > 0
+                            {
+                                captured_sync_frames(&[room_id.to_owned()], pub_sn - 1)
+                                    .await?
+                                    .remove(room_id)
+                                    .map(|p| p.frame_id)
+                            } else {
+                                None
+                            }
+                        }
+                        Err(e) => return Err(e),
+                    }
                 } else {
-                    since_frame_id.unwrap_or(current_frame_id)
+                    Some(current_frame_id)
                 };
-                let current_state_ids = state::get_full_state_ids(response_frame).await?;
-                let field_ids: Vec<i64> = current_state_ids.keys().copied().collect();
-                let state_fields = state::get_fields(&field_ids).await?;
+                let (current_state_ids, state_fields) = if let Some(frame) = response_frame {
+                    let ids = state::get_full_state_ids(frame).await?;
+                    let field_ids: Vec<i64> = ids.keys().copied().collect();
+                    let fields = state::get_fields(&field_ids).await?;
+                    (ids, fields)
+                } else {
+                    (Default::default(), Default::default())
+                };
                 let mut state_events = Vec::new();
                 let mut lazy_loaded = HashSet::new();
 
@@ -1083,7 +1115,7 @@ async fn load_joined_room_with_frames(
                     .await;
                 }
 
-                if response_frame == current_frame_id {
+                if response_frame == Some(current_frame_id) {
                     joined_users.extend(
                         joined_users_from_state_with_fields(
                             &current_state_ids,
@@ -2378,6 +2410,202 @@ mod joined_room_failure_tests {
         let retry = sync_events(&user, "TEST".into(), &args).await.unwrap();
         assert!(retry.rooms.join.contains_key(&failed));
         assert_eq!(retry.rooms.join.len(), 2);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL"]
+    async fn database_classic_invite_join_at_returned_timeline_boundary() {
+        use salvo::prelude::*;
+        use salvo::test::{ResponseExt, TestClient};
+        use serde_json::{Value, json};
+
+        crate::test_database::init();
+        crate::config::CONFIG.get_or_init(|| {
+            serde_json::from_value(json!({
+                "server_name": "syncv3state.example",
+                "db": {"url": "unused-test-config"},
+                "ip_range_denylist": [],
+            }))
+            .unwrap()
+        });
+        let service = Service::new(crate::routing::root());
+
+        let alice =
+            crate::core::UserId::parse(format!("@v3s_alice:{}", crate::config::server_name()))
+                .unwrap();
+        let bob = crate::core::UserId::parse(format!("@v3s_bob:{}", crate::config::server_name()))
+            .unwrap();
+        for (user, token) in [(&alice, "v3s-alice-tok"), (&bob, "v3s-bob-tok")] {
+            crate::data::user::create_user(&crate::data::user::NewDbUser {
+                id: user.clone(),
+                ty: None,
+                is_admin: false,
+                is_guest: false,
+                is_local: true,
+                localpart: user.localpart().to_owned(),
+                server_name: user.server_name().to_owned(),
+                appservice_id: None,
+                created_at: crate::core::UnixMillis::now(),
+            })
+            .await
+            .unwrap();
+            let dev: crate::core::OwnedDeviceId = "D".into();
+            crate::data::user::device::create_device(user, &dev, token, None, None)
+                .await
+                .unwrap();
+        }
+
+        // Alice creates a room with initial name and invites Bob.
+        let mut create_res = TestClient::post("http://localhost/_matrix/client/v3/createRoom")
+            .add_header("Authorization", "Bearer v3s-alice-tok", true)
+            .json(&json!({"name": "Initial Name", "preset": "private_chat"}))
+            .send(&service)
+            .await;
+        assert_eq!(create_res.status_code, Some(StatusCode::OK));
+        let room_id = create_res.take_json::<Value>().await.unwrap()["room_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let inv_res = TestClient::post(format!(
+            "http://localhost/_matrix/client/v3/rooms/{room_id}/invite"
+        ))
+        .add_header("Authorization", "Bearer v3s-alice-tok", true)
+        .json(&json!({"user_id": bob.as_str()}))
+        .send(&service)
+        .await;
+        assert_eq!(inv_res.status_code, Some(StatusCode::OK));
+
+        // Bob syncs while invited to capture pre-join `since`.
+        let mut pre_sync = TestClient::get("http://localhost/_matrix/client/v3/sync?timeout=0")
+            .add_header("Authorization", "Bearer v3s-bob-tok", true)
+            .send(&service)
+            .await;
+        assert_eq!(pre_sync.status_code, Some(StatusCode::OK));
+        let pre_body = pre_sync.take_json::<Value>().await.unwrap();
+        let pre_since = pre_body["next_batch"].as_str().unwrap().to_owned();
+        assert!(
+            pre_body["rooms"]["invite"].get(&room_id).is_some(),
+            "{pre_body}"
+        );
+
+        // Bob accepts the invite, then Alice sends a message and updates room name.
+        let join_res =
+            TestClient::post(format!("http://localhost/_matrix/client/v3/join/{room_id}"))
+                .add_header("Authorization", "Bearer v3s-bob-tok", true)
+                .json(&json!({}))
+                .send(&service)
+                .await;
+        assert_eq!(join_res.status_code, Some(StatusCode::OK));
+
+        let msg_res = TestClient::put(format!(
+            "http://localhost/_matrix/client/v3/rooms/{room_id}/send/m.room.message/v3s-msg-1"
+        ))
+        .add_header("Authorization", "Bearer v3s-alice-tok", true)
+        .json(&json!({"msgtype": "m.text", "body": "after join"}))
+        .send(&service)
+        .await;
+        assert_eq!(msg_res.status_code, Some(StatusCode::OK));
+
+        let name_res = TestClient::put(format!(
+            "http://localhost/_matrix/client/v3/rooms/{room_id}/state/m.room.name/"
+        ))
+        .add_header("Authorization", "Bearer v3s-alice-tok", true)
+        .json(&json!({"name": "Renamed After Join"}))
+        .send(&service)
+        .await;
+        assert_eq!(name_res.status_code, Some(StatusCode::OK));
+
+        // Case 1: Incremental sync from pre_since with timeline limit=0 must return Bob's join
+        // state.
+        let filter_limit0 =
+            serde_json::to_string(&json!({"room": {"timeline": {"limit": 0}}})).unwrap();
+        let mut inc0 = TestClient::get("http://localhost/_matrix/client/v3/sync")
+            .query("since", &pre_since)
+            .query("timeout", "0")
+            .query("filter", &filter_limit0)
+            .add_header("Authorization", "Bearer v3s-bob-tok", true)
+            .send(&service)
+            .await;
+        assert_eq!(inc0.status_code, Some(StatusCode::OK));
+        let inc0_body = inc0.take_json::<Value>().await.unwrap();
+        let state0 = inc0_body["rooms"]["join"][&room_id]["state"]["events"]
+            .as_array()
+            .unwrap();
+        assert!(
+            state0.iter().any(|ev| ev["type"] == "m.room.member"
+                && ev["state_key"] == bob.as_str()
+                && ev["content"]["membership"] == "join"),
+            "incremental sync after invite join with limit=0 must include join membership in state: {inc0_body}"
+        );
+
+        // Case 2: Incremental sync from pre_since filtering only m.room.message must include join
+        // membership in state.
+        let filter_msg = serde_json::to_string(&json!({
+            "room": {"timeline": {"types": ["m.room.message"]}}
+        }))
+        .unwrap();
+        let mut inc_msg = TestClient::get("http://localhost/_matrix/client/v3/sync")
+            .query("since", &pre_since)
+            .query("timeout", "0")
+            .query("filter", &filter_msg)
+            .add_header("Authorization", "Bearer v3s-bob-tok", true)
+            .send(&service)
+            .await;
+        assert_eq!(inc_msg.status_code, Some(StatusCode::OK));
+        let inc_msg_body = inc_msg.take_json::<Value>().await.unwrap();
+        let state_msg = inc_msg_body["rooms"]["join"][&room_id]["state"]["events"]
+            .as_array()
+            .unwrap();
+        assert!(
+            state_msg.iter().any(|ev| ev["type"] == "m.room.member"
+                && ev["state_key"] == bob.as_str()
+                && ev["content"]["membership"] == "join"),
+            "incremental sync after invite join with message-only filter must include join membership in state: {inc_msg_body}"
+        );
+
+        // Case 3: Initial sync with limit=0 must NOT return an empty state block.
+        let mut init0 = TestClient::get("http://localhost/_matrix/client/v3/sync")
+            .query("timeout", "0")
+            .query("filter", &filter_limit0)
+            .add_header("Authorization", "Bearer v3s-bob-tok", true)
+            .send(&service)
+            .await;
+        assert_eq!(init0.status_code, Some(StatusCode::OK));
+        let init0_body = init0.take_json::<Value>().await.unwrap();
+        let init_state0 = init0_body["rooms"]["join"][&room_id]["state"]["events"]
+            .as_array()
+            .unwrap();
+        assert!(
+            init_state0.iter().any(|ev| ev["type"] == "m.room.create"),
+            "initial sync with limit=0 must include room state: {init0_body}"
+        );
+
+        // Case 4: Initial sync with timeline limit=2 (starts at the message, BEFORE
+        // m.room.name="Renamed After Join") must have state="Initial Name" in `state`, NOT the
+        // later "Renamed After Join".
+        let filter_limit2 =
+            serde_json::to_string(&json!({"room": {"timeline": {"limit": 2}}})).unwrap();
+        let mut init2 = TestClient::get("http://localhost/_matrix/client/v3/sync")
+            .query("timeout", "0")
+            .query("filter", &filter_limit2)
+            .add_header("Authorization", "Bearer v3s-bob-tok", true)
+            .send(&service)
+            .await;
+        assert_eq!(init2.status_code, Some(StatusCode::OK));
+        let init2_body = init2.take_json::<Value>().await.unwrap();
+        let init_state2 = init2_body["rooms"]["join"][&room_id]["state"]["events"]
+            .as_array()
+            .unwrap();
+        let name_in_state = init_state2
+            .iter()
+            .find(|ev| ev["type"] == "m.room.name")
+            .and_then(|ev| ev["content"]["name"].as_str());
+        assert_eq!(
+            name_in_state,
+            Some("Initial Name"),
+            "initial sync state block must reflect state before the first timeline event: {init2_body}"
+        );
     }
 }
 
