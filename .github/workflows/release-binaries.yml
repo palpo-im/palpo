@@ -1,6 +1,8 @@
 name: Release binary artifacts
 
 on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
   workflow_dispatch:
 
 permissions:
@@ -18,3 +20,16 @@ jobs:
     permissions:
       contents: write
     uses: ./.github/workflows/publish-binaries.yml
+
+  # Releases published with GITHUB_TOKEN do not trigger release workflows.
+  images:
+    needs: binaries
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: gh workflow run release-docker-images.yml --ref main -f "release_tag=$RELEASE_TAG"

@@ -142,12 +142,27 @@ nano palpo.toml
 
 在替换现有容器前，请先阅读 [Compose 部署与媒体迁移说明](deploy/docker/README.md)。
 
+只有最高稳定版同时被 GitHub 指定为最新 Release 时才更新 `:latest`。
+首个正式版发布前或跟踪 main 时，请使用 GHCR 的 `:edge` 或 `:main`。
+正式发布同时推送至 Docker Hub 和 GHCR，快照仅推送至 GHCR。
+
+| 来源 | 除 `sha-<7 位短 SHA>` 外的标签 |
+| --- | --- |
+| main 推送或手动构建 main | `edge`、`main` |
+| 手动构建其他分支 | 规范化分支名，如 `release-1.x` |
+| 稳定版 `v0.6.0` | `0.6.0`，符合条件时更新 `0.6`、`latest` |
+| 稳定版 `v1.2.3` | `1.2.3`，符合条件时更新 `1.2`、`1`、`latest` |
+| 已有 `v1.2.0` 后补发 `v1.1.1` | `1.1.1`，符合条件时更新 `1.1` |
+| SemVer 预发布版或 GitHub 标记的预发布版 | 仅精确版本，如 `1.2.0-rc.1` |
+| 非 SemVer Release | 安全的原标签，如 `nightly` |
+| 合入 main 的 PR | 仅在运行器本地构建并验证版本，不发布任何标签 |
+
+生产环境建议固定 `PALPO_IMAGE=ghcr.io/palpo-im/palpo@sha256:<digest>`。
+参阅[镜像发布、摘要固定与 Docker Hub 令牌轮换](docs/container-images.zh-CN.md)。
+
 ```bash
-# 拉取镜像
-
-docker pull ghcr.io/palpo-im/palpo:latest
-
-# 使用 docker-compose 运行
+export PALPO_IMAGE=ghcr.io/palpo-im/palpo:edge
+docker pull "$PALPO_IMAGE"
 
 cd deploy/docker
 test -e .env || cp .env.example .env

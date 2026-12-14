@@ -1,5 +1,11 @@
 # Upgrading Palpo
 
+Compose defaults to `:latest`, reserved for the highest stable GitHub Release
+designated as latest. Before the first stable release or to track main, set
+`PALPO_IMAGE=ghcr.io/palpo-im/palpo:edge` (or `:main`) in `deploy/docker/.env`.
+For production, pin the manifest digest from the release notes. See the
+[image guide](container-images.md) · [中文](container-images.zh-CN.md).
+
 ## Audit fixes for push delivery and sync state
 
 Local OIDC login now requires an explicitly trusted Matrix client callback in
