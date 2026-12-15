@@ -1,3 +1,6 @@
+use std::borrow::Cow;
+use std::collections::BTreeSet;
+
 use diesel::prelude::*;
 use horme::RunQueryDsl;
 use indexmap::IndexMap;
@@ -68,6 +71,21 @@ pub async fn load_pdus_backward_captured(
     filter: Option<&RoomEventFilter>,
     limit: usize,
 ) -> AppResult<IndexMap<i64, SnPduEvent>> {
+    load_pdus_backward_captured_with_ignored(
+        user_id, room_id, since_tk, until_tk, filter, limit, None,
+    )
+    .await
+}
+
+pub async fn load_pdus_backward_captured_with_ignored(
+    user_id: Option<&UserId>,
+    room_id: &RoomId,
+    since_tk: Option<BatchToken>,
+    until_tk: Option<BatchToken>,
+    filter: Option<&RoomEventFilter>,
+    limit: usize,
+    ignored_users: Option<&BTreeSet<OwnedUserId>>,
+) -> AppResult<IndexMap<i64, SnPduEvent>> {
     load_pdus_with_publication_bound(
         user_id,
         room_id,
@@ -82,6 +100,7 @@ pub async fn load_pdus_backward_captured(
                     ..since_tk.map_or(Seqnum::MAX, |token| token.stream_ordering()),
             ),
         ),
+        ignored_users,
     )
     .await
 }
@@ -107,10 +126,12 @@ pub async fn load_pdus(
         limit,
         filter,
         (dir, None),
+        None,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn load_pdus_with_publication_bound(
     user_id: Option<&UserId>,
     room_id: &RoomId,
@@ -119,11 +140,15 @@ async fn load_pdus_with_publication_bound(
     limit: usize,
     filter: Option<&RoomEventFilter>,
     (dir, publication_window): (Direction, Option<std::ops::Range<Seqnum>>),
+    ignored_users_override: Option<&BTreeSet<OwnedUserId>>,
 ) -> AppResult<IndexMap<Seqnum, SnPduEvent>> {
     let mut list: IndexMap<Seqnum, SnPduEvent> = IndexMap::with_capacity(limit.clamp(10, 100));
-    let ignored_users = match user_id {
-        Some(user_id) => Some(crate::user::ignored_users(user_id).await),
-        None => None,
+    let ignored_users: Option<Cow<'_, BTreeSet<OwnedUserId>>> = match ignored_users_override {
+        Some(set) => Some(Cow::Borrowed(set)),
+        None => match user_id {
+            Some(user_id) => Some(Cow::Owned(crate::user::ignored_users(user_id).await)),
+            None => None,
+        },
     };
     let mut offset = 0;
     let mut start_sn = if dir == Direction::Forward {

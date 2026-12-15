@@ -1943,6 +1943,17 @@ pub(crate) async fn load_timeline(
     until_tk: Option<BatchToken>,
     filter: Option<&RoomEventFilter>,
 ) -> AppResult<TimelineData> {
+    load_timeline_with_ignored(user_id, room_id, since_tk, until_tk, filter, None).await
+}
+
+pub(crate) async fn load_timeline_with_ignored(
+    user_id: &UserId,
+    room_id: &RoomId,
+    since_tk: Option<BatchToken>,
+    until_tk: Option<BatchToken>,
+    filter: Option<&RoomEventFilter>,
+    ignored_users: Option<&std::collections::BTreeSet<OwnedUserId>>,
+) -> AppResult<TimelineData> {
     // Genuine backfill is ordered by topology, never by a negated receipt ID.
     // Keep historical sync prev_batch in the legacy t domain; q is messages-only.
     if since_tk.is_none() && timeline::publication::has_history(room_id).await? {
@@ -1969,34 +1980,37 @@ pub(crate) async fn load_timeline(
                 (until_tk, since_tk)
             };
 
-            timeline::stream::load_pdus_backward_captured(
+            timeline::stream::load_pdus_backward_captured_with_ignored(
                 Some(user_id),
                 room_id,
                 Some(max),
                 Some(min),
                 filter,
                 limit + 1,
+                ignored_users,
             )
             .await?
         } else {
-            timeline::stream::load_pdus_backward_captured(
+            timeline::stream::load_pdus_backward_captured_with_ignored(
                 Some(user_id),
                 room_id,
                 None,
                 Some(since_tk),
                 filter,
                 limit + 1,
+                ignored_users,
             )
             .await?
         }
     } else {
-        timeline::stream::load_pdus_backward_captured(
+        timeline::stream::load_pdus_backward_captured_with_ignored(
             Some(user_id),
             room_id,
             until_tk,
             None,
             filter,
             limit + 1,
+            ignored_users,
         )
         .await?
     };
