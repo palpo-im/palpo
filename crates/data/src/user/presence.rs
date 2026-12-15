@@ -169,26 +169,18 @@ pub async fn lock_presence_stream_shared(conn: &mut AsyncPgConnection) -> DataRe
 pub async fn curr_sn_after_presence_writes(
     device: Option<(&UserId, &DeviceId)>,
 ) -> DataResult<i64> {
-    connect()
-        .transaction::<_, crate::DataError, _>(async |conn| {
-            lock_presence_stream_shared(conn).await?;
-            crate::room::typing::lock_typing_stream_shared(conn).await?;
-            if let Some((user, device)) = device {
-                super::device::lock_inbox_stream(conn, user, device).await?;
-            }
-            super::key::lock_key_change_snapshot(conn).await?;
-            if let Some((user, _)) = device {
-                super::lock_account_data_snapshot(conn, user).await?;
-            }
-            Ok(
-                diesel::dsl::sql::<diesel::sql_types::BigInt>(
-                    "SELECT last_value FROM occur_sn_seq",
-                )
-                .get_result(conn)
-                .await?,
-            )
-        })
-        .await
+    let mut locks = Vec::with_capacity(6);
+    locks.push(crate::stream_lock::presence_shared());
+    locks.push(crate::stream_lock::typing_shared());
+    if let Some((user, device)) = device {
+        locks.push(crate::stream_lock::inbox_batch_shared());
+        locks.push(crate::stream_lock::inbox_exclusive(user, device));
+    }
+    locks.push(crate::stream_lock::key_change_snapshot());
+    if let Some((user, _)) = device {
+        locks.push(crate::stream_lock::account_data_snapshot(user));
+    }
+    crate::stream_lock::locked_stream_sn(&locks).await
 }
 
 /// Change only the position, preserving concurrently updated status and timestamps.
