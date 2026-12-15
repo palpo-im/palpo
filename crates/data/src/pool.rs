@@ -1,20 +1,50 @@
 use std::time::Duration;
 
 use deadpool::Runtime;
-use deadpool::managed::{Status, Timeouts};
-use diesel::ConnectionError;
-use diesel_async::pooled_connection::deadpool::{
-    BuildError, Object, Pool, PoolError as DeadpoolError,
+use deadpool::managed::{
+    BuildError, Manager, Metrics, Object, Pool, PoolError as DeadpoolError, RecycleError,
+    RecycleResult, Status, Timeouts,
 };
-use diesel_async::pooled_connection::{AsyncDieselConnectionManager, ManagerConfig};
+use diesel::ConnectionError;
+use diesel_async::pooled_connection::{
+    AsyncDieselConnectionManager, ManagerConfig, PoolError as DieselPoolError, PoolableConnection,
+};
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use futures_util::FutureExt;
 use thiserror::Error;
 
 use super::{DbConfig, connection_url};
 
-pub type PgPool = Pool<AsyncPgConnection>;
-pub type PgPooledConnection = Object<AsyncPgConnection>;
+pub struct IdleVerifiedManager {
+    inner: AsyncDieselConnectionManager<AsyncPgConnection>,
+    verify_idle: Duration,
+}
+
+fn should_verify_recycled_connection(last_used: Duration, verify_idle: Duration) -> bool {
+    verify_idle.is_zero() || last_used >= verify_idle
+}
+
+impl Manager for IdleVerifiedManager {
+    type Type = AsyncPgConnection;
+    type Error = DieselPoolError;
+
+    async fn create(&self) -> Result<Self::Type, Self::Error> {
+        self.inner.create().await
+    }
+
+    async fn recycle(&self, obj: &mut Self::Type, metrics: &Metrics) -> RecycleResult<Self::Error> {
+        if std::thread::panicking() || obj.is_broken() {
+            return Err(RecycleError::message("Connection is broken"));
+        }
+        if !should_verify_recycled_connection(metrics.last_used(), self.verify_idle) {
+            return Ok(());
+        }
+        self.inner.recycle(obj, metrics).await
+    }
+}
+
+pub type PgPool = Pool<IdleVerifiedManager>;
+pub type PgPooledConnection = Object<IdleVerifiedManager>;
 
 /// An inexpensive query provider. Holding it never reserves a pool connection.
 #[derive(Clone, Debug)]
@@ -225,10 +255,14 @@ impl DieselPool {
             .boxed()
         });
 
-        let manager = AsyncDieselConnectionManager::<AsyncPgConnection>::new_with_config(
+        let inner_manager = AsyncDieselConnectionManager::<AsyncPgConnection>::new_with_config(
             conn_url,
             manager_config,
         );
+        let manager = IdleVerifiedManager {
+            inner: inner_manager,
+            verify_idle: Duration::from_millis(config.recycle_verify_idle_ms),
+        };
 
         let timeout = Duration::from_millis(config.connection_timeout);
         let inner = Pool::builder(manager)
@@ -275,7 +309,44 @@ pub enum PoolError {
     #[error(transparent)]
     Build(#[from] BuildError),
     #[error(transparent)]
-    Get(#[from] DeadpoolError),
+    Get(#[from] DeadpoolError<DieselPoolError>),
+}
+
+#[cfg(test)]
+mod recycle_tests {
+    use super::*;
+
+    #[test]
+    fn idle_threshold_controls_recycle_verification() {
+        // 0 ms threshold always verifies (legacy RecyclingMethod::Verified behavior).
+        assert!(should_verify_recycled_connection(
+            Duration::ZERO,
+            Duration::ZERO
+        ));
+        assert!(should_verify_recycled_connection(
+            Duration::from_millis(1),
+            Duration::ZERO
+        ));
+
+        // Positive threshold skips SELECT 1 while recently active, verifies once idle >= threshold.
+        let threshold = Duration::from_secs(5);
+        assert!(!should_verify_recycled_connection(
+            Duration::from_millis(10),
+            threshold
+        ));
+        assert!(!should_verify_recycled_connection(
+            Duration::from_millis(4_999),
+            threshold
+        ));
+        assert!(should_verify_recycled_connection(
+            Duration::from_secs(5),
+            threshold
+        ));
+        assert!(should_verify_recycled_connection(
+            Duration::from_secs(30),
+            threshold
+        ));
+    }
 }
 
 #[cfg(test)]

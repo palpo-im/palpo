@@ -303,6 +303,7 @@ mod migration_tests {
             tcp_timeout: 0,
             connection_timeout: 0,
             statement_timeout: 0,
+            recycle_verify_idle_ms: 5_000,
             enforce_tls: false,
         }
     }
