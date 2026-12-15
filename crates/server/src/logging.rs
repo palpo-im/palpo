@@ -122,3 +122,32 @@ pub fn get() -> &'static Logger {
 // macro_rules! trace {
 //     ( $($x:tt)+ ) => { ::tracing::trace!( $($x)+ ) }
 // }
+
+/// Capture logs only on the current test thread, at the compiled log level.
+#[cfg(test)]
+pub(crate) fn capture_test_logs() -> (tracing::subscriber::DefaultGuard, impl Fn() -> String) {
+    #[derive(Clone, Default)]
+    struct Buffer(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Buffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let buffer = Buffer::default();
+    let writer = buffer.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(Level::DEBUG)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    (tracing::subscriber::set_default(subscriber), move || {
+        String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap()
+    })
+}

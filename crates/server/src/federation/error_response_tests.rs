@@ -161,8 +161,8 @@ async fn review_federation_error_rejects_oversized_chunked_body_without_eof() {
 }
 
 #[tokio::test]
-#[tracing_test::traced_test]
 async fn review_federation_error_preserves_matrix_errors_and_truncates_utf8_logs() {
+    let (_guard, logs) = crate::logging::capture_test_logs();
     let message = format!("{}UNLOGGED_ERROR_TAIL_20261115", "界".repeat(2000));
     let body = serde_json::to_vec(&serde_json::json!({
         "errcode":"M_FORBIDDEN", "error":message
@@ -179,8 +179,8 @@ async fn review_federation_error_preserves_matrix_errors_and_truncates_utf8_logs
     assert_eq!(error.status_code, Some(reqwest::StatusCode::FORBIDDEN));
     assert!(matches!(error.kind, ErrorKind::Forbidden));
     assert_eq!(serde_json::to_value(&error.body).unwrap()["error"], message);
-    assert!(logs_contain("truncated=true"));
-    assert!(!logs_contain("UNLOGGED_ERROR_TAIL_20261115"));
+    assert!(logs().contains("truncated=true"));
+    assert!(!logs().contains("UNLOGGED_ERROR_TAIL_20261115"));
     task.abort();
 }
 

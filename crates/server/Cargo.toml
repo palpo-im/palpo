@@ -5,6 +5,8 @@ version.workspace = true
 authors.workspace = true
 edition.workspace = true
 homepage.workspace = true
+documentation.workspace = true
+readme.workspace = true
 keywords.workspace = true
 repository.workspace = true
 license.workspace = true
@@ -228,8 +230,8 @@ sha2 = { workspace = true }
 subtle = { workspace = true }
 
 [dev-dependencies]
+palpo-data = { workspace = true, features = ["test-sql-spy"] }
 http = { workspace = true }
-tracing-test = { workspace = true }
 
 [lints]
 workspace = true

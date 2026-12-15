@@ -81,7 +81,6 @@ jsonwebtoken = { version = "12.0.0", default-features = false, features = [
 js_option = "0.2.0"
 konst = "0.4.3"
 # ldap3 = { git = "https://github.com/palpo-im/ldap3", branch = "main", default-features = false, features = ["sync", "tls-rustls"] }
-language-tags = { version = "0.3.2", features = ["serde"] }
 lru-cache = "0.1.2"
 maplit = "1.0.2"
 mime = "0.3.17"
@@ -143,7 +142,6 @@ tracing = { version = "0.1.44", features = [
 tracing-core = { version = "0.1.36" }
 tracing-futures = "0.2.5"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
-tracing-test = "0.2.6"
 url = { version = "2.5.9", default-features = false, features = ["serde"] }
 uuid = { version = "1.23.2", features = ["v4"] }
 ulid = "3.0.0"

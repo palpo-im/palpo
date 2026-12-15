@@ -1693,7 +1693,6 @@ pub async fn is_event_next_to_forward_gap(event: &PduEvent) -> AppResult<bool> {
 #[cfg(test)]
 mod tests {
     use serde_json::value::RawValue;
-    use tracing_test::traced_test;
 
     use super::{canonicalize_prev_content, state_send_is_deduplicable};
     use crate::core::events::sticky::StickyDurationMs;
@@ -1744,23 +1743,23 @@ mod tests {
     }
 
     #[test]
-    #[traced_test]
     fn canonicalize_prev_content_warns_on_float_input() {
+        let (_guard, logs) = crate::logging::capture_test_logs();
         let (event_id, room_id, prev_event_id) = ids();
         let content = raw(r#"{"wind_kph":3.4}"#);
 
         let got = canonicalize_prev_content(&content, &event_id, &room_id, &prev_event_id);
 
         assert_eq!(got, None);
-        assert!(logs_contain("skipping unsigned.prev_content"));
-        assert!(logs_contain("$current:example.org"));
-        assert!(logs_contain("!room:example.org"));
-        assert!(logs_contain("$prev:example.org"));
+        assert!(logs().contains("skipping unsigned.prev_content"));
+        assert!(logs().contains("$current:example.org"));
+        assert!(logs().contains("!room:example.org"));
+        assert!(logs().contains("$prev:example.org"));
     }
 
     #[test]
-    #[traced_test]
     fn canonicalize_prev_content_single_warn_for_multiple_floats() {
+        let (_guard, logs) = crate::logging::capture_test_logs();
         let (event_id, room_id, prev_event_id) = ids();
         let content = raw(r#"{"temp_c":21.5,"feels_like_c":18.2,"wind_kph":3.4}"#);
 
@@ -1768,16 +1767,12 @@ mod tests {
 
         assert_eq!(got, None);
 
-        logs_assert(|logs| {
-            let hits = logs
-                .iter()
+        assert_eq!(
+            logs()
+                .lines()
                 .filter(|line| line.contains("skipping unsigned.prev_content"))
-                .count();
-            if hits == 1 {
-                Ok(())
-            } else {
-                Err(format!("expected exactly 1 WARN emission, got {hits}"))
-            }
-        });
+                .count(),
+            1
+        );
     }
 }

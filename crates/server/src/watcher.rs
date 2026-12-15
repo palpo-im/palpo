@@ -859,6 +859,37 @@ mod shutdown_and_index_review_tests {
         body
     }
 
+    #[tokio::test]
+    #[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL; run alone"]
+    async fn review_sql_spy_tracks_replacement_connections() {
+        crate::test_database::init();
+        let spy = crate::test_database::sql_spy::SqlSpy::install().await;
+        let mut held = Vec::new();
+        for _ in 0..crate::data::status().max_size {
+            held.push(crate::data::checkout().await.unwrap());
+        }
+        // Leave exactly one slot available and force a new physical connection.
+        drop(crate::data::PgPooledConnection::take(held.pop().unwrap()));
+        let mut replacement = crate::data::checkout().await.unwrap();
+        diesel_async::RunQueryDsl::execute(
+            diesel::sql_query("SELECT 42 AS replacement_probe"),
+            &mut *replacement,
+        )
+        .await
+        .unwrap();
+        drop(replacement);
+        drop(held);
+        assert_eq!(
+            spy.snapshot()
+                .iter()
+                .filter(|q| q.contains("replacement_probe"))
+                .count(),
+            1
+        );
+        spy.assert_coverage().await;
+        spy.uninstall().await;
+    }
+
     #[test]
     #[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL; run alone"]
     fn review_sync_timeout_rotate_sn_indexes_and_incremental_state_diff() {
