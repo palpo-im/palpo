@@ -968,7 +968,9 @@ pub(super) async fn create_room(
         _ => RoomPreset::PrivateChat, // Room visibility should not be custom
     });
 
-    let private = conf.private_room_creation;
+    let private = crate::data::room_creation_policy::read()
+        .await?
+        .effective(conf.private_room_creation);
     let add_encryption = if private {
         private_creation::validate(&body, conf.allow_encryption)?
     } else {

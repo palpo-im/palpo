@@ -9,6 +9,7 @@ mod media;
 mod register;
 mod registration_token;
 mod room;
+mod room_creation_policy;
 mod scheduled_task;
 mod server_notice;
 mod statistic;
@@ -67,6 +68,11 @@ pub fn router() -> Router {
                 .push(Router::with_path("v1/capabilities").get(capabilities))
                 .push(Router::with_path("v1/readiness").get(admin_readiness))
                 .push(Router::with_path("v1/registration-policy").get(registration_policy))
+                .push(
+                    Router::with_path("v1/room-creation-policy")
+                        .get(room_creation_policy::get)
+                        .put(room_creation_policy::put),
+                )
                 .push(appservice::router())
                 .push(debug::router())
                 .push(event::router())
@@ -125,7 +131,7 @@ async fn admin_readiness() -> JsonResult<serde_json::Value> {
     json_ok(serde_json::json!({
         "readiness": crate::readiness::check().await,
         "federation_enabled": config.enabled_federation().is_some(),
-        "private_room_creation": config.private_room_creation
+        "private_room_creation": crate::data::room_creation_policy::read().await.ok().map(|p| p.effective(config.private_room_creation))
     }))
 }
 
@@ -136,7 +142,7 @@ async fn capabilities() -> JsonResult<serde_json::Value> {
     json_ok(serde_json::json!({"capabilities": {
         "room_aliases": true, "alias_delete_preserves_state": true, "room_members_pagination": true, "make_room_admin": true, "report_event_details": true,
         "user_suspended": true, "destination_search": true, "media_keep_profiles": true,
-        "readiness": true, "registration_policy": true, "bulk_device_deletion": true, "appservice_url_cas": true
+        "readiness": true, "registration_policy": true, "room_creation_policy": true, "bulk_device_deletion": true, "appservice_url_cas": true
     }}))
 }
 

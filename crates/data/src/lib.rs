@@ -22,6 +22,7 @@ pub mod appservice;
 pub mod media;
 pub mod misc;
 pub mod room;
+pub mod room_creation_policy;
 pub mod schema;
 pub mod sending;
 pub mod stream_lock;

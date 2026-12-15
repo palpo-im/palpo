@@ -267,12 +267,88 @@ async fn audit_contract_extensions(service: &Service, owner: &crate::core::UserI
     assert!(snapshot["readiness"]["database"].is_string());
     assert!(snapshot["federation_enabled"].is_boolean());
     assert_eq!(snapshot["private_room_creation"], false);
+    let path = "http://localhost/_palpo/admin/v1/room-creation-policy";
+    let put = |mode: &str, revision: i64| {
+        admin(TestClient::put(path)).json(&json!({"mode":mode, "revision":revision}))
+    };
+    assert!(
+        !send(
+            TestClient::put(path).json(&json!({"mode":"private","revision":0})),
+            service
+        )
+        .await
+        .0
+        .is_success()
+    );
+    assert_eq!(
+        ok(admin(TestClient::get(path)), service).await["mode"],
+        "inherit"
+    );
+    assert_eq!(
+        send(put("unknown", 0), service).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let private = ok(put("private", 0), service).await;
+    assert_eq!(private["private_room_creation"], true);
+    assert_eq!(
+        send(put("standard", 0), service).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        ok(
+            admin(TestClient::get(
+                "http://localhost/_palpo/admin/v1/readiness"
+            )),
+            service
+        )
+        .await["private_room_creation"],
+        true
+    );
+    let public = || {
+        admin(TestClient::post(
+            "http://localhost/_matrix/client/v3/createRoom",
+        ))
+        .json(&json!({"room_version":"11","preset":"public_chat"}))
+    };
+    assert_eq!(send(public(), service).await.0, StatusCode::BAD_REQUEST);
+    let created = ok(
+        admin(TestClient::post(
+            "http://localhost/_matrix/client/v3/createRoom",
+        ))
+        .json(&json!({"room_version":"11","preset":"private_chat"})),
+        service,
+    )
+    .await;
+    let room_id = created["room_id"].as_str().unwrap();
+    for (event, field, expected) in [
+        ("m.room.encryption", "algorithm", "m.megolm.v1.aes-sha2"),
+        ("m.room.join_rules", "join_rule", "invite"),
+        ("m.room.guest_access", "guest_access", "forbidden"),
+    ] {
+        let state = ok(
+            admin(TestClient::get(format!(
+                "http://localhost/_matrix/client/v3/rooms/{room_id}/state/{event}"
+            ))),
+            service,
+        )
+        .await;
+        assert_eq!(state[field], expected, "{event}: {state}");
+    }
+    assert_eq!(
+        ok(put("standard", 1), service).await["private_room_creation"],
+        false
+    );
+    assert!(ok(public(), service).await["room_id"].is_string());
+    let reset = ok(put("inherit", 2), service).await;
+    assert_eq!(reset["mode"], "inherit");
+    assert_eq!(reset["private_room_creation"], false);
     assert_eq!(policy["authority"], "palpo");
     assert!(policy["local_registration_enabled"].is_boolean());
     assert!(policy.get("registration_token").is_none());
     for name in [
         "readiness",
         "registration_policy",
+        "room_creation_policy",
         "room_aliases",
         "room_members_pagination",
         "alias_delete_preserves_state",
@@ -308,6 +384,10 @@ async fn audit_contract_extensions(service: &Service, owner: &crate::core::UserI
     )
     .await
     .unwrap();
+    let denied = TestClient::put(path)
+        .add_header("Authorization", "Bearer member-token", true)
+        .json(&json!({"mode":"private","revision":3}));
+    assert_eq!(send(denied, service).await.0, StatusCode::FORBIDDEN);
     let (status, _) = send(
         TestClient::get("http://localhost/_palpo/admin/v1/capabilities").add_header(
             "Authorization",
