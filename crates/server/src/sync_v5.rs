@@ -2051,6 +2051,115 @@ async fn process_rooms(
     let mut sent_state = RequiredStateMap::new();
     let mut field_misses = HashSet::new();
     let receipts_enabled = req_body.extensions.receipts.enabled.unwrap_or(false);
+    let account_data_enabled = req_body.extensions.account_data.enabled == Some(true);
+
+    // Pre-batch cheap per-room facts in O(1) queries per list so idle rooms skip
+    // per-room frame, timeline, timeline_gaps, account-data, and receipt queries.
+    let all_todo_ids: Vec<&RoomId> = todo_rooms.keys().map(AsRef::as_ref).collect();
+    let mut room_frames: std::collections::HashMap<OwnedRoomId, i64> =
+        std::collections::HashMap::with_capacity(all_todo_ids.len());
+    for chunk in all_todo_ids.chunks(512) {
+        let rows = rooms::table
+            .filter(rooms::id.eq_any(chunk))
+            .filter(rooms::state_frame_id.is_not_null())
+            .select((rooms::id, rooms::state_frame_id))
+            .load::<(OwnedRoomId, Option<i64>)>(&mut data::db())
+            .await?;
+        for (id, frame) in rows {
+            if let Some(frame) = frame {
+                room_frames.insert(id, frame);
+            }
+        }
+    }
+
+    let mut incremental_ids: Vec<&RoomId> = Vec::new();
+    let mut min_incremental_since: Option<Seqnum> = None;
+    for (room_id, todo) in todo_rooms {
+        let is_new = !known_rooms
+            .values()
+            .any(|known| known.contains_key(room_id));
+        if !is_new && todo.room_since_sn > 0 && todo.room_since_sn < next_batch {
+            incremental_ids.push(room_id.as_ref());
+            min_incremental_since = Some(match min_incremental_since {
+                Some(cur) => cur.min(todo.room_since_sn),
+                None => todo.room_since_sn,
+            });
+        }
+    }
+
+    let mut timeline_max_pub: std::collections::HashMap<OwnedRoomId, Seqnum> =
+        std::collections::HashMap::new();
+    let mut timeline_gap_rooms: HashSet<OwnedRoomId> = HashSet::new();
+    let mut account_data_changed_rooms: HashSet<OwnedRoomId> = HashSet::new();
+    let mut receipt_changed_rooms: HashSet<OwnedRoomId> = HashSet::new();
+    if let Some(min_since) = min_incremental_since {
+        #[derive(diesel::QueryableByName)]
+        struct RoomMaxSn {
+            #[diesel(sql_type = diesel::sql_types::Text)]
+            room_id: OwnedRoomId,
+            #[diesel(sql_type = diesel::sql_types::BigInt)]
+            max_sn: Seqnum,
+        }
+        for chunk in incremental_ids.chunks(512) {
+            let chunk_strs: Vec<&str> = chunk.iter().map(|id| id.as_str()).collect();
+            let pub_rows = diesel::sql_query(
+                "SELECT room_id, MAX(live_published_sn) AS max_sn \
+                 FROM event_points \
+                 WHERE room_id = ANY($1) \
+                   AND live_published_sn >= $2 \
+                   AND live_published_sn < $3 \
+                 GROUP BY room_id",
+            )
+            .bind::<diesel::sql_types::Array<diesel::sql_types::Text>, _>(&chunk_strs)
+            .bind::<diesel::sql_types::BigInt, _>(min_since)
+            .bind::<diesel::sql_types::BigInt, _>(next_batch)
+            .load::<RoomMaxSn>(&mut data::db())
+            .await?;
+            for row in pub_rows {
+                timeline_max_pub.insert(row.room_id, row.max_sn);
+            }
+
+            let gap_rows = timeline_gaps::table
+                .filter(timeline_gaps::room_id.eq_any(chunk))
+                .filter(timeline_gaps::event_sn.ge(min_since))
+                .filter(timeline_gaps::event_sn.lt(next_batch))
+                .select(timeline_gaps::room_id)
+                .distinct()
+                .load::<OwnedRoomId>(&mut data::db())
+                .await?;
+            timeline_gap_rooms.extend(gap_rows);
+
+            if account_data_enabled {
+                let ad_rows = user_datas::table
+                    .filter(user_datas::user_id.eq(sender_id))
+                    .filter(user_datas::room_id.eq_any(chunk))
+                    .filter(user_datas::occur_sn.ge(min_since))
+                    .filter(user_datas::occur_sn.le(next_batch.saturating_sub(1)))
+                    .select(user_datas::room_id)
+                    .distinct()
+                    .load::<Option<OwnedRoomId>>(&mut data::db())
+                    .await?;
+                account_data_changed_rooms.extend(ad_rows.into_iter().flatten());
+            }
+
+            if receipts_enabled {
+                let rcpt_rows = event_receipts::table
+                    .filter(event_receipts::room_id.eq_any(chunk))
+                    .filter(event_receipts::sn.ge(min_since))
+                    .filter(event_receipts::sn.lt(next_batch))
+                    .filter(
+                        event_receipts::ty
+                            .ne(ReceiptType::ReadPrivate.to_string())
+                            .or(event_receipts::user_id.eq(sender_id)),
+                    )
+                    .select(event_receipts::room_id)
+                    .distinct()
+                    .load::<OwnedRoomId>(&mut data::db())
+                    .await?;
+                receipt_changed_rooms.extend(rcpt_rows);
+            }
+        }
+    }
 
     for (
         room_id,
@@ -2138,6 +2247,13 @@ async fn process_rooms(
                 .insert(key, membership_sn);
         }
 
+        let can_use_incremental_batches = !is_initial && *room_since_sn < next_batch && is_member;
+        let has_timeline_activity = !can_use_incremental_batches
+            || timeline_max_pub
+                .get(room_id)
+                .is_some_and(|&sn| sn >= *room_since_sn)
+            || timeline_gap_rooms.contains(room_id);
+
         let timeline = if invite_state.is_some() {
             TimelineData {
                 events: Default::default(),
@@ -2148,15 +2264,16 @@ async fn process_rooms(
         } else if is_initial {
             // Initial sync: use topological ordering for best DAG representation,
             // strictly bounded to events published before `next_batch`.
-            crate::sync_v3::load_timeline(
+            crate::sync_v3::load_timeline_with_ignored(
                 sender_id,
                 room_id,
                 None,
                 Some(BatchToken::new_live(next_batch)),
                 Some(&RoomEventFilter::with_limit(*timeline_limit)),
+                Some(ignored_users),
             )
             .await?
-        } else if *room_since_sn >= next_batch {
+        } else if *room_since_sn >= next_batch || !has_timeline_activity {
             TimelineData {
                 events: Default::default(),
                 limited: false,
@@ -2166,17 +2283,20 @@ async fn process_rooms(
         } else {
             // Incremental sync: use stream ordering to catch late-arriving events
             // strictly within `[room_since_sn, next_batch)`.
-            crate::sync_v3::load_timeline(
+            crate::sync_v3::load_timeline_with_ignored(
                 sender_id,
                 room_id,
                 Some(BatchToken::new_live(*room_since_sn)),
                 Some(BatchToken::new_live(next_batch)),
                 Some(&RoomEventFilter::with_limit(*timeline_limit)),
+                Some(ignored_users),
             )
             .await?
         };
 
-        if req_body.extensions.account_data.enabled == Some(true) {
+        if account_data_enabled
+            && (!can_use_incremental_batches || account_data_changed_rooms.contains(room_id))
+        {
             let room_account_data = data::user::data_changes(
                 Some(room_id),
                 sender_id,
@@ -2197,7 +2317,10 @@ async fn process_rooms(
         }
 
         // Who has read what is for the members of a room.
-        let receipt_size = if receipts_enabled && is_member {
+        let receipt_size = if receipts_enabled
+            && is_member
+            && (!can_use_incremental_batches || receipt_changed_rooms.contains(room_id))
+        {
             let receipts =
                 read_receipts_until(room_id, *room_since_sn, next_batch, Some(sender_id))
                     .await?
@@ -2268,7 +2391,7 @@ async fn process_rooms(
             Vec::new()
         };
         if !required_state_specs.is_empty()
-            && let Ok(frame) = room::get_frame_id(room_id, None).await
+            && let Some(frame) = room_frames.get(room_id).copied()
         {
             let layers = state::load_frame_info_arc(frame).await?;
             let full_state_compressed = std::sync::Arc::clone(
