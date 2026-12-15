@@ -439,12 +439,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "blurhash"
-version = "0.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e79769241dcd44edf79a732545e8b5cec84c247ac060f5252cd51885d093a8fc"
-
-[[package]]
 name = "borsh"
 version = "1.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3682,7 +3676,6 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "bcrypt",
- "blurhash",
  "byteorder",
  "bytes",
  "cargo_toml",
@@ -3741,7 +3734,6 @@ dependencies = [
  "salvo_core",
  "sanitize-filename",
  "scheduled-thread-pool",
- "secrecy",
  "serde",
  "serde-saphyr",
  "serde_ignored",
@@ -3846,22 +3838,16 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.23.1",
- "bcrypt",
  "byteorder",
  "bytes",
  "chksum",
  "chrono",
- "config",
  "cookie",
- "data-encoding",
  "deadpool",
  "diesel",
  "diesel-async",
  "diesel_migrations",
- "dotenvy",
- "figment",
  "futures-util",
- "globwalk",
  "hmac 0.13.0",
  "horme",
  "hyper-util",
@@ -3878,21 +3864,15 @@ dependencies = [
  "regex",
  "reqwest",
  "salvo",
- "sanitize-filename",
  "serde",
  "serde_json",
  "smallvec",
- "strum",
- "strum_macros",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "tokio-stream",
  "tokio-util",
  "tower-service",
  "tracing",
- "tracing-futures",
- "tracing-subscriber",
  "ulid",
  "url",
  "uuid",
@@ -5447,15 +5427,6 @@ name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
-
-[[package]]
-name = "secrecy"
-version = "0.10.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e891af845473308773346dc847b2c23ee78fe442e0472ac50e22a18a93d3ae5a"
-dependencies = [
- "zeroize",
-]
 
 [[package]]
 name = "security-framework"

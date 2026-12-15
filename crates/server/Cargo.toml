@@ -43,7 +43,6 @@ anyhow = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
 bcrypt = { workspace = true }
-blurhash = { workspace = true }
 byteorder = { workspace = true }
 bytes = { workspace = true }
 cargo_toml = { workspace = true }
@@ -189,7 +188,6 @@ salvo = { workspace = true, features = [
 salvo_core = { workspace = true }
 sanitize-filename = { workspace = true }
 scheduled-thread-pool = { workspace = true }
-secrecy = { workspace = true }
 serde = { workspace = true, features = ["derive", "rc"] }
 serde_ignored = { workspace = true }
 serde_json = { workspace = true }
