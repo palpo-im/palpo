@@ -256,10 +256,22 @@ async fn audit_contract_extensions(service: &Service, owner: &crate::core::UserI
         service,
     )
     .await;
+    let snapshot = ok(
+        admin(TestClient::get(
+            "http://localhost/_palpo/admin/v1/readiness",
+        )),
+        service,
+    )
+    .await;
+    assert!(snapshot["readiness"]["ready"].is_boolean());
+    assert!(snapshot["readiness"]["database"].is_string());
+    assert!(snapshot["federation_enabled"].is_boolean());
+    assert_eq!(snapshot["private_room_creation"], false);
     assert_eq!(policy["authority"], "palpo");
     assert!(policy["local_registration_enabled"].is_boolean());
     assert!(policy.get("registration_token").is_none());
     for name in [
+        "readiness",
         "registration_policy",
         "room_aliases",
         "room_members_pagination",

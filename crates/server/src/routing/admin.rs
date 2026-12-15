@@ -65,6 +65,7 @@ pub fn router() -> Router {
                 .hoop(require_admin)
                 .get(home)
                 .push(Router::with_path("v1/capabilities").get(capabilities))
+                .push(Router::with_path("v1/readiness").get(admin_readiness))
                 .push(Router::with_path("v1/registration-policy").get(registration_policy))
                 .push(appservice::router())
                 .push(debug::router())
@@ -116,6 +117,18 @@ async fn registration_policy() -> JsonResult<serde_json::Value> {
     }))
 }
 
+/// A successful request returns a snapshot even when a worker is not ready.
+#[cfg_attr(feature = "openapi", endpoint)]
+#[cfg_attr(not(feature = "openapi"), salvo::handler)]
+async fn admin_readiness() -> JsonResult<serde_json::Value> {
+    let config = crate::config::get();
+    json_ok(serde_json::json!({
+        "readiness": crate::readiness::check().await,
+        "federation_enabled": config.enabled_federation().is_some(),
+        "private_room_creation": config.private_room_creation
+    }))
+}
+
 /// Vendor admin capabilities are independent of the standard Client-Server versions.
 #[cfg_attr(feature = "openapi", endpoint)]
 #[cfg_attr(not(feature = "openapi"), salvo::handler)]
@@ -123,7 +136,7 @@ async fn capabilities() -> JsonResult<serde_json::Value> {
     json_ok(serde_json::json!({"capabilities": {
         "room_aliases": true, "alias_delete_preserves_state": true, "room_members_pagination": true, "make_room_admin": true, "report_event_details": true,
         "user_suspended": true, "destination_search": true, "media_keep_profiles": true,
-        "registration_policy": true, "bulk_device_deletion": true, "appservice_url_cas": true
+        "readiness": true, "registration_policy": true, "bulk_device_deletion": true, "appservice_url_cas": true
     }}))
 }
 
