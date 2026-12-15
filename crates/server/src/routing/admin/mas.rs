@@ -55,6 +55,8 @@ pub struct QueryUserResponse {
     pub avatar_url: Option<String>,
     pub is_deactivated: bool,
     pub is_suspended: bool,
+    /// An explicit grant is required before Pasion may attach a login.
+    pub can_link_account: bool,
 }
 
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
@@ -131,6 +133,25 @@ pub struct SetDisplaynameReqBody {
     pub displayname: String,
 }
 
+fn eligible_member(user: &data::user::DbUser) -> bool {
+    user.is_local
+        && !user.is_admin
+        && !user.is_guest
+        && !user.shadow_banned
+        && user.ty.is_none()
+        && user.appservice_id.is_none()
+        && user.deactivated_at.is_none()
+        && user.suspended_at.is_none()
+        && user.locked_at.is_none()
+}
+
+fn check_available(exists: bool) -> Result<(), MatrixError> {
+    if exists {
+        return Err(MatrixError::user_in_use("User ID already taken."));
+    }
+    Ok(())
+}
+
 // Endpoints
 
 /// GET _synapse/mas/query_user?localpart=X
@@ -138,9 +159,14 @@ pub struct SetDisplaynameReqBody {
 #[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn query_user(localpart: QueryParam<String, true>) -> JsonResult<QueryUserResponse> {
     let user_id = localpart_to_user_id(&localpart.into_inner())?;
-    let db_user = data::user::get_user(&user_id)
-        .await
-        .map_err(|_| MatrixError::not_found("User not found"))?;
+    let db_user = match data::user::get_user(&user_id).await {
+        Ok(user) => user,
+        Err(e) if e.is_not_found() => return Err(MatrixError::not_found("User not found").into()),
+        Err(e) => return Err(e.into()),
+    };
+    let can_link_account = eligible_member(&db_user)
+        && &*user_id != config::server_user_id()
+        && !crate::appservice::is_exclusive_user_id(&user_id).await?;
     let display_name = data::user::display_name(&user_id).await.ok().flatten();
     let avatar_url = data::user::avatar_url(&user_id).await.ok().flatten();
     json_ok(QueryUserResponse {
@@ -149,6 +175,7 @@ pub async fn query_user(localpart: QueryParam<String, true>) -> JsonResult<Query
         avatar_url: avatar_url.map(|u| u.to_string()),
         is_deactivated: db_user.deactivated_at.is_some(),
         is_suspended: db_user.suspended_at.is_some(),
+        can_link_account,
     })
 }
 
@@ -198,12 +225,14 @@ pub async fn provision_user(
 #[cfg_attr(not(feature = "openapi"), salvo::handler)]
 pub async fn is_localpart_available(localpart: QueryParam<String, true>) -> EmptyResult {
     let localpart = localpart.into_inner();
-    if !localpart.is_ascii() {
-        return Err(MatrixError::invalid_param("Invalid username").into());
+    let user_id = localpart_to_user_id(&localpart)
+        .map_err(|_| MatrixError::invalid_username("Invalid username"))?;
+    if user_id.is_historical() || user_id.localpart() != localpart {
+        return Err(MatrixError::invalid_username("Invalid username").into());
     }
-    let user_id = localpart_to_user_id(&localpart)?;
-    if data::user::user_exists(&user_id).await? {
-        return Err(MatrixError::unknown("User ID already taken.").into());
+    check_available(data::user::user_exists(&user_id).await?)?;
+    if crate::appservice::is_exclusive_user_id(&user_id).await? {
+        return Err(MatrixError::exclusive("Username reserved by an application service.").into());
     }
     empty_ok()
 }
@@ -383,6 +412,60 @@ pub async fn allow_cross_signing_reset(body: JsonBody<LocalpartReqBody>) -> Empt
 #[cfg(test)]
 mod tests {
     use super::ProvisionUserReqBody;
+
+    #[test]
+    fn occupied_localpart_is_a_matrix_conflict_not_a_server_error() {
+        use salvo::prelude::{Response, Scribe};
+        assert!(super::check_available(false).is_ok());
+        let error = super::check_available(true).unwrap_err();
+        assert_eq!(error.kind.code().to_string(), "M_USER_IN_USE");
+        let mut response = Response::new();
+        error.render(&mut response);
+        assert_eq!(response.status_code.unwrap().as_u16(), 400);
+    }
+
+    #[test]
+    fn link_only_active_local_members() {
+        let user = super::data::user::DbUser {
+            id: "@louise:example.org".try_into().unwrap(),
+            server_name: "example.org".try_into().unwrap(),
+            localpart: "louise".into(),
+            ty: None,
+            is_admin: false,
+            is_guest: false,
+            is_local: true,
+            appservice_id: None,
+            shadow_banned: false,
+            consent_at: None,
+            consent_version: None,
+            consent_server_notice_sent: None,
+            approved_at: None,
+            approved_by: None,
+            deactivated_at: None,
+            deactivated_by: None,
+            locked_at: None,
+            locked_by: None,
+            created_at: crate::core::UnixMillis::now(),
+            suspended_at: None,
+        };
+        assert!(super::eligible_member(&user));
+        for mutate in [
+            (|u: &mut super::data::user::DbUser| u.is_admin = true)
+                as fn(&mut super::data::user::DbUser),
+            |u| u.is_guest = true,
+            |u| u.is_local = false,
+            |u| u.appservice_id = Some("bridge".into()),
+            |u| u.ty = Some("bot".into()),
+            |u| u.locked_at = Some(u.created_at),
+            |u| u.suspended_at = Some(u.created_at),
+            |u| u.deactivated_at = Some(u.created_at),
+            |u| u.shadow_banned = true,
+        ] {
+            let mut candidate = user.clone();
+            mutate(&mut candidate);
+            assert!(!super::eligible_member(&candidate));
+        }
+    }
 
     #[test]
     fn provision_admin_flag_is_tri_state() {
