@@ -16,3 +16,6 @@ unstable-msc4143 = []
 
 [dependencies]
 thiserror = { workspace = true }
+
+[lints]
+workspace = true

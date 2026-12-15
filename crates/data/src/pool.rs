@@ -16,6 +16,9 @@ use thiserror::Error;
 
 use super::{DbConfig, connection_url};
 
+#[cfg(feature = "test-sql-spy")]
+pub mod sql_spy;
+
 pub struct IdleVerifiedManager {
     inner: AsyncDieselConnectionManager<AsyncPgConnection>,
     verify_idle: Duration,
@@ -26,10 +29,16 @@ pub struct IdleVerifiedManager {
 #[derive(Default)]
 struct QueryHealth {
     failed: bool,
+    #[cfg(feature = "test-sql-spy")]
+    recorder: sql_spy::Recorder,
 }
 
 impl Instrumentation for QueryHealth {
     fn on_connection_event(&mut self, event: InstrumentationEvent<'_>) {
+        #[cfg(feature = "test-sql-spy")]
+        if let InstrumentationEvent::StartQuery { query, .. } = &event {
+            self.recorder.record(query);
+        }
         if matches!(
             event,
             InstrumentationEvent::FinishQuery { error: Some(_), .. }
@@ -236,6 +245,8 @@ impl horme::GetConnection for Db {
 #[derive(Clone)]
 pub struct DieselPool {
     inner: PgPool,
+    #[cfg(feature = "test-sql-spy")]
+    recorder: sql_spy::Recorder,
     wait_metrics: &'static super::telemetry::WaitMetrics,
     coordination: bool,
 }
@@ -264,14 +275,24 @@ impl DieselPool {
         // one hour, so no injection is possible.
         let statement_timeout = config.statement_timeout.min(3_600_000);
 
+        #[cfg(feature = "test-sql-spy")]
+        let recorder = sql_spy::Recorder::default();
+        #[cfg(feature = "test-sql-spy")]
+        let pool_recorder = recorder.clone();
         let mut manager_config = ManagerConfig::default();
         manager_config.custom_setup = Box::new(move |url: &str| {
             let url = url.to_owned();
+            #[cfg(feature = "test-sql-spy")]
+            let recorder = pool_recorder.clone();
             async move {
                 let mut conn = AsyncPgConnection::establish(&url).await?;
                 // Preserve custom instrumentation and always probe untracked connections.
                 if get_default_instrumentation().is_none() {
-                    conn.set_instrumentation(QueryHealth::default());
+                    conn.set_instrumentation(QueryHealth {
+                        failed: false,
+                        #[cfg(feature = "test-sql-spy")]
+                        recorder,
+                    });
                 }
                 diesel::sql_query(format!("SET statement_timeout = {statement_timeout}"))
                     .execute(&mut conn)
@@ -311,6 +332,8 @@ impl DieselPool {
         };
         Ok(DieselPool {
             inner,
+            #[cfg(feature = "test-sql-spy")]
+            recorder,
             wait_metrics,
             coordination,
         })

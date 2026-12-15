@@ -439,12 +439,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "blurhash"
-version = "0.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e79769241dcd44edf79a732545e8b5cec84c247ac060f5252cd51885d093a8fc"
-
-[[package]]
 name = "borsh"
 version = "1.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2936,15 +2930,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e037a2e1d8d5fdbd49b16a4ea09d5d6401c1f29eca5ff29d03d3824dba16256a"
 
 [[package]]
-name = "language-tags"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d4345964bb142484797b161f473a503a434de77149dd8c7427788c6e13379388"
-dependencies = [
- "serde",
-]
-
-[[package]]
 name = "lazy-regex"
 version = "3.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3691,7 +3676,6 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "bcrypt",
- "blurhash",
  "byteorder",
  "bytes",
  "cargo_toml",
@@ -3750,7 +3734,6 @@ dependencies = [
  "salvo_core",
  "sanitize-filename",
  "scheduled-thread-pool",
- "secrecy",
  "serde",
  "serde-saphyr",
  "serde_ignored",
@@ -3774,7 +3757,6 @@ dependencies = [
  "tracing-core",
  "tracing-futures",
  "tracing-subscriber",
- "tracing-test",
  "ulid",
  "url",
  "uuid",
@@ -3788,18 +3770,14 @@ dependencies = [
  "as_variant",
  "async-trait",
  "base64 0.23.1",
- "bcrypt",
  "bytes",
  "chrono",
- "config",
  "cookie",
  "date_header",
  "diesel",
- "dotenvy",
  "ed25519-dalek",
  "form_urlencoded",
  "futures-util",
- "globwalk",
  "hmac 0.13.0",
  "html5ever 0.40.1",
  "http",
@@ -3810,7 +3788,6 @@ dependencies = [
  "js_option",
  "jsonwebtoken",
  "konst",
- "language-tags",
  "maplit",
  "mime",
  "palpo-core-macros",
@@ -3824,24 +3801,18 @@ dependencies = [
  "regex",
  "reqwest",
  "salvo",
- "sanitize-filename",
  "serde",
  "serde_html_form",
  "serde_json",
  "sha2 0.11.3",
  "strass",
- "strum",
- "strum_macros",
  "subslice",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "tokio-stream",
  "tokio-util",
  "tracing",
- "tracing-futures",
  "tracing-subscriber",
- "ulid",
  "url",
  "uuid",
  "web-time",
@@ -3857,9 +3828,7 @@ dependencies = [
  "proc-macro-crate",
  "proc-macro2",
  "quote",
- "serde",
  "syn 3.0.10",
- "toml 1.1.3+spec-1.1.0",
 ]
 
 [[package]]
@@ -3869,27 +3838,16 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.23.1",
- "bcrypt",
- "blurhash",
  "byteorder",
  "bytes",
  "chksum",
  "chrono",
- "clap",
- "config",
  "cookie",
- "cyborgtime",
- "data-encoding",
  "deadpool",
  "diesel",
  "diesel-async",
  "diesel_migrations",
- "dotenvy",
- "fast32",
- "figment",
  "futures-util",
- "globwalk",
- "hickory-resolver",
  "hmac 0.13.0",
  "horme",
  "hyper-util",
@@ -3899,34 +3857,22 @@ dependencies = [
  "lru-cache",
  "maplit",
  "mime",
- "mime-infer 5.0.0",
  "palpo-core",
  "path-slash",
  "pq-sys",
  "rand 0.10.5",
  "regex",
  "reqwest",
- "ring",
- "rust-argon2",
  "salvo",
- "sanitize-filename",
- "secrecy",
  "serde",
- "serde-saphyr",
  "serde_json",
- "sha1 0.11.0",
  "smallvec",
- "strum",
- "strum_macros",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "tokio-stream",
  "tokio-util",
  "tower-service",
  "tracing",
- "tracing-futures",
- "tracing-subscriber",
  "ulid",
  "url",
  "uuid",
@@ -5483,15 +5429,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
-name = "secrecy"
-version = "0.10.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e891af845473308773346dc847b2c23ee78fe442e0472ac50e22a18a93d3ae5a"
-dependencies = [
- "zeroize",
-]
-
-[[package]]
 name = "security-framework"
 version = "3.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6593,27 +6530,6 @@ dependencies = [
  "tracing-core",
  "tracing-log",
  "tracing-serde",
-]
-
-[[package]]
-name = "tracing-test"
-version = "0.2.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "19a4c448db514d4f24c5ddb9f73f2ee71bfb24c526cf0c570ba142d1119e0051"
-dependencies = [
- "tracing-core",
- "tracing-subscriber",
- "tracing-test-macro",
-]
-
-[[package]]
-name = "tracing-test-macro"
-version = "0.2.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ad06847b7afb65c7866a36664b75c40b895e318cea4f71299f013fb22965329d"
-dependencies = [
- "quote",
- "syn 2.0.119",
 ]
 
 [[package]]

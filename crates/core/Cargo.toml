@@ -92,7 +92,7 @@ unstable-msc4306 = []
 unstable-msc4308 = []
 unstable-msc4310 = []
 unstable-msc4319 = []
-unstable-msc4334 = ["dep:language-tags"]
+unstable-msc4334 = []
 unstable-msc4354 = []
 unstable-msc4359 = []
 unstable-msc4360 = ["unstable-msc4186"]
@@ -115,18 +115,14 @@ unstable-unspecified = []
 as_variant = { workspace = true }
 async-trait = { workspace = true }
 base64.workspace = true
-bcrypt = { workspace = true }
 bytes = { workspace = true }
 chrono = { workspace = true, features = ["serde"] }
-config = { workspace = true }
 cookie = { workspace = true }
 date_header = { workspace = true }
 diesel = { workspace = true, features = ["postgres", "serde_json", "chrono", "numeric", "r2d2"]}
-dotenvy = { workspace = true }
 ed25519-dalek = { workspace = true, features = ["alloc", "pkcs8", "rand_core"] }
 form_urlencoded = { workspace = true }
 futures-util = { workspace = true, features = ["io"] }
-globwalk = { workspace = true }
 html5ever = { workspace = true }
 hmac = { workspace = true }
 http = { workspace = true }
@@ -137,7 +133,6 @@ js_option = { workspace = true }
 js_int = { version = "0.2.2", features = ["serde"], optional = true }
 jsonwebtoken = { workspace = true }
 konst = { workspace = true }
-language-tags = { workspace = true, optional = true }
 maplit = { workspace = true }
 mime = { workspace = true }
 palpo-identifiers-validation = { workspace = true }
@@ -153,29 +148,23 @@ rand = { workspace = true }
 regex = { workspace = true }
 reqwest = { workspace = true, features = ["json"] }
 salvo = { workspace = true, features = ["jwt-auth", "proxy", "serve-static", "sse", "size-limiter"] }
-sanitize-filename = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_html_form = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
-strum = { workspace = true }
-strum_macros = { workspace = true }
 subslice = { workspace = true, optional = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "parking_lot", "process"] }
-tokio-stream = { workspace = true, features = ["sync"] }
 tokio-util = { workspace = true, features = ["io"] }
 tracing = { workspace = true, features = ["release_max_level_debug", "attributes", "max_level_debug"] }
-tracing-futures = { workspace = true }
-tracing-subscriber = { workspace = true, features = ["env-filter", "json"] }
-ulid = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
 web-time = { workspace = true }
 wildmatch = { workspace = true }
 
 [dev-dependencies]
+tracing-subscriber = { workspace = true, features = ["env-filter", "json"] }
 strass = { workspace = true }
 
 [lints]

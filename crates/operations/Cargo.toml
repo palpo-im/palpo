@@ -25,3 +25,6 @@ rusqlite = { version = "=0.44.0", features = ["bundled", "functions", "fallible_
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[lints]
+workspace = true

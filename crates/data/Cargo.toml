@@ -11,6 +11,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
+test-sql-spy = []
 openapi = ["salvo/oapi", "palpo-core/openapi"]
 unstable-msc4563 = ["palpo-core/unstable-msc4563"]
 unstable-msc4532 = ["palpo-core/unstable-msc4532"]
@@ -22,23 +23,11 @@ unstable-msc4532 = ["palpo-core/unstable-msc4532"]
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
-bcrypt = { workspace = true }
-blurhash = { workspace = true }
 byteorder = { workspace = true }
 bytes = { workspace = true }
 chksum = { workspace = true }
 chrono = { workspace = true, features = ["serde"] }
-clap = { workspace = true, features = [
-    "std",
-    "derive",
-    "help",
-    "usage",
-    "error-context",
-] }
-config = { workspace = true }
 cookie = { workspace = true }
-cyborgtime = { workspace = true }
-data-encoding = { workspace = true }
 deadpool = { workspace = true, features = ["managed", "rt_tokio_1"] }
 diesel = { workspace = true, features = [
     "postgres",
@@ -49,12 +38,7 @@ diesel = { workspace = true, features = [
 diesel-async = { workspace = true, features = ["postgres", "deadpool"] }
 horme = { workspace = true }
 diesel_migrations = { workspace = true }
-dotenvy = { workspace = true }
-fast32 = { workspace = true }
-figment = { workspace = true, features = ["env", "toml"] }
 futures-util = { workspace = true, features = ["io"] }
-globwalk = { workspace = true }
-hickory-resolver = { workspace = true }
 hmac = { workspace = true }
 hyper-util = { workspace = true, features = ["client"] }
 image = { workspace = true }
@@ -63,7 +47,6 @@ jsonwebtoken = { workspace = true }
 lru-cache = { workspace = true }
 maplit = { workspace = true }
 mime = { workspace = true }
-mime-infer = { workspace = true }
 palpo-core = { workspace = true, features = [
     "unstable-msc2654",
     "unstable-msc3931",
@@ -73,8 +56,6 @@ path-slash = { workspace = true }
 rand = { workspace = true }
 regex = { workspace = true }
 reqwest = { workspace = true, features = ["json"] }
-ring = { workspace = true }
-rust-argon2 = { workspace = true }
 salvo = { workspace = true, features = [
     "jwt-auth",
     "logging",
@@ -83,27 +64,18 @@ salvo = { workspace = true, features = [
     "sse",
     "size-limiter",
 ] }
-sanitize-filename = { workspace = true }
-secrecy = { workspace = true }
 serde = { workspace = true, features = ["derive", "rc"] }
 serde_json = { workspace = true }
-serde-saphyr = { workspace = true }
-sha1 = { workspace = true }
 smallvec = { workspace = true }
-strum = { workspace = true }
-strum_macros = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "parking_lot", "process"] }
-tokio-stream = { workspace = true, features = ["sync"] }
 tokio-util = { workspace = true, features = ["io"] }
 tower-service = { workspace = true }
 tracing = { workspace = true, features = [
     "release_max_level_debug",
     "max_level_debug",
 ] }
-tracing-futures = { workspace = true }
-tracing-subscriber = { workspace = true, features = ["env-filter", "json"] }
 ulid = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }

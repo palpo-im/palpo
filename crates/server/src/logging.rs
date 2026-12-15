@@ -122,3 +122,52 @@ pub fn get() -> &'static Logger {
 // macro_rules! trace {
 //     ( $($x:tt)+ ) => { ::tracing::trace!( $($x)+ ) }
 // }
+
+/// Register callsites against the same subscriber even when another test
+/// first emits the event. Only the calling test thread records its output.
+#[cfg(test)]
+pub(crate) fn capture_test_logs() -> (impl Drop, fn() -> String) {
+    use std::cell::RefCell;
+    use std::sync::Once;
+
+    thread_local! {
+        static LOGS: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+    }
+
+    struct CaptureGuard;
+    impl Drop for CaptureGuard {
+        fn drop(&mut self) {
+            LOGS.set(None);
+        }
+    }
+
+    struct Writer;
+    impl std::io::Write for Writer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            LOGS.with_borrow_mut(|slot| {
+                if let Some(buffer) = slot {
+                    buffer.extend_from_slice(bytes);
+                }
+            });
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(|| Writer)
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).unwrap();
+    });
+    LOGS.set(Some(Vec::new()));
+    (CaptureGuard, || {
+        LOGS.with_borrow(|slot| String::from_utf8(slot.as_ref().unwrap().clone()).unwrap())
+    })
+}
