@@ -6,6 +6,7 @@ use deadpool::managed::{
     RecycleResult, Status, Timeouts,
 };
 use diesel::ConnectionError;
+use diesel::connection::{Instrumentation, InstrumentationEvent, get_default_instrumentation};
 use diesel_async::pooled_connection::{
     AsyncDieselConnectionManager, ManagerConfig, PoolError as DieselPoolError, PoolableConnection,
 };
@@ -18,6 +19,24 @@ use super::{DbConfig, connection_url};
 pub struct IdleVerifiedManager {
     inner: AsyncDieselConnectionManager<AsyncPgConnection>,
     verify_idle: Duration,
+}
+
+// A terminating PostgreSQL backend can report a query error before the driver
+// observes EOF. During that interval is_broken() can still return false.
+#[derive(Default)]
+struct QueryHealth {
+    failed: bool,
+}
+
+impl Instrumentation for QueryHealth {
+    fn on_connection_event(&mut self, event: InstrumentationEvent<'_>) {
+        if matches!(
+            event,
+            InstrumentationEvent::FinishQuery { error: Some(_), .. }
+        ) {
+            self.failed = true;
+        }
+    }
 }
 
 fn should_verify_recycled_connection(last_used: Duration, verify_idle: Duration) -> bool {
@@ -36,7 +55,11 @@ impl Manager for IdleVerifiedManager {
         if std::thread::panicking() || obj.is_broken() {
             return Err(RecycleError::message("Connection is broken"));
         }
-        if !should_verify_recycled_connection(metrics.last_used(), self.verify_idle) {
+        let failed = obj
+            .instrumentation()
+            .downcast_mut::<QueryHealth>()
+            .is_none_or(|health| std::mem::take(&mut health.failed));
+        if !failed && !should_verify_recycled_connection(metrics.last_used(), self.verify_idle) {
             return Ok(());
         }
         self.inner.recycle(obj, metrics).await
@@ -246,6 +269,10 @@ impl DieselPool {
             let url = url.to_owned();
             async move {
                 let mut conn = AsyncPgConnection::establish(&url).await?;
+                // Preserve custom instrumentation and always probe untracked connections.
+                if get_default_instrumentation().is_none() {
+                    conn.set_instrumentation(QueryHealth::default());
+                }
                 diesel::sql_query(format!("SET statement_timeout = {statement_timeout}"))
                     .execute(&mut conn)
                     .await
