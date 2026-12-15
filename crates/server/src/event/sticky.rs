@@ -15,7 +15,6 @@ use horme::RunQueryDsl;
 use crate::core::identifiers::*;
 use crate::core::state::Event;
 use crate::core::{Seqnum, UnixMillis};
-use crate::data::connect;
 use crate::data::schema::*;
 use crate::event::{PduEvent, STICKY_TTL_KEY};
 use crate::{AppResult, SnPduEvent};
@@ -71,52 +70,36 @@ async fn lock_sticky_stream(conn: &mut AsyncPgConnection) -> horme::Result<()> {
     Ok(())
 }
 
-async fn lock_sticky_stream_shared(conn: &mut AsyncPgConnection) -> horme::Result<()> {
-    diesel::sql_query("SELECT pg_advisory_xact_lock_shared($1)")
-        .bind::<diesel::sql_types::BigInt, _>(STICKY_STREAM_LOCK_ID)
-        .execute(conn)
-        .await?;
-    Ok(())
-}
-
 /// Read the global stream position after all earlier receipts, presence, typing, live publication,
 /// sticky, device-inbox, device/signing-key and this user's account-data writes commit or roll
 /// back.
 ///
 /// These streams allocate from `occur_sn_seq`. Taking their advisory locks in one
-/// transaction is essential: two separate snapshots could let the second one observe a
+/// statement is essential: two separate snapshots could let the second one observe a
 /// sequence number allocated by an uncommitted writer that started after the first lock
 /// was released, causing the returned sync token to skip that event permanently.
 pub async fn curr_sn_after_sync_writes(
     user_id: &UserId,
     device_id: &DeviceId,
 ) -> AppResult<Seqnum> {
-    let curr_sn =
-        connect()
-            .transaction::<_, crate::AppError, _>(async |conn| {
-                // Lock order: presence, typing, profiles, live/sticky, inbox, keys,
-                // account data, receipts. Receipt writers acquire summary locks before
-                // their publication lock, and no stream locks after it. Taking the
-                // receipt snapshot last avoids blocking unrelated inbox snapshots.
-                // Key publishers use a shared stream lock; the short exclusive
-                // key snapshot waits for every in-flight key allocation.
-                crate::data::user::lock_presence_stream_shared(conn).await?;
-                crate::data::room::typing::lock_typing_stream_shared(conn).await?;
-                crate::data::user::lock_profile_stream_shared(conn).await?;
-                lock_sticky_stream_shared(conn).await?;
-                crate::data::user::device::lock_inbox_stream(conn, user_id, device_id).await?;
-                crate::data::user::key::lock_key_change_snapshot(conn).await?;
-                crate::data::user::lock_account_data_snapshot(conn, user_id).await?;
-                crate::data::room::receipt::lock_receipt_snapshot(conn).await?;
-                Ok(diesel::dsl::sql::<diesel::sql_types::BigInt>(
-                    "SELECT last_value FROM occur_sn_seq",
-                )
-                .get_result::<Seqnum>(conn)
-                .await?)
-            })
-            .await?;
-
-    Ok(curr_sn)
+    // Lock order: presence, typing, profiles, live/sticky, inbox, keys,
+    // account data, receipts. Receipt writers acquire summary locks before
+    // their publication lock, and no stream locks after it. Taking the
+    // receipt snapshot last avoids blocking unrelated inbox snapshots.
+    // Key publishers use a shared stream lock; the short exclusive
+    // key snapshot waits for every in-flight key allocation.
+    let locks = [
+        crate::data::stream_lock::presence_shared(),
+        crate::data::stream_lock::typing_shared(),
+        crate::data::stream_lock::profile_shared(),
+        crate::data::stream_lock::StreamLock::SharedKey(STICKY_STREAM_LOCK_ID),
+        crate::data::stream_lock::inbox_batch_shared(),
+        crate::data::stream_lock::inbox_exclusive(user_id, device_id),
+        crate::data::stream_lock::key_change_snapshot(),
+        crate::data::stream_lock::account_data_snapshot(user_id),
+        crate::data::stream_lock::receipt_snapshot(),
+    ];
+    Ok(crate::data::stream_lock::locked_stream_sn(&locks).await?)
 }
 
 /// A sticky event that is still within its sticky window.

@@ -81,25 +81,16 @@ pub async fn curr_sn_after_presence_profile_and_inbox_writes(
     user_id: &UserId,
     device_id: &DeviceId,
 ) -> DataResult<Seqnum> {
-    connect()
-        .transaction::<_, DataError, _>(async |conn| {
-            super::presence::lock_presence_stream_shared(conn).await?;
-            crate::room::typing::lock_typing_stream_shared(conn).await?;
-            // Readers may run together, but an exclusive writer cannot publish a stream
-            // position until its profile row and change row have both committed.
-            lock_profile_stream_shared(conn).await?;
-            super::device::lock_inbox_stream(conn, user_id, device_id).await?;
-            super::key::lock_key_change_snapshot(conn).await?;
-            super::lock_account_data_snapshot(conn, user_id).await?;
-            Ok(
-                diesel::dsl::sql::<diesel::sql_types::BigInt>(
-                    "SELECT last_value FROM occur_sn_seq",
-                )
-                .get_result::<Seqnum>(conn)
-                .await?,
-            )
-        })
-        .await
+    let locks = [
+        crate::stream_lock::presence_shared(),
+        crate::stream_lock::typing_shared(),
+        crate::stream_lock::profile_shared(),
+        crate::stream_lock::inbox_batch_shared(),
+        crate::stream_lock::inbox_exclusive(user_id, device_id),
+        crate::stream_lock::key_change_snapshot(),
+        crate::stream_lock::account_data_snapshot(user_id),
+    ];
+    crate::stream_lock::locked_stream_sn(&locks).await
 }
 
 #[derive(Identifiable, Queryable, Debug, Clone)]
