@@ -1,6 +1,7 @@
 mod event;
 pub(super) mod membership;
 mod message;
+mod private_creation;
 mod receipt;
 mod relation;
 mod space;
@@ -967,6 +968,13 @@ pub(super) async fn create_room(
         _ => RoomPreset::PrivateChat, // Room visibility should not be custom
     });
 
+    let private = conf.private_room_creation;
+    let add_encryption = if private {
+        private_creation::validate(&body, conf.allow_encryption)?
+    } else {
+        false
+    };
+
     let (room_id, state_lock) = match version_rules.room_id_format {
         RoomIdFormatVersion::V1 => {
             create_create_event_legacy(sender_id, &body, &room_version, &version_rules).await?
@@ -1098,9 +1106,11 @@ pub(super) async fn create_room(
     timeline::build_and_append_pdu(
         PduBuilder {
             event_type: TimelineEventType::RoomHistoryVisibility,
-            content: to_raw_value(&RoomHistoryVisibilityEventContent::new(
-                HistoryVisibility::Shared,
-            ))
+            content: to_raw_value(&RoomHistoryVisibilityEventContent::new(if private {
+                HistoryVisibility::Joined
+            } else {
+                HistoryVisibility::Shared
+            }))
             .expect("event is valid, we just created it"),
             state_key: Some("".to_owned()),
             ..Default::default()
@@ -1164,9 +1174,30 @@ pub(super) async fn create_room(
         timeline::build_and_append_pdu(
             PduBuilder {
                 event_type: TimelineEventType::RoomGuestAccess,
-                content: to_raw_value(&RoomGuestAccessEventContent::new(GuestAccess::CanJoin))
-                    .expect("event is valid, we just created it"),
+                content: to_raw_value(&RoomGuestAccessEventContent::new(if private {
+                    GuestAccess::Forbidden
+                } else {
+                    GuestAccess::CanJoin
+                }))
+                .expect("event is valid, we just created it"),
                 state_key: Some("".to_owned()),
+                ..Default::default()
+            },
+            sender_id,
+            &room_id,
+            &room_version,
+            &state_lock,
+        )
+        .await?;
+    }
+
+    if add_encryption {
+        timeline::build_and_append_pdu(
+            PduBuilder {
+                event_type: TimelineEventType::RoomEncryption,
+                content: to_raw_value(&json!({"algorithm": "m.megolm.v1.aes-sha2"}))
+                    .expect("static encryption event"),
+                state_key: Some(String::new()),
                 ..Default::default()
             },
             sender_id,

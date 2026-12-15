@@ -426,6 +426,10 @@ pub struct ServerConfig {
     #[serde(default = "default_true")]
     pub allow_encryption: bool,
 
+    /// Require private, invite-only creation and initialize Megolm for new chat rooms.
+    #[serde(default)]
+    pub private_room_creation: bool,
+
     /// Allow standard users to create rooms. Appservices and admins are always
     /// allowed to create rooms
     #[serde(default = "default_true")]

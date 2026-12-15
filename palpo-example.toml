@@ -274,6 +274,11 @@
 #
 # allow_encryption =
 
+# Opt in to invite-only creation with no guest access or public history.
+# New chat rooms start with Megolm. Spaces do not get automatic encryption.
+# Requires allow_encryption. Existing rooms and later state changes are unchanged.
+# private_room_creation = false
+
 # Allow standard users to create rooms. Appservices and admins are always
 # allowed to create rooms
 #
