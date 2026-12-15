@@ -87,6 +87,30 @@ async fn one_connection_supports_nested_queries_and_concurrent_handles() {
 
 #[tokio::test]
 #[ignore = "requires a dedicated PALPO_TEST_DATABASE_URL"]
+async fn query_failure_requires_verification_on_immediate_reuse() {
+    use diesel_async::{AsyncConnection, SimpleAsyncConnection};
+
+    let pool = postgres_pool();
+    let mut conn = pool.checkout().await.unwrap();
+    let health = |conn: &mut AsyncPgConnection| {
+        conn.instrumentation()
+            .downcast_ref::<super::QueryHealth>()
+            .unwrap()
+            .failed
+    };
+    assert!(!health(&mut conn));
+    // A recoverable error keeps the same backend alive and avoids racing EOF.
+    assert!(conn.batch_execute("SELECT 1 / 0").await.is_err());
+    conn.batch_execute("SELECT 1").await.unwrap();
+    assert!(health(&mut conn));
+    drop(conn);
+
+    let mut conn = pool.checkout().await.unwrap();
+    assert!(!health(&mut conn));
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated PALPO_TEST_DATABASE_URL"]
 async fn failed_and_cancelled_queries_return_their_leases() {
     let pool = postgres_pool();
     let error = diesel::sql_query("SELECT * FROM pg_catalog.horme_missing_table")

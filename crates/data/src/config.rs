@@ -18,8 +18,8 @@ pub struct DbConfig {
     /// PostgreSQL statement timeout in milliseconds.
     pub statement_timeout: u64,
     /// Idle duration in milliseconds before a recycled connection runs a `SELECT 1`
-    /// health probe. Connections reused within this window skip the probe (still
-    /// checking `is_broken()`). Set to `0` to verify every checkout.
+    /// health probe. Recently used connections skip the probe only when query
+    /// tracking reports no failures. Set to `0` to verify every checkout.
     pub recycle_verify_idle_ms: u64,
     /// Require TLS for both pools.
     pub enforce_tls: bool,
