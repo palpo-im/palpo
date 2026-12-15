@@ -278,5 +278,5 @@ async fn run() {
         serde_json::from_value(json!({"room":{"timeline":{"unread_thread_notifications":true}}}))
             .unwrap(),
     ));
-    sync_needed(&sender, &room, &mut args).await;
+    sync_quiet(&sender, &room, &mut args).await;
 }

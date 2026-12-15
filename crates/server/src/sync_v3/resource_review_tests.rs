@@ -208,7 +208,7 @@ async fn filtered_batch() {
     assert_eq!(
         spy.snapshot()
             .iter()
-            .filter(|q| q.contains("DISTINCT ON"))
+            .filter(|q| q.contains("CROSS JOIN LATERAL"))
             .count(),
         2
     );
@@ -251,7 +251,7 @@ async fn filtered_batch() {
     );
     let frame_batches = queries
         .iter()
-        .filter(|q| q.contains("DISTINCT ON") && q.contains("live_published_frame_id"))
+        .filter(|q| q.contains("CROSS JOIN LATERAL") && q.contains("live_published_frame_id"))
         .count();
     assert_eq!(
         frame_batches, 2,
@@ -534,6 +534,29 @@ async fn notification_queries() {
     let thread_args: SyncEventsReqArgs =
         serde_json::from_value(json!({"since":since,"filter":thread_filter.to_string()})).unwrap();
     spy.reset();
+    // Without a notification cursor advance, unchanged rooms are skipped even with
+    // unread_thread_notifications enabled.
+    let quiet_threads = sync_events(&sender, "D".into(), &thread_args)
+        .await
+        .unwrap();
+    assert!(quiet_threads.rooms.join.is_empty());
+    assert!(
+        !spy.snapshot()
+            .iter()
+            .any(|q| q.contains("event_push_summaries"))
+    );
+
+    // Advancing the notification cursor (as push-action writes do) causes the room to
+    // be loaded with its thread notification counts.
+    crate::data::db()
+        .transaction::<_, crate::AppError, _>(async |conn| {
+            crate::data::room::receipt::publish_notification_change_with_conn(conn, &sender, &room)
+                .await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    spy.reset();
     let threads = sync_events(&sender, "D".into(), &thread_args)
         .await
         .unwrap();
@@ -546,8 +569,7 @@ async fn notification_queries() {
         body.unread_thread_notifications[&root].highlight_count,
         Some(1)
     );
-    assert!(body.unread_notifications.notification_count.is_none());
-    assert!(body.unread_count.is_none());
+    assert!(body.unread_notifications.notification_count.is_some());
     assert_eq!(
         spy.snapshot()
             .iter()
@@ -578,18 +600,26 @@ async fn notification_queries() {
     assert_eq!(body.unread_notifications.highlight_count, Some(2));
     assert_eq!(body.unread_count, Some(12));
     assert!(body.unread_thread_notifications.is_empty());
-    // Required summary failures propagate; omitted summaries need no table access.
+    // The original cursor still owes counts even with a filtered timeline.
+    // Only an acknowledged, quiet request can omit the summary query.
+    let quiet_args: SyncEventsReqArgs = serde_json::from_value(json!({
+        "since": visible.next_batch, "filter": filter.to_string()
+    }))
+    .unwrap();
+    data::next_sn().await.unwrap();
     diesel::sql_query("ALTER TABLE event_push_summaries RENAME TO review_missing_push_summaries")
         .execute(&mut data::db())
         .await
         .unwrap();
     let failed = sync_events(&sender, "D".into(), &visible_args).await;
-    let still_omitted = sync_events(&sender, "D".into(), &args).await;
+    let filtered_failure = sync_events(&sender, "D".into(), &args).await;
+    let still_omitted = sync_events(&sender, "D".into(), &quiet_args).await;
     diesel::sql_query("ALTER TABLE review_missing_push_summaries RENAME TO event_push_summaries")
         .execute(&mut data::db())
         .await
         .unwrap();
     assert!(failed.is_err());
+    assert!(filtered_failure.is_err());
     assert!(still_omitted.unwrap().rooms.join.is_empty());
     let recovered = sync_events(&sender, "D".into(), &visible_args)
         .await

@@ -1,0 +1,3 @@
+DROP TRIGGER palpo_sync_wakeup_delete ON event_receipts_notification_cursors;
+DROP TRIGGER palpo_sync_wakeup_update ON event_receipts_notification_cursors;
+DROP TRIGGER palpo_sync_wakeup_insert ON event_receipts_notification_cursors;

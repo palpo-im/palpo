@@ -64,42 +64,88 @@ async fn captured_sync_frames(
     rooms: &[OwnedRoomId],
     until: Seqnum,
 ) -> AppResult<HashMap<OwnedRoomId, RoomPublication>> {
-    use diesel::prelude::*;
+    use diesel::sql_types::{Array, BigInt, Text};
     use horme::RunQueryDsl;
 
-    use crate::data::schema::{event_points, events};
+    #[derive(diesel::QueryableByName)]
+    struct Row {
+        #[diesel(sql_type = Text)]
+        room_id: OwnedRoomId,
+        #[diesel(sql_type = BigInt)]
+        frame_id: i64,
+        #[diesel(sql_type = BigInt)]
+        sn: Seqnum,
+    }
+
     let mut frames = HashMap::new();
     for chunk in rooms.chunks(256) {
-        let rows = event_points::table
-            .inner_join(
-                events::table.on(events::id
-                    .eq(event_points::event_id)
-                    .and(events::room_id.eq(event_points::room_id))),
-            )
-            .filter(event_points::room_id.eq_any(chunk))
-            .filter(event_points::live_published_frame_id.is_not_null())
-            .filter(events::is_outlier.eq(false))
-            .filter(events::soft_failed.eq(false))
-            .filter(events::is_rejected.eq(false))
-            .filter(events::stream_ordering.ge(0))
-            .filter(event_points::live_published_sn.le(until))
-            .distinct_on(event_points::room_id)
-            .order_by((
-                event_points::room_id.asc(),
-                event_points::live_published_sn.desc(),
-            ))
-            .select((
-                event_points::room_id,
-                event_points::live_published_frame_id,
-                event_points::live_published_sn,
-            ))
-            .load::<(OwnedRoomId, Option<i64>, Option<Seqnum>)>(&mut data::db())
-            .await?;
-        frames.extend(rows.into_iter().filter_map(|(room, frame, sn)| {
-            frame
-                .zip(sn)
-                .map(|(frame_id, sn)| (room, RoomPublication { frame_id, sn }))
-        }));
+        let mut unique: Vec<&str> = chunk.iter().map(|r| r.as_str()).collect();
+        unique.sort_unstable();
+        unique.dedup();
+        // Fast branch reads only the newest publication per room via
+        // `(room_id, live_published_sn DESC)`. The UNION ALL fallback runs only
+        // when that newest publication was an outlier, soft-failed, rejected,
+        // or had negative stream_ordering.
+        let rows = diesel::sql_query(
+            "SELECT r.room_id, p.frame_id, p.sn
+             FROM unnest($1::text[]) AS r(room_id)
+             CROSS JOIN LATERAL (
+                 (
+                     SELECT candidate.frame_id, candidate.sn
+                     FROM (
+                         SELECT ep.live_published_frame_id AS frame_id,
+                                ep.live_published_sn AS sn,
+                                e.is_outlier,
+                                e.soft_failed,
+                                e.is_rejected,
+                                e.stream_ordering
+                         FROM event_points ep
+                         INNER JOIN events e
+                           ON e.id = ep.event_id AND e.room_id = ep.room_id
+                         WHERE ep.room_id = r.room_id
+                           AND ep.live_published_frame_id IS NOT NULL
+                           AND ep.live_published_sn <= $2
+                         ORDER BY ep.live_published_sn DESC
+                         LIMIT 1
+                     ) AS candidate
+                     WHERE NOT candidate.is_outlier
+                       AND NOT candidate.soft_failed
+                       AND NOT candidate.is_rejected
+                       AND candidate.stream_ordering >= 0
+                 )
+                 UNION ALL
+                 (
+                     SELECT ep.live_published_frame_id AS frame_id,
+                            ep.live_published_sn AS sn
+                     FROM event_points ep
+                     INNER JOIN events e
+                       ON e.id = ep.event_id AND e.room_id = ep.room_id
+                     WHERE ep.room_id = r.room_id
+                       AND ep.live_published_frame_id IS NOT NULL
+                       AND ep.live_published_sn <= $2
+                       AND NOT e.is_outlier
+                       AND NOT e.soft_failed
+                       AND NOT e.is_rejected
+                       AND e.stream_ordering >= 0
+                     ORDER BY ep.live_published_sn DESC
+                     LIMIT 1
+                 )
+                 LIMIT 1
+             ) AS p",
+        )
+        .bind::<Array<Text>, _>(&unique)
+        .bind::<BigInt, _>(until)
+        .load::<Row>(&mut data::db())
+        .await?;
+        for row in rows {
+            frames.insert(
+                row.room_id,
+                RoomPublication {
+                    frame_id: row.frame_id,
+                    sn: row.sn,
+                },
+            );
+        }
     }
     Ok(frames)
 }
@@ -332,7 +378,7 @@ pub async fn sync_events(
     } else {
         None
     };
-    let can_skip = incremental && !filter.room.timeline.unread_thread_notifications;
+    let can_skip = incremental;
     let auxiliary_rooms = if can_skip {
         changed_auxiliary_rooms(
             sender_id,
@@ -920,7 +966,9 @@ async fn load_joined_room_with_frames(
         BatchToken::new_live(join_sn)
     };
 
-    let send_notification_counts = !timeline.events.is_empty()
+    let send_notification_counts = initial_sync
+        || full_state
+        || !timeline.events.is_empty()
         || if let Some(read) = frames.and_then(|frame| frame.last_read) {
             read >= since_tk.event_sn()
         } else {

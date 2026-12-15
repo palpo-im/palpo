@@ -11,13 +11,14 @@ use serde_json::{Value, json};
 use super::*;
 use crate::core::UnixMillis;
 
-const EXPECTED_TRIGGER_TABLES: [&str; 14] = [
+const EXPECTED_TRIGGER_TABLES: [&str; 15] = [
     "device_inboxes",
     "e2e_fallback_keys",
     "e2e_key_change_history",
     "e2e_one_time_keys",
     "event_points",
     "event_receipts",
+    "event_receipts_notification_cursors",
     "event_stickies",
     "room_invite_admissions",
     "room_typings",
@@ -78,8 +79,8 @@ async fn run_review() {
         )
         .unwrap();
 
-    // 2. Verify palpo_sync_wakeup_notify triggers exist on all 14 watched tables and round-trip
-    //    cleanly across down.sql -> up.sql.
+    // 2. Verify changed-row triggers exist on all 15 watched tables and round-trip cleanly across
+    //    down.sql -> up.sql.
     #[derive(diesel::QueryableByName)]
     struct TriggerTableRow {
         #[diesel(sql_type = diesel::sql_types::Text)]
@@ -110,11 +111,20 @@ async fn run_review() {
         .collect();
     assert_eq!(query_triggers().await, expected_tables);
 
-    let down_sql = include_str!(
-        "../../../data/migrations/2026-12-08-000004_sync_wakeup_changed_rows/down.sql"
+    let down_sql = concat!(
+        include_str!(
+            "../../../data/migrations/2026-12-14-000000_notify_notification_cursors/down.sql"
+        ),
+        include_str!(
+            "../../../data/migrations/2026-12-08-000004_sync_wakeup_changed_rows/down.sql"
+        ),
     );
-    let up_sql =
-        include_str!("../../../data/migrations/2026-12-08-000004_sync_wakeup_changed_rows/up.sql");
+    let up_sql = concat!(
+        include_str!("../../../data/migrations/2026-12-08-000004_sync_wakeup_changed_rows/up.sql"),
+        include_str!(
+            "../../../data/migrations/2026-12-14-000000_notify_notification_cursors/up.sql"
+        ),
+    );
     crate::data::checkout()
         .await
         .unwrap()
@@ -123,7 +133,7 @@ async fn run_review() {
         .unwrap();
     assert!(
         query_triggers().await.is_empty(),
-        "down.sql must remove all palpo_sync_wakeup_notify triggers"
+        "down.sql must remove all changed-row triggers"
     );
     crate::data::checkout()
         .await
@@ -148,6 +158,7 @@ async fn run_review() {
         .unwrap()
         .batch_execute(
             "BEGIN; UPDATE room_typings SET timeout_at = 0 WHERE false;
+         UPDATE event_receipts_notification_cursors SET sn = 0 WHERE false;
          SELECT pg_notify('palpo_sync_wakeup', 'empty-update-marker'); COMMIT;",
         )
         .await
