@@ -2320,7 +2320,7 @@ async fn create_or_get_user(
         created_at: UnixMillis::now(),
     };
 
-    connect()
+    let user = connect()
         .transaction::<_, AppError, _>(async move |conn| {
             // Serialize the exact identity, including case-sensitive subject bytes.
             // The unique constraint remains the final cross-instance fence.
@@ -2415,7 +2415,9 @@ async fn create_or_get_user(
             tracing::info!("Successfully initialized Matrix user: {}", user_id);
             Ok(user)
         })
-        .await
+        .await?;
+    crate::data::user::invalidate_user(&user.id);
+    Ok(user)
 }
 
 /// **Matrix Device and Access Token Creation**
@@ -2457,6 +2459,8 @@ async fn create_access_token_for_user(user: &DbUser, device_id: &str) -> AppResu
         .await
         .map_err(|e| MatrixError::unknown(format!("Failed to create/update device: {}", e)))?;
 
+    crate::data::user::advance_auth_generation();
+
     // Generate cryptographically secure access token
     let access_token = generate_random_string(64);
 
@@ -2478,6 +2482,7 @@ async fn create_access_token_for_user(user: &DbUser, device_id: &str) -> AppResu
         .await
         .map_err(|e| MatrixError::unknown(format!("Failed to create access token: {}", e)))?;
 
+    crate::data::user::advance_auth_generation();
     Ok(access_token)
 }
 

@@ -1,4 +1,5 @@
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use diesel::prelude::*;
 use horme::{OptionalExtension as _, RunQueryDsl};
@@ -8,6 +9,16 @@ use crate::DataResult;
 use crate::core::appservice::Registration;
 use crate::core::serde::JsonValue;
 use crate::schema::*;
+
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+pub fn registration_generation() -> u64 {
+    AtomicU64::load(&GENERATION, Ordering::Acquire)
+}
+
+pub fn invalidate_registrations() {
+    GENERATION.fetch_add(1, Ordering::AcqRel);
+}
 
 #[derive(Identifiable, Queryable, Insertable, Serialize, Deserialize, Clone)]
 #[diesel(table_name = appservice_registrations)]
@@ -161,6 +172,7 @@ pub async fn insert_registration(registration: &DbRegistration) -> DataResult<()
         .values(&to_store)
         .execute(&mut crate::db())
         .await?;
+    invalidate_registrations();
     Ok(())
 }
 
@@ -169,6 +181,7 @@ pub async fn delete_registration(id: &str) -> DataResult<()> {
     diesel::delete(appservice_registrations::table.find(id))
         .execute(&mut crate::db())
         .await?;
+    invalidate_registrations();
     Ok(())
 }
 
@@ -178,6 +191,9 @@ pub async fn set_disabled(id: &str, disabled: bool) -> DataResult<bool> {
         .set(appservice_registrations::disabled.eq(disabled))
         .execute(&mut crate::db())
         .await?;
+    if affected > 0 {
+        invalidate_registrations();
+    }
     Ok(affected > 0)
 }
 
@@ -197,31 +213,36 @@ pub async fn update_url_if_unchanged(
     url: &str,
 ) -> DataResult<UpdateUrlResult> {
     let mut conn = crate::db();
-    conn.transaction::<_, crate::DataError, _>(async |conn| {
-        let existing = appservice_registrations::table
-            .find(id)
-            .select(appservice_registrations::url)
-            .for_update()
-            .first::<Option<String>>(conn)
-            .await
-            .optional()?;
-        let Some(current_url) = existing else {
-            return Ok(UpdateUrlResult::NotFound);
-        };
-        if current_url.as_deref() != expected_url {
-            return Ok(UpdateUrlResult::Mismatch);
-        }
-        diesel::update(
-            appservice_registrations::table
+    let result = conn
+        .transaction::<_, crate::DataError, _>(async |conn| {
+            let existing = appservice_registrations::table
                 .find(id)
-                .filter(appservice_registrations::url.is_not_distinct_from(expected_url)),
-        )
-        .set(appservice_registrations::url.eq(url))
-        .execute(conn)
+                .select(appservice_registrations::url)
+                .for_update()
+                .first::<Option<String>>(conn)
+                .await
+                .optional()?;
+            let Some(current_url) = existing else {
+                return Ok(UpdateUrlResult::NotFound);
+            };
+            if current_url.as_deref() != expected_url {
+                return Ok(UpdateUrlResult::Mismatch);
+            }
+            diesel::update(
+                appservice_registrations::table
+                    .find(id)
+                    .filter(appservice_registrations::url.is_not_distinct_from(expected_url)),
+            )
+            .set(appservice_registrations::url.eq(url))
+            .execute(conn)
+            .await?;
+            Ok(UpdateUrlResult::Updated)
+        })
         .await?;
-        Ok(UpdateUrlResult::Updated)
-    })
-    .await
+    if result == UpdateUrlResult::Updated {
+        invalidate_registrations();
+    }
+    Ok(result)
 }
 
 /// Load every registration, including administratively disabled ones.

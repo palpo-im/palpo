@@ -350,6 +350,7 @@ pub(crate) async fn prepare_appservices(
             ))
             .execute(&mut conn)
             .await?;
+        crate::data::appservice::invalidate_registrations();
         if !diesel_exists!(users::table.filter(users::id.eq(&user_id)), &mut conn)? {
             diesel::insert_into(users::table)
                 .values(NewDbUser {

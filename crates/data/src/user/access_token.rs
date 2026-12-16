@@ -120,6 +120,15 @@ static CACHE: LazyLock<Mutex<LruCache<String, CachedAuth>>> =
 /// by that lookup re-populating a now-stale entry.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
+pub fn auth_generation() -> u64 {
+    AtomicU64::load(&GENERATION, Ordering::Acquire)
+}
+
+/// Fence delegated identity and local-token miss observations on other workers.
+pub fn advance_auth_generation() {
+    GENERATION.fetch_add(1, Ordering::AcqRel);
+}
+
 fn cache_get(token: &str, ttl: Duration) -> Option<TokenAuth> {
     let mut cache = CACHE.lock().ok()?;
     let fresh = match cache.get_mut(token) {
@@ -172,7 +181,7 @@ fn cache_put(token: &str, auth: TokenAuth, generation: u64) {
 /// locked / suspended user can never keep authenticating from the cache.
 pub fn invalidate_user(user_id: &UserId) {
     if let Ok(mut cache) = CACHE.lock() {
-        GENERATION.fetch_add(1, Ordering::AcqRel);
+        advance_auth_generation();
         let stale: Vec<String> = cache
             .iter()
             .filter(|(_, v)| v.auth.user.id.as_str() == user_id.as_str())

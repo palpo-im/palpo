@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use regex_automata::meta::Regex as MetaRegex;
 use subtle::ConstantTimeEq;
+use tokio::sync::RwLock;
 
 use crate::core::appservice::{Namespace, Registration};
 use crate::core::identifiers::*;
@@ -295,7 +297,31 @@ pub async fn is_exclusive_room_id(room_id: &RoomId) -> AppResult<bool> {
     Ok(false)
 }
 
-pub async fn all() -> AppResult<BTreeMap<String, RegistrationInfo>> {
+type Registrations = Arc<BTreeMap<String, RegistrationInfo>>;
+static REGISTRATIONS: RwLock<Option<(u64, Registrations)>> = RwLock::const_new(None);
+
+pub async fn all() -> AppResult<Registrations> {
+    if !crate::watcher::auth_cache_ready() {
+        return load_registrations().await;
+    }
+    if let Some((stored, entries)) = &*REGISTRATIONS.read().await
+        && *stored == data::appservice::registration_generation()
+    {
+        return Ok(entries.clone());
+    }
+    let mut cache = REGISTRATIONS.write().await;
+    let generation = data::appservice::registration_generation();
+    if let Some((stored, entries)) = &*cache
+        && *stored == generation
+    {
+        return Ok(entries.clone());
+    }
+    let entries = load_registrations().await?;
+    *cache = Some((generation, entries.clone()));
+    Ok(entries)
+}
+
+async fn load_registrations() -> AppResult<Registrations> {
     let registrations = data::appservice::enabled_registrations().await?;
     Ok(registrations
         .into_iter()
@@ -309,7 +335,8 @@ pub async fn all() -> AppResult<BTreeMap<String, RegistrationInfo>> {
             };
             Some((info.registration.id.clone(), info))
         })
-        .collect())
+        .collect::<BTreeMap<_, _>>()
+        .into())
 }
 
 /// Sends a request to an appservice

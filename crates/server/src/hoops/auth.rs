@@ -1,9 +1,11 @@
 use std::collections::BTreeMap;
 use std::iter::FromIterator;
-use std::time::Duration;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use diesel::prelude::*;
 use horme::{OptionalExtension as _, RunQueryDsl};
+use lru_cache::LruCache;
 use salvo::http::headers::HeaderMapExt;
 use salvo::http::headers::authorization::Authorization;
 use salvo::prelude::*;
@@ -173,15 +175,28 @@ async fn auth_by_access_token_for(
 ) -> AppResult<()> {
     let token = aa.require_access_token()?;
 
+    if let Some(da) = config::get().enabled_delegated_auth() {
+        #[cfg(feature = "unstable-msc4363")]
+        let use_cache = !matches!(policy, AccessTokenPolicy::ServerAdministration)
+            || (da.admin_max_age.is_none() && da.admin_acr_values.is_none());
+        #[cfg(not(feature = "unstable-msc4363"))]
+        let use_cache = true;
+        let ttl = Duration::from_secs(da.introspection_cache_ttl.min(5));
+        let lookup = if use_cache && !ttl.is_zero() && crate::watcher::auth_cache_ready() {
+            Some(IdentityLookup::new(token, ttl))
+        } else {
+            None
+        };
+        let cached = lookup.as_ref().and_then(IdentityLookup::get);
+        // Only a previous successful local miss and delegated lookup can skip
+        // the local schemes. Recheck after any credential or account change.
+        if cached.is_none() && auth_by_local_token(token, &aa, depot).await? {
+            return Ok(());
+        }
+        return auth_by_delegated_token(token, policy, depot, use_cache, lookup, cached).await;
+    }
     if auth_by_local_token(token, &aa, depot).await? {
         return Ok(());
-    }
-
-    // Delegated auth coexists with local tokens. Only fall back to external
-    // introspection after the token misses Palpo's local access/appservice
-    // stores, preserving existing password sessions when OIDC is enabled.
-    if config::get().enabled_delegated_auth().is_some() {
-        return auth_by_delegated_token(token, policy, depot).await;
     }
 
     Err(MatrixError::unknown_token("unknown access token", true).into())
@@ -259,19 +274,70 @@ async fn auth_by_local_token(token: &str, aa: &AuthArgs, depot: &mut Depot) -> A
     }
 }
 
+struct CachedIdentity {
+    user: DbUser,
+    device: DbUserDevice,
+    generation: (u64, u64),
+    at: Instant,
+}
+
+static IDENTITIES: LazyLock<Mutex<LruCache<[u8; 32], Arc<CachedIdentity>>>> =
+    LazyLock::new(|| Mutex::new(LruCache::new(100_000)));
+
+struct IdentityLookup {
+    key: [u8; 32],
+    generation: (u64, u64),
+    ttl: Duration,
+}
+
+impl IdentityLookup {
+    fn new(token: &str, ttl: Duration) -> Self {
+        Self {
+            key: super::introspection::token_cache_key(token),
+            generation: Self::generation(),
+            ttl,
+        }
+    }
+
+    fn generation() -> (u64, u64) {
+        (
+            crate::data::user::auth_generation(),
+            crate::data::appservice::registration_generation(),
+        )
+    }
+
+    fn fresh(&self, hit: &CachedIdentity) -> bool {
+        hit.generation == Self::generation() && hit.at.elapsed() < self.ttl
+    }
+
+    fn get(&self) -> Option<Arc<CachedIdentity>> {
+        let mut cache = IDENTITIES.lock().unwrap();
+        let hit = cache.get_mut(&self.key)?;
+        self.fresh(hit).then(|| hit.clone())
+    }
+
+    fn store(self, user: DbUser, device: DbUserDevice) {
+        IDENTITIES.lock().unwrap().insert(
+            self.key,
+            Arc::new(CachedIdentity {
+                user,
+                device,
+                generation: self.generation,
+                at: Instant::now(),
+            }),
+        );
+    }
+}
+
 /// Validate a token via the external authorization server's introspection endpoint.
 async fn auth_by_delegated_token(
     token: &str,
     policy: AccessTokenPolicy,
     depot: &mut Depot,
+    use_cache: bool,
+    lookup: Option<IdentityLookup>,
+    cached: Option<Arc<CachedIdentity>>,
 ) -> AppResult<()> {
-    #[cfg(feature = "unstable-msc4363")]
-    let use_cache = !matches!(policy, AccessTokenPolicy::ServerAdministration)
-        || !config::get()
-            .enabled_delegated_auth()
-            .is_some_and(|da| da.admin_max_age.is_some() || da.admin_acr_values.is_some());
-    #[cfg(not(feature = "unstable-msc4363"))]
-    let use_cache = true;
     let result = super::introspection::introspect_token_with_cache(token, use_cache).await?;
 
     if !result.active {
@@ -305,21 +371,39 @@ async fn auth_by_delegated_token(
     let user_id = UserId::parse_with_server_name(username, &conf.server_name)
         .map_err(|_| MatrixError::unknown_token("Invalid username in token", true))?;
 
-    // User should already be provisioned by the auth service via MAS admin endpoints
-    let mut user = users::table
-        .find(&user_id)
-        .first::<DbUser>(&mut crate::data::db())
-        .await
-        .map_err(|_| MatrixError::unknown_token("User not found (not yet provisioned?)", true))?;
-    crate::user::ensure_account_usable(&user)?;
-
     let device_id: OwnedDeviceId = device_id_str.into();
-    let user_device = user_devices::table
-        .filter(user_devices::user_id.eq(&user_id))
-        .filter(user_devices::device_id.eq(&device_id))
-        .first::<DbUserDevice>(&mut crate::data::db())
-        .await
-        .map_err(|_| MatrixError::unknown_token("Device not found (not yet provisioned?)", true))?;
+    let (mut user, user_device) = if let Some(identity) = cached
+        && lookup.as_ref().is_some_and(|key| key.fresh(&identity))
+        && identity.user.id == user_id
+        && identity.device.device_id == device_id
+    {
+        crate::user::ensure_account_usable(&identity.user)?;
+        (identity.user.clone(), identity.device.clone())
+    } else {
+        // User should already be provisioned by the auth service via MAS admin endpoints
+        let user = users::table
+            .find(&user_id)
+            .first::<DbUser>(&mut crate::data::db())
+            .await
+            .map_err(|_| {
+                MatrixError::unknown_token("User not found (not yet provisioned?)", true)
+            })?;
+        crate::user::ensure_account_usable(&user)?;
+
+        let user_device = user_devices::table
+            .filter(user_devices::user_id.eq(&user_id))
+            .filter(user_devices::device_id.eq(&device_id))
+            .first::<DbUserDevice>(&mut crate::data::db())
+            .await
+            .map_err(|_| {
+                MatrixError::unknown_token("Device not found (not yet provisioned?)", true)
+            })?;
+
+        if let Some(lookup) = lookup {
+            lookup.store(user.clone(), user_device.clone());
+        }
+        (user, user_device)
+    };
 
     // Challenge only a verified, provisioned identity, before changing account state.
     #[cfg(feature = "unstable-msc4363")]
@@ -373,7 +457,7 @@ async fn get_or_create_appservice_user(user_id: &UserId, appservice_id: &str) ->
         created_at: UnixMillis::now(),
     };
 
-    connect()
+    let user = connect()
         .transaction::<_, AppError, _>(async |conn| {
             // The upsert locks the user row until this transaction commits. Concurrent
             // first requests for the same virtual user therefore serialize before the
@@ -409,7 +493,9 @@ async fn get_or_create_appservice_user(user_id: &UserId, appservice_id: &str) ->
 
             Ok(user)
         })
-        .await
+        .await?;
+    crate::data::user::invalidate_user(user_id);
+    Ok(user)
 }
 
 /// Resolve an asserted device without provisioning or creating any device.
@@ -637,6 +723,18 @@ mod tests {
         // Reproduce a running server whose file registration list was initialized
         // before an administrator installs an application service.
         assert!(crate::appservices().await.is_empty());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !crate::watcher::auth_cache_ready() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let empty = crate::appservice::all().await.unwrap();
+        assert!(std::sync::Arc::ptr_eq(
+            &empty,
+            &crate::appservice::all().await.unwrap()
+        ));
         let token = "unprefixed_base64url-fixture-token_123";
         assert_unknown_token(authenticate_fixture(token, None).await);
         let registration: Registration = serde_json::from_value(serde_json::json!({
@@ -648,6 +746,23 @@ mod tests {
         crate::appservice::register_appservice(registration.clone())
             .await
             .unwrap();
+        assert!(
+            crate::appservice::all()
+                .await
+                .unwrap()
+                .contains_key(&registration.id)
+        );
+        let url = "https://bridge.example/new";
+        crate::appservice::update_appservice_url(&registration.id, None, url)
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::appservice::all().await.unwrap()[&registration.id]
+                .registration
+                .url
+                .as_deref(),
+            Some(url)
+        );
         let stored = crate::appservice::get_registration(&registration.id)
             .await
             .unwrap()

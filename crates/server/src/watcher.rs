@@ -101,6 +101,12 @@ pub(crate) fn is_listener_healthy() -> bool {
     LISTENER_HEALTHY.load(Ordering::Acquire)
 }
 
+/// Process-local auth caches are usable only while remote invalidations arrive.
+pub(crate) fn auth_cache_ready() -> bool {
+    ensure_listener_started();
+    is_listener_healthy()
+}
+
 fn subscribe_wakeup() -> tokio::sync::watch::Receiver<WakeupState> {
     let mut rx = WAKEUP_TX.subscribe();
     rx.borrow_and_update();
@@ -252,7 +258,7 @@ where
 }
 
 async fn run_wakeup_listener(db_url: String) {
-    let listen_sql = format!("LISTEN {SYNC_WAKEUP_CHANNEL}");
+    let listen_sql = format!("LISTEN {SYNC_WAKEUP_CHANNEL}; LISTEN palpo_auth_change");
     let mut backoff = Duration::from_millis(200);
 
     while !crate::SHUTDOWN.load(Ordering::Acquire) {
@@ -263,11 +269,27 @@ async fn run_wakeup_listener(db_url: String) {
                     tracing::warn!(%error, "failed to LISTEN on PostgreSQL sync wakeup channel");
                 } else {
                     backoff = Duration::from_millis(200);
+                    crate::data::appservice::invalidate_registrations();
+                    crate::data::user::advance_auth_generation();
                     LISTENER_HEALTHY.store(true, Ordering::Release);
                     // Catch up any commits that landed before LISTEN became active.
                     notify_local_wakeup();
 
-                    let stream = std::pin::pin!(conn.notifications_stream());
+                    let notifications = conn.notifications_stream().filter_map(|item| {
+                        let item = match item {
+                            Ok(n) if n.channel == "palpo_auth_change" => {
+                                if n.payload == "appservice_registrations" {
+                                    crate::data::appservice::invalidate_registrations();
+                                } else {
+                                    crate::data::user::advance_auth_generation();
+                                }
+                                None
+                            }
+                            item => Some(item),
+                        };
+                        std::future::ready(item)
+                    });
+                    let stream = std::pin::pin!(notifications);
                     let exit = drive_wakeup_stream(
                         stream,
                         WAKEUP_COALESCE_WINDOW,
