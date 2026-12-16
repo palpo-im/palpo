@@ -44,6 +44,7 @@ mod presence;
 mod profiles;
 #[cfg(test)]
 mod resource_review_tests;
+mod state_batch;
 #[cfg(feature = "unstable-msc4480")]
 mod sticky;
 #[cfg(test)]
@@ -62,7 +63,7 @@ async fn compute_active_rooms<'a>(
     all_joined_rooms: &[&'a RoomId],
     all_rooms: &[&'a RoomId],
     dm_rooms: &HashSet<OwnedRoomId>,
-) -> Vec<&'a RoomId> {
+) -> AppResult<Vec<&'a RoomId>> {
     let mut active_rooms: Vec<&'a RoomId> = match list.filters.as_ref().and_then(|f| f.is_invite) {
         Some(true) => all_invited_rooms.to_vec(),
         Some(false) => all_joined_rooms.to_vec(),
@@ -96,16 +97,11 @@ async fn compute_active_rooms<'a>(
 
     // Apply is_encrypted filter
     if let Some(want_encrypted) = list.filters.as_ref().and_then(|f| f.is_encrypted) {
-        let mut retained: Vec<&'a RoomId> = Vec::with_capacity(active_rooms.len());
-        for r in active_rooms {
-            if room::is_encrypted(r).await == want_encrypted {
-                retained.push(r);
-            }
-        }
-        active_rooms = retained;
+        let encrypted = state_batch::encrypted_rooms(&active_rooms).await?;
+        active_rooms.retain(|room| encrypted.contains(*room) == want_encrypted);
     }
 
-    active_rooms
+    Ok(active_rooms)
 }
 
 /// The idle path can fall through to process_lists. Share one lazy snapshot
@@ -121,7 +117,11 @@ struct ListActivity<'a> {
 }
 
 impl<'a> ListActivity<'a> {
-    async fn candidates(&self, list: &ReqList, dm_rooms: &HashSet<OwnedRoomId>) -> Vec<&'a RoomId> {
+    async fn candidates(
+        &self,
+        list: &ReqList,
+        dm_rooms: &HashSet<OwnedRoomId>,
+    ) -> AppResult<Vec<&'a RoomId>> {
         compute_active_rooms(list, self.invited, self.joined, self.all, dm_rooms).await
     }
 
@@ -1367,7 +1367,7 @@ async fn sync_events_at_position(
         #[cfg(feature = "unstable-msc4262")]
         let mut room_subset = BTreeSet::new();
         for (list_id, list) in &req_body.lists {
-            let mut active_rooms = activity.candidates(list, &dm_rooms).await;
+            let mut active_rooms = activity.candidates(list, &dm_rooms).await?;
             activity.sort(&mut active_rooms).await?;
             let mut selected = BTreeSet::new();
             let mut window = ListWindow::new();
@@ -1860,7 +1860,7 @@ async fn process_lists(
     // room that has just entered a list.
     let mut selected: BTreeMap<String, BTreeSet<OwnedRoomId>> = BTreeMap::new();
     for (list_id, list) in &req_body.lists {
-        let mut sorted_rooms = activity.candidates(list, dm_rooms).await;
+        let mut sorted_rooms = activity.candidates(list, dm_rooms).await?;
         activity.sort(&mut sorted_rooms).await?;
         let count = sorted_rooms.len();
 
@@ -2426,24 +2426,32 @@ async fn process_rooms(
                             }
                             all
                         };
-                        for user in users
-                            .into_iter()
-                            .take(if cfg!(feature = "unstable-msc4480") {
-                                200
-                            } else {
-                                100
+                        let limit = if cfg!(feature = "unstable-msc4480") {
+                            200
+                        } else {
+                            100
+                        };
+                        let keys: Vec<_> = users
+                            .iter()
+                            .take(limit)
+                            .map(|u| u.as_str())
+                            .filter(|key| {
+                                !field_misses.contains(&(event_type.clone(), (*key).to_owned()))
                             })
-                        {
-                            if let Some(field_id) =
-                                required_field_id(&mut field_misses, event_type, user.as_str())
-                                    .await?
-                                && let Some(compressed) =
-                                    state::find_compressed_event(&full_state_compressed, field_id)
-                            {
-                                candidates.insert(
-                                    (event_type.to_string(), user.as_str().to_owned()),
-                                    compressed,
-                                );
+                            .collect();
+                        let fields = state_batch::member_fields(&keys).await?;
+                        for key in keys {
+                            if let Some(&id) = fields.get(key) {
+                                if let Some(compressed) =
+                                    state::find_compressed_event(&full_state_compressed, id)
+                                {
+                                    candidates.insert(
+                                        (event_type.to_string(), key.to_owned()),
+                                        compressed,
+                                    );
+                                }
+                            } else {
+                                field_misses.insert((event_type.clone(), key.to_owned()));
                             }
                         }
                     }
@@ -2512,26 +2520,19 @@ async fn process_rooms(
             {
                 continue;
             }
-            let (_, event_id) = compressed.split().await?;
-            to_load.push((ty, key, event_sn, event_id));
+            to_load.push((ty, key, event_sn));
         }
         let mut required_state = Vec::new();
         if !to_load.is_empty() {
-            let mut unique_ids = Vec::with_capacity(to_load.len());
-            let mut seen_ids = HashSet::with_capacity(to_load.len());
-            for (_, _, _, event_id) in &to_load {
-                if seen_ids.insert(event_id.clone()) {
-                    unique_ids.push(event_id.clone());
-                }
-            }
-            let loaded_pdus: std::collections::HashMap<OwnedEventId, crate::SnPduEvent> =
-                room::timeline::get_pdus(&unique_ids)
-                    .await?
-                    .into_iter()
-                    .map(|pdu| (pdu.event_id.clone(), pdu))
-                    .collect();
-            for (ty, key, event_sn, event_id) in to_load {
-                let Some(pdu) = loaded_pdus.get(&event_id) else {
+            let ids = crate::event::event_ids_by_sn(to_load.iter().map(|(_, _, sn)| *sn)).await?;
+            let event_ids: Vec<_> = ids.values().cloned().collect();
+            let loaded_pdus: std::collections::HashMap<_, _> = room::timeline::get_pdus(&event_ids)
+                .await?
+                .into_iter()
+                .map(|pdu| (pdu.event_id.clone(), pdu))
+                .collect();
+            for (ty, key, event_sn) in to_load {
+                let Some(pdu) = ids.get(&event_sn).and_then(|id| loaded_pdus.get(id)) else {
                     continue;
                 };
                 sent_state
@@ -2564,22 +2565,7 @@ async fn process_rooms(
         // Heroes - only compute when requested or when room name isn't set
         let with_heroes = with_members && (*include_heroes || room_name.is_none());
         let (heroes, hero_name, heroes_avatar) = if with_heroes {
-            let mut heroes: Vec<sync_events::v5::SyncRoomHero> = Vec::new();
-            for user_id in room::get_members_limit(room_id, 6)
-                .await?
-                .into_iter()
-                .filter(|member| *member != sender_id)
-                .take(5)
-            {
-                if let Ok(member) = room::get_member(room_id, &user_id, None).await {
-                    heroes.push(sync_events::v5::SyncRoomHero {
-                        user_id,
-                        name: member.display_name,
-                        avatar: member.avatar_url,
-                    });
-                }
-            }
-
+            let heroes = state_batch::heroes(room_id, sender_id).await?;
             let name = match heroes.len().cmp(&(1_usize)) {
                 Ordering::Greater => {
                     let firsts = heroes[1..]
@@ -5289,7 +5275,9 @@ mod tests {
             .collect();
         let dms = HashSet::new();
 
-        let active = compute_active_rooms(&ReqList::default(), &invited, &joined, &all, &dms).await;
+        let active = compute_active_rooms(&ReqList::default(), &invited, &joined, &all, &dms)
+            .await
+            .unwrap();
 
         assert_eq!(active.len(), 3);
     }
@@ -5315,7 +5303,9 @@ mod tests {
             is_invite: Some(true),
             ..Default::default()
         });
-        let active = compute_active_rooms(&list, &invited, &joined, &all, &dms).await;
+        let active = compute_active_rooms(&list, &invited, &joined, &all, &dms)
+            .await
+            .unwrap();
 
         assert_eq!(active.len(), 1);
     }
@@ -5338,7 +5328,9 @@ mod tests {
             is_invite: Some(false),
             ..Default::default()
         });
-        let active = compute_active_rooms(&list, &invited, &joined, &all, &dms).await;
+        let active = compute_active_rooms(&list, &invited, &joined, &all, &dms)
+            .await
+            .unwrap();
 
         assert_eq!(active.len(), 2);
     }
@@ -5359,7 +5351,9 @@ mod tests {
             is_dm: Some(true),
             ..Default::default()
         });
-        let active = compute_active_rooms(&list, &invited, &joined, &all, &dms).await;
+        let active = compute_active_rooms(&list, &invited, &joined, &all, &dms)
+            .await
+            .unwrap();
 
         assert_eq!(active.len(), 1);
         assert_eq!(active[0], &*r_dm);
@@ -5379,7 +5373,9 @@ mod tests {
             is_dm: Some(false),
             ..Default::default()
         });
-        let active = compute_active_rooms(&list, &invited, &joined, &all, &dms).await;
+        let active = compute_active_rooms(&list, &invited, &joined, &all, &dms)
+            .await
+            .unwrap();
 
         assert_eq!(active.len(), 1);
         assert_eq!(active[0], &*r_other);
