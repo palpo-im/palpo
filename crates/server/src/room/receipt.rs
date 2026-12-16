@@ -201,6 +201,11 @@ pub async fn record_client_receipt(
         receipt_at: receipt.ts.unwrap_or_else(UnixMillis::now),
     };
     room::push_action::record_read_and_clear(&row, &receipt.thread).await?;
+    crate::watcher::notify_scope(if receipt_type == ReceiptType::ReadPrivate {
+        user_id.as_str()
+    } else {
+        room_id.as_str()
+    });
     if receipt_type == ReceiptType::Read {
         let edu = Edu::Receipt(ReceiptContent::new(BTreeMap::from([(
             room_id.to_owned(),
