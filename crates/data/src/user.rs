@@ -788,14 +788,15 @@ pub async fn get_user(user_id: &UserId) -> DataResult<DbUser> {
 
 /// Insert a user, updating the existing row if one already exists.
 pub async fn create_user(new_user: &NewDbUser) -> DataResult<DbUser> {
-    diesel::insert_into(users::table)
+    let user = diesel::insert_into(users::table)
         .values(new_user)
         .on_conflict(users::id)
         .do_update()
         .set(new_user)
         .get_result::<DbUser>(&mut crate::db())
-        .await
-        .map_err(Into::into)
+        .await?;
+    access_token::invalidate_user(&new_user.id);
+    Ok(user)
 }
 
 /// Mark the account deactivated and finalize any scheduled events it owns.

@@ -302,6 +302,8 @@ async fn login(
                     .get_result::<DbUser>(&mut crate::data::db())
                     .await?;
 
+                data::user::invalidate_user(&user.id);
+
                 // Set initial user profile
                 if let Err(e) = set_display_name(&user.id, user.id.localpart()).await {
                     tracing::warn!("failed to set profile for new user (non-fatal): {}", e);

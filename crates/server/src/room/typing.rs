@@ -30,6 +30,7 @@ pub async fn add_typing(
     data::room::typing::upsert_typing(room_id, user_id, timeout as i64).await?;
 
     // Notify same-instance watchers immediately
+    crate::watcher::notify_scope(room_id.as_str());
     let _ = TYPING_UPDATE_SENDER.send(room_id.to_owned());
 
     if broadcast && user_id.is_local() {
@@ -55,6 +56,7 @@ pub async fn remove_typing(user_id: &UserId, room_id: &RoomId, broadcast: bool) 
     data::room::typing::stop_typing(room_id, user_id, UnixMillis::now().get() as i64).await?;
 
     // Notify same-instance watchers immediately
+    crate::watcher::notify_scope(room_id.as_str());
     let _ = TYPING_UPDATE_SENDER.send(room_id.to_owned());
 
     if broadcast && user_id.is_local() {

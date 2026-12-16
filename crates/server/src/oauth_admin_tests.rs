@@ -268,6 +268,82 @@ async fn assert_invalid_token(mut response: Response) {
 }
 
 #[tokio::test]
+#[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL; run alone"]
+async fn delegated_auth_hot_path() {
+    use std::time::Duration;
+    crate::test_database::init();
+    let (endpoint, mock) = mock_introspection().await;
+    config::CONFIG
+        .set(
+            serde_json::from_value(json!({
+                "server_name": "scope.example", "db": {"url": "unused-test-config"},
+                "ip_range_denylist": [], "admin": {"mas_secret": "fixture-secret"},
+                "delegated_auth": {"enable": true, "introspection_endpoint": endpoint}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    provision("admin", true).await;
+    let admin = UserId::parse("@admin:scope.example").unwrap();
+    let service = Service::new(
+        Router::with_path("context")
+            .hoop(palpo::hoops::auth_by_access_token)
+            .get(scope_context),
+    );
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !crate::watcher::auth_cache_ready() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        get(&service, "/context", "api-admin").await.status_code,
+        Some(StatusCode::OK)
+    );
+    let spy = crate::test_database::sql_spy::SqlSpy::install().await;
+    assert_eq!(
+        get(&service, "/context", "api-admin").await.status_code,
+        Some(StatusCode::OK)
+    );
+    assert!(spy.snapshot().is_empty(), "{:?}", spy.snapshot());
+    spy.uninstall().await;
+    data::user::set_locked(&admin, true, None).await.unwrap();
+    assert_ne!(
+        get(&service, "/context", "api-admin").await.status_code,
+        Some(StatusCode::OK)
+    );
+    data::user::set_locked(&admin, false, None).await.unwrap();
+    assert_eq!(
+        get(&service, "/context", "api-admin").await.status_code,
+        Some(StatusCode::OK)
+    );
+    data::user::device::remove_device(&admin, "DEVICE".into())
+        .await
+        .unwrap();
+    assert_eq!(
+        get(&service, "/context", "api-admin").await.status_code,
+        Some(StatusCode::UNAUTHORIZED)
+    );
+    data::user::device::create_device(&admin, "DEVICE".into(), "local", None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        get(&service, "/context", "api-admin").await.status_code,
+        Some(StatusCode::OK)
+    );
+    data::user::device::create_device(&admin, "LOCAL".into(), "api-admin", None, None)
+        .await
+        .unwrap();
+    let mut local = get(&service, "/context", "api-admin").await;
+    assert_eq!(
+        local.take_json::<Value>().await.unwrap()["delegated"],
+        false
+    );
+    mock.abort();
+}
+
+#[tokio::test]
 #[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL; run this test alone"]
 async fn oauth_admin_routes() {
     crate::test_database::init();
