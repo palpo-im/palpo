@@ -80,21 +80,27 @@ impl Readiness {
 /// Pool telemetry and worker state are sampled after the database probe so an
 /// observed worker exit during that await is reflected in the returned status.
 pub async fn check() -> Readiness {
+    check_with_query(async { diesel::sql_query("SELECT 1").execute(&mut data::db()).await })
+        .await
+        .0
+}
+
+/// Use the policy read itself as the admin probe so it shares the same bounds.
+pub(crate) async fn check_with_policy() -> (Readiness, Option<data::room_creation_policy::Policy>) {
+    check_with_query(data::room_creation_policy::read()).await
+}
+
+async fn check_with_query<T, E>(
+    query: impl Future<Output = Result<T, E>>,
+) -> (Readiness, Option<T>) {
     // Installation publishes the two OnceLocks in sequence. is_initialized()
     // deliberately detects either one for initialization safety, but readiness
-    // requires both. Keep the proven pair instead of re-reading partial globals.
+    // requires both. Only poll the query once both pools are installed.
     let pools = data::DIESEL_POOL.get().zip(data::COORDINATION_POOL.get());
-    let database = if let Some((query, _)) = pools {
-        probe(&DATABASE_PROBES, DATABASE_PROBE_TIMEOUT, async {
-            diesel::sql_query("SELECT 1")
-                .execute(&mut query.db())
-                .await
-                .map(|_| ())
-                .map_err(|_| ())
-        })
-        .await
+    let (database, value) = if pools.is_some() {
+        probe(&DATABASE_PROBES, DATABASE_PROBE_TIMEOUT, query).await
     } else {
-        DatabaseProbe::NotInitialized
+        (DatabaseProbe::NotInitialized, None)
     };
     let database_pools = pools.map(|(query, coordination)| {
         let query = query.status();
@@ -128,21 +134,21 @@ pub async fn check() -> Readiness {
         database_pools,
     };
     status.evaluate();
-    status
+    (status, value)
 }
 
-async fn probe(
+async fn probe<T, E>(
     slots: &Semaphore,
     timeout: Duration,
-    query: impl Future<Output = Result<(), ()>>,
-) -> DatabaseProbe {
+    query: impl Future<Output = Result<T, E>>,
+) -> (DatabaseProbe, Option<T>) {
     let Ok(_permit) = slots.try_acquire() else {
-        return DatabaseProbe::Busy;
+        return (DatabaseProbe::Busy, None);
     };
     match tokio::time::timeout(timeout, query).await {
-        Ok(Ok(())) => DatabaseProbe::Ready,
-        Ok(Err(())) => DatabaseProbe::Failed,
-        Err(_) => DatabaseProbe::TimedOut,
+        Ok(Ok(value)) => (DatabaseProbe::Ready, Some(value)),
+        Ok(Err(_)) => (DatabaseProbe::Failed, None),
+        Err(_) => (DatabaseProbe::TimedOut, None),
     }
 }
 
@@ -197,25 +203,25 @@ mod tests {
         let slots = Semaphore::new(1);
         let held = slots.acquire().await.unwrap();
         assert_eq!(
-            probe(&slots, Duration::from_millis(10), async {
+            probe::<bool, ()>(&slots, Duration::from_millis(10), async {
                 panic!("busy probe must not poll its database future")
             })
             .await,
-            DatabaseProbe::Busy
+            (DatabaseProbe::Busy, None)
         );
         drop(held);
         assert_eq!(
-            probe(&slots, Duration::from_millis(10), std::future::pending()).await,
-            DatabaseProbe::TimedOut
+            probe::<bool, ()>(&slots, Duration::from_millis(10), std::future::pending()).await,
+            (DatabaseProbe::TimedOut, None)
         );
         assert_eq!(slots.available_permits(), 1);
         assert_eq!(
-            probe(&slots, Duration::from_secs(1), async { Err(()) }).await,
-            DatabaseProbe::Failed
+            probe::<bool, _>(&slots, Duration::from_secs(1), async { Err(()) }).await,
+            (DatabaseProbe::Failed, None)
         );
         assert_eq!(
-            probe(&slots, Duration::from_secs(1), async { Ok(()) }).await,
-            DatabaseProbe::Ready
+            probe(&slots, Duration::from_secs(1), async { Ok::<_, ()>(false) }).await,
+            (DatabaseProbe::Ready, Some(false))
         );
         assert_eq!(slots.available_permits(), 1);
     }

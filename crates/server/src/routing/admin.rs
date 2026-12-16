@@ -128,10 +128,11 @@ async fn registration_policy() -> JsonResult<serde_json::Value> {
 #[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn admin_readiness() -> JsonResult<serde_json::Value> {
     let config = crate::config::get();
+    let (readiness, policy) = crate::readiness::check_with_policy().await;
     json_ok(serde_json::json!({
-        "readiness": crate::readiness::check().await,
+        "readiness": readiness,
         "federation_enabled": config.enabled_federation().is_some(),
-        "private_room_creation": crate::data::room_creation_policy::read().await.ok().map(|p| p.effective(config.private_room_creation))
+        "private_room_creation": policy.map(|p| p.effective(config.private_room_creation))
     }))
 }
 

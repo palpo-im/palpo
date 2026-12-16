@@ -256,15 +256,30 @@ async fn audit_contract_extensions(service: &Service, owner: &crate::core::UserI
         service,
     )
     .await;
-    let snapshot = ok(
+    let readiness = || {
         admin(TestClient::get(
             "http://localhost/_palpo/admin/v1/readiness",
-        )),
-        service,
-    )
-    .await;
+        ))
+    };
+    // Block only the policy read. A separate SELECT 1 would still succeed.
+    data::db()
+        .transaction::<_, data::DataError, _>(async |conn| {
+            conn.batch_execute("LOCK TABLE room_creation_policy IN ACCESS EXCLUSIVE MODE")
+                .await?;
+            let blocked =
+                tokio::time::timeout(std::time::Duration::from_secs(2), ok(readiness(), service))
+                    .await
+                    .expect("admin readiness exceeded the probe budget");
+            assert_eq!(blocked["readiness"]["database"], "timed_out");
+            assert_eq!(blocked["readiness"]["ready"], false);
+            assert_eq!(blocked.get("private_room_creation"), Some(&Value::Null));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let snapshot = ok(readiness(), service).await;
     assert!(snapshot["readiness"]["ready"].is_boolean());
-    assert!(snapshot["readiness"]["database"].is_string());
+    assert_eq!(snapshot["readiness"]["database"], "ready");
     assert!(snapshot["federation_enabled"].is_boolean());
     assert_eq!(snapshot["private_room_creation"], false);
     let path = "http://localhost/_palpo/admin/v1/room-creation-policy";
@@ -295,13 +310,7 @@ async fn audit_contract_extensions(service: &Service, owner: &crate::core::UserI
         StatusCode::CONFLICT
     );
     assert_eq!(
-        ok(
-            admin(TestClient::get(
-                "http://localhost/_palpo/admin/v1/readiness"
-            )),
-            service
-        )
-        .await["private_room_creation"],
+        ok(readiness(), service).await["private_room_creation"],
         true
     );
     let public = || {
