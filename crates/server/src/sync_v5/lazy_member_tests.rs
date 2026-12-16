@@ -176,6 +176,57 @@ async fn membership_change_targets() {
         "{start}"
     );
 
+    let other = client_api(&service, OWNER, "createRoom", json!({"room_version": "11"})).await;
+    let plain = RoomId::parse(other["room_id"].as_str().unwrap()).unwrap();
+    let rooms = [room_id.as_ref(), plain.as_ref()];
+    assert!(
+        state_batch::encrypted_rooms(&rooms)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let encryption = send(
+        TestClient::put(format!(
+            "http://localhost/_matrix/client/v3/rooms/{room_id}/state/m.room.encryption/"
+        ))
+        .add_header("Authorization", format!("Bearer {OWNER}"), true)
+        .json(&json!({"algorithm": "m.megolm.v1.aes-sha2"})),
+        &service,
+    )
+    .await;
+    assert_eq!(encryption.status_code, Some(StatusCode::OK));
+    room::ENCRYPTED_ROOM_CACHE.clear();
+    let spy = crate::test_database::sql_spy::SqlSpy::install().await;
+    let encrypted = state_batch::encrypted_rooms(&rooms).await.unwrap();
+    assert_eq!(encrypted, HashSet::from([room_id.clone()]));
+    assert_eq!(
+        spy.snapshot().len(),
+        1,
+        "encryption filter should execute one query across rooms"
+    );
+    spy.reset();
+    let heroes = state_batch::heroes(&room_id, &watcher).await.unwrap();
+    assert!(heroes.iter().any(|hero| hero.user_id == member));
+    assert!(heroes.iter().all(|hero| hero.user_id != watcher));
+    assert_eq!(
+        spy.snapshot().len(),
+        2,
+        "one candidate scan and one hero state fetch"
+    );
+    state::STATE_FIELD_ID_CACHE.clear();
+    spy.reset();
+    let fields =
+        state_batch::member_fields(&[watcher.as_str(), member.as_str(), "@absent:example.org"])
+            .await
+            .unwrap();
+    assert_eq!(fields.len(), 2);
+    assert_eq!(
+        spy.snapshot().len(),
+        1,
+        "one field lookup for all lazy senders"
+    );
+    spy.uninstall().await;
+
     client_api(
         &service,
         OWNER,

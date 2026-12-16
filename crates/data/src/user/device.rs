@@ -184,7 +184,7 @@ pub async fn insert_device_metadata_if_missing(
     initial_device_display_name: Option<String>,
     last_seen_ip: Option<String>,
 ) -> DataResult<Option<DbUserDevice>> {
-    Ok(diesel::insert_into(user_devices::table)
+    let device = diesel::insert_into(user_devices::table)
         .values(new_device_metadata(
             user_id,
             device_id,
@@ -195,7 +195,11 @@ pub async fn insert_device_metadata_if_missing(
         .do_nothing()
         .get_result(&mut crate::db())
         .await
-        .optional()?)
+        .optional()?;
+    if device.is_some() {
+        super::access_token::advance_auth_generation();
+    }
+    Ok(device)
 }
 
 pub async fn create_device(
@@ -205,7 +209,7 @@ pub async fn create_device(
     initial_device_display_name: Option<String>,
     last_seen_ip: Option<String>,
 ) -> DataResult<DbUserDevice> {
-    connect()
+    let device = connect()
         .transaction::<_, DataError, _>(async |conn| {
             let device = diesel::insert_into(user_devices::table)
                 .values(new_device_metadata(
@@ -227,7 +231,9 @@ pub async fn create_device(
                 .await?;
             Ok(device)
         })
-        .await
+        .await?;
+    super::access_token::invalidate_user(user_id);
+    Ok(device)
 }
 
 pub async fn get_device(user_id: &UserId, device_id: &DeviceId) -> DataResult<DbUserDevice> {

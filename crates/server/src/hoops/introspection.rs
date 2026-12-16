@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -5,6 +6,7 @@ use lru_cache::LruCache;
 use reqwest::StatusCode;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use tokio::sync::watch;
 
 use crate::{AppResult, MatrixError, config, sending};
 
@@ -48,10 +50,32 @@ struct CachedEntry {
 /// regardless of how many distinct tokens are seen.
 const CACHE_CAPACITY: usize = 100_000;
 
-static CACHE: LazyLock<Mutex<LruCache<[u8; 32], CachedEntry>>> =
-    LazyLock::new(|| Mutex::new(LruCache::new(CACHE_CAPACITY)));
+type IssuerResult = Result<IntrospectionResult, MatrixError>;
+type Flight = watch::Receiver<Option<IssuerResult>>;
 
-fn token_cache_key(token: &str) -> [u8; 32] {
+struct IntrospectionCache {
+    entries: LruCache<[u8; 32], CachedEntry>,
+    flights: HashMap<[u8; 32], Flight>,
+}
+
+static CACHE: LazyLock<Mutex<IntrospectionCache>> = LazyLock::new(|| {
+    Mutex::new(IntrospectionCache {
+        entries: LruCache::new(CACHE_CAPACITY),
+        flights: HashMap::new(),
+    })
+});
+
+// The caller performing the HTTP request owns the sender. On cancellation,
+// remove the flight before closing the channel so waiters can elect a new caller.
+struct FlightGuard([u8; 32]);
+
+impl Drop for FlightGuard {
+    fn drop(&mut self) {
+        CACHE.lock().unwrap().flights.remove(&self.0);
+    }
+}
+
+pub(super) fn token_cache_key(token: &str) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(token.as_bytes());
     hasher.finalize().into()
@@ -80,30 +104,68 @@ pub(super) async fn introspect_token_with_cache(
         .map(|da| da.introspection_cache_ttl)
         .unwrap_or(300);
 
-    // Check cache
-    if use_cache && ttl > 0 {
-        let key = token_cache_key(token);
-        if let Ok(mut cache) = CACHE.lock() {
-            let hit = match cache.get_mut(&key) {
-                Some(entry)
-                    if entry.cached_at.elapsed() < Duration::from_secs(ttl)
-                        && entry.result.is_unexpired() =>
-                {
-                    Some(entry.result.clone())
-                }
-                Some(_) => None, // expired
-                None => None,
-            };
-            match hit {
-                Some(result) => return Ok(result),
-                None => {
-                    cache.remove(&key);
-                }
+    if !use_cache {
+        return Ok(fetch_introspection(token).await?);
+    }
+    let key = token_cache_key(token);
+    let mut result =
+        cached_introspection(key, Duration::from_secs(ttl), || fetch_introspection(token)).await?;
+    // A suspended waiter may resume after the shared result has expired.
+    result.active &= result.is_unexpired();
+    Ok(result)
+}
+
+async fn cached_introspection<F: Future<Output = IssuerResult>>(
+    key: [u8; 32],
+    ttl: Duration,
+    fetch: impl FnOnce() -> F,
+) -> IssuerResult {
+    loop {
+        let mut leader = None;
+        let mut waiter = {
+            let mut cache = CACHE.lock().unwrap();
+            if let Some(entry) = cache.entries.get_mut(&key)
+                && entry.cached_at.elapsed() < ttl
+                && entry.result.is_unexpired()
+            {
+                return Ok(entry.result.clone());
             }
+            cache
+                .flights
+                .entry(key)
+                .or_insert_with(|| {
+                    let (tx, rx) = watch::channel(None);
+                    leader = Some((FlightGuard(key), tx));
+                    rx
+                })
+                .clone()
+        };
+        if let Some((_guard, tx)) = leader {
+            let result = fetch().await;
+            if !ttl.is_zero()
+                && let Ok(result) = &result
+            {
+                CACHE.lock().unwrap().entries.insert(
+                    key,
+                    CachedEntry {
+                        result: result.clone(),
+                        cached_at: Instant::now(),
+                    },
+                );
+            }
+            tx.send_replace(Some(result.clone()));
+            return result;
+        }
+        if waiter.changed().await.is_ok()
+            && let Some(result) = waiter.borrow().clone()
+        {
+            return result;
         }
     }
+}
 
-    // Call introspection endpoint
+async fn fetch_introspection(token: &str) -> IssuerResult {
+    let conf = config::get();
     let introspection_url = conf
         .introspection_endpoint()
         .ok_or_else(|| MatrixError::unknown("Delegated auth not configured"))?;
@@ -143,7 +205,7 @@ pub(super) async fn introspect_token_with_cache(
             StatusCode::GATEWAY_TIMEOUT => StatusCode::GATEWAY_TIMEOUT,
             _ => StatusCode::BAD_GATEWAY,
         };
-        return Err(issuer_error(request_id, status).into());
+        return Err(issuer_error(request_id, status));
     }
 
     let mut result: IntrospectionResult = response.json().await.map_err(|error| {
@@ -158,20 +220,6 @@ pub(super) async fn introspect_token_with_cache(
     })?;
     if !result.is_unexpired() {
         result.active = false;
-    }
-
-    // Cache the result
-    if use_cache && ttl > 0 {
-        let key = token_cache_key(token);
-        if let Ok(mut cache) = CACHE.lock() {
-            cache.insert(
-                key,
-                CachedEntry {
-                    result: result.clone(),
-                    cached_at: Instant::now(),
-                },
-            );
-        }
     }
 
     Ok(result)
@@ -237,6 +285,31 @@ pub fn has_matrix_api_scope(scope: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn concurrent_waiters_share_fetch_and_recover_from_cancellation() {
+        use futures_util::FutureExt;
+        let key = token_cache_key("coalescing-fixture");
+        let ttl = Duration::from_secs(60);
+        let mut cancelled = Box::pin(cached_introspection(key, ttl, std::future::pending));
+        assert!(cancelled.as_mut().now_or_never().is_none());
+
+        let (release, gate) = tokio::sync::oneshot::channel();
+        let mut retry = Box::pin(cached_introspection(key, ttl, || async {
+            gate.await.unwrap();
+            Ok(serde_json::from_value(serde_json::json!({"active": true})).unwrap())
+        }));
+        assert!(retry.as_mut().now_or_never().is_none());
+        drop(cancelled);
+        assert!(retry.as_mut().now_or_never().is_none());
+        let mut follower = Box::pin(cached_introspection(key, ttl, || async {
+            panic!("duplicate fetch")
+        }));
+        assert!(follower.as_mut().now_or_never().is_none());
+        release.send(()).unwrap();
+        assert!(retry.await.unwrap().active);
+        assert!(follower.await.unwrap().active);
+    }
 
     #[tokio::test]
     async fn issuer_failure_renders_matrix_error_with_request_id() {

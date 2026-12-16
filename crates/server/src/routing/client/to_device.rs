@@ -101,6 +101,9 @@ async fn send_to_device(
     if data::room::transaction_id::commit_to_device_transaction(&receipt, &inboxes, &outgoing)
         .await?
     {
+        for inbox in &inboxes {
+            crate::watcher::notify_scope(inbox.user_id.as_str());
+        }
         for server in destinations {
             crate::sending::notify(crate::sending::OutgoingKind::Normal(server))?;
         }

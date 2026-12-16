@@ -64,7 +64,6 @@ pub async fn ping_presence(user_id: &UserId, new_state: &PresenceState) -> AppRe
     let status_msg = existing.and_then(|presence| presence.status_msg);
     let currently_active = *new_state == PresenceState::Online;
 
-    #[cfg_attr(not(feature = "unstable-msc4495"), allow(unused_variables))]
     let changed = data::user::set_presence(
         NewDbPresence {
             user_id: user_id.to_owned(),
@@ -81,6 +80,9 @@ pub async fn ping_presence(user_id: &UserId, new_state: &PresenceState) -> AppRe
         elapsed_since_active >= REFRESH_TIMEOUT,
     )
     .await?;
+    if changed {
+        crate::watcher::notify_scope(user_id.as_str());
+    }
     // Only a written row has a new stream position for the guard to select; waking on an
     // unchanged ping would recompute the recipient set and queue flushes for nothing.
     #[cfg(feature = "unstable-msc4495")]
@@ -126,8 +128,10 @@ pub async fn set_presence(
         updated_at: now,
     };
 
-    #[cfg_attr(feature = "unstable-msc4495", allow(unused_variables))]
     let state_changed = data::user::set_presence(db_presence, force).await?;
+    if state_changed {
+        crate::watcher::notify_scope(sender_id.as_str());
+    }
     // With selective presence the recipient scoping lives in the sending guard's EDU
     // selection, which runs off the presence row just written. Broadcasting here as well
     // would put an update with no `stream_id` on the wire, and a peer implementing MSC4495

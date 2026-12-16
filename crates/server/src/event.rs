@@ -8,7 +8,7 @@ pub use pdu::*;
 mod outlier;
 pub mod search;
 pub mod sticky;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{LazyLock, Mutex};
 
 use diesel::prelude::*;
@@ -205,6 +205,35 @@ pub async fn get_event_id_by_sn(event_sn: Seqnum) -> AppResult<OwnedEventId> {
         .await?;
     EVENT_ID_BY_SN_CACHE.insert(event_sn, event_id.clone());
     Ok(event_id)
+}
+
+pub(crate) async fn event_ids_by_sn(
+    sns: impl Iterator<Item = Seqnum>,
+) -> AppResult<HashMap<Seqnum, OwnedEventId>> {
+    let mut ids = HashMap::new();
+    let mut missing = BTreeSet::new();
+    for sn in sns {
+        if let Some(id) = EVENT_ID_BY_SN_CACHE.get(sn) {
+            ids.insert(sn, id);
+        } else {
+            missing.insert(sn);
+        }
+    }
+    if !missing.is_empty() {
+        let rows = event_points::table
+            .filter(event_points::event_sn.eq_any(&missing))
+            .select((event_points::event_sn, event_points::event_id))
+            .load::<(Seqnum, OwnedEventId)>(&mut crate::data::db())
+            .await?;
+        if rows.len() != missing.len() {
+            return Err(diesel::result::Error::NotFound.into());
+        }
+        for (sn, id) in rows {
+            EVENT_ID_BY_SN_CACHE.insert(sn, id.clone());
+            ids.insert(sn, id);
+        }
+    }
+    Ok(ids)
 }
 
 pub async fn get_event_for_timestamp(

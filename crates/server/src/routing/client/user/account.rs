@@ -82,6 +82,7 @@ pub(super) async fn set_global_data(
     // back through sync, which a delete never produces. Deletion is the
     // separate MSC3391 DELETE endpoint.
     data::user::set_data(authed.user_id(), None, &event_type, body).await?;
+    crate::watcher::notify_scope(authed.user_id().as_str());
     #[cfg(feature = "unstable-msc4532")]
     if event_type == crate::core::presence::revised::PERSISTENT {
         crate::user::presence::revised::refresh(authed.user_id()).await?;
@@ -142,5 +143,6 @@ pub(super) async fn set_room_data(
         body.into_inner(),
     )
     .await?;
+    crate::watcher::notify_scope(authed.user_id().as_str());
     empty_ok()
 }

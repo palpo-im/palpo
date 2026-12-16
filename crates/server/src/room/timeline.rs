@@ -640,6 +640,7 @@ async fn append_pdu_fenced(
         })
         .await?;
 
+    crate::watcher::notify_scope(pdu.room_id.as_str());
     for prev_id in &pdu.prev_events {
         let new_edge = NewDbEventEdge {
             room_id: pdu.room_id.clone(),
