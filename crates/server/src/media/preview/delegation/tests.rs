@@ -179,6 +179,8 @@ async fn set_namespace(id: &str, pattern: &str) {
         .execute(&mut data::db())
         .await
         .unwrap();
+    // Raw SQL bypasses the registration writers. Don't race the async NOTIFY.
+    data::appservice::invalidate_registrations();
 }
 async fn request(service: &Service, url: &str, token: &str) -> (StatusCode, Value) {
     let mut endpoint = Url::parse("http://localhost/_matrix/client/v1/media/preview_url").unwrap();

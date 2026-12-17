@@ -277,6 +277,10 @@
 # Opt in to invite-only creation with no guest access or public history.
 # New chat rooms start with Megolm. Spaces do not get automatic encryption.
 # Requires allow_encryption. Existing rooms and later state changes are unchanged.
+# Padmin can override this default without a restart. Administrator clients
+# GET /_palpo/admin/v1/room-creation-policy and PUT the observed revision
+# with mode "private", "standard" or "inherit". Stale revisions return 409.
+# "inherit" clears the persistent override and uses the loaded setting.
 # private_room_creation = false
 
 # Allow standard users to create rooms. Appservices and admins are always
