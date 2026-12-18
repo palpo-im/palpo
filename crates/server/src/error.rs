@@ -3,7 +3,6 @@ use std::io;
 use std::string::FromUtf8Error;
 use std::sync::OnceLock;
 
-use async_trait::async_trait;
 #[cfg(feature = "openapi")]
 use salvo::http::StatusError;
 use salvo::http::{Method, StatusCode};
@@ -198,7 +197,6 @@ fn matrix_error_from_diesel(method: &Method, error: &diesel::result::Error) -> M
     }
 }
 
-#[async_trait]
 impl Writer for AppError {
     async fn write(mut self, req: &mut Request, depot: &mut Depot, res: &mut Response) {
         let matrix = match self {

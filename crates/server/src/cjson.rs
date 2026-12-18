@@ -5,14 +5,13 @@ use salvo::http::{Response, StatusError};
 use salvo::oapi::{
     self, Components, Content, EndpointOutRegister, Operation, RefOr, ToResponse, ToSchema,
 };
-use salvo::{Scribe, async_trait};
+use salvo::Scribe;
 use serde::Serialize;
 
 use crate::core::serde::CanonicalJsonValue;
 
 pub struct Cjson<T>(pub T);
 
-#[async_trait]
 impl<T> Scribe for Cjson<T>
 where
     T: Serialize + Send,
