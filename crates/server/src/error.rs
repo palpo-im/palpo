@@ -198,7 +198,7 @@ fn matrix_error_from_diesel(method: &Method, error: &diesel::result::Error) -> M
 }
 
 impl Writer for AppError {
-    async fn write(mut self, req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    async fn write(self, req: &mut Request, depot: &mut Depot, res: &mut Response) {
         let matrix = match self {
             Self::Salvo(_e) => MatrixError::unknown("unknown error in salvo"),
             Self::FrequentlyRequest => MatrixError::unknown("frequently request resource"),
