@@ -1,0 +1,48 @@
+--- a/docker/Dockerfile-workers
++++ b/docker/Dockerfile-workers
+@@ -4,7 +4,9 @@
+ ARG FROM=matrixdotorg/synapse:$SYNAPSE_VERSION
+ ARG DEBIAN_VERSION=trixie
+ ARG PYTHON_VERSION=3.13
+-ARG REDIS_VERSION=7.2
++# Use the official Redis 7.2 executable rather than a third-party apt source.
++ARG REDIS_IMAGE=docker.io/library/redis:7.2-bookworm@sha256:8ee762cfc4d740ebe5f1371b108487a129cf5fd68b40156d183fc17f0ae512dc
++FROM ${REDIS_IMAGE} AS redis_base
+
+ # first of all, we create a base image with dependencies which we can copy into the
+ # target image. For repeated rebuilds, this is much faster than apt installing
+@@ -13,16 +15,9 @@
+ FROM ghcr.io/astral-sh/uv:python${PYTHON_VERSION}-${DEBIAN_VERSION} AS deps_base
+
+     ARG DEBIAN_VERSION
+-    ARG REDIS_VERSION
+
+     # Tell apt to keep downloaded package files, as we're using cache mounts.
+     RUN rm -f /etc/apt/apt.conf.d/docker-clean; echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' > /etc/apt/apt.conf.d/keep-cache
+-
+-    # The upstream redis-server deb has fewer dynamic libraries than Debian's package which makes it easier to copy later on
+-    RUN \
+-      curl -fsSL https://packages.redis.io/gpg | gpg --dearmor -o /usr/share/keyrings/redis-archive-keyring.gpg && \
+-      chmod 644 /usr/share/keyrings/redis-archive-keyring.gpg && \
+-      echo "deb [signed-by=/usr/share/keyrings/redis-archive-keyring.gpg] https://packages.redis.io/deb ${DEBIAN_VERSION} main" | tee /etc/apt/sources.list.d/redis.list
+
+     RUN \
+        --mount=type=cache,target=/var/cache/apt,sharing=locked \
+@@ -30,7 +25,6 @@
+       apt-get update -qq && \
+       DEBIAN_FRONTEND=noninteractive apt-get install -yqq --no-install-recommends \
+           nginx-light \
+-          redis-server="6:${REDIS_VERSION}.*" redis-tools="6:${REDIS_VERSION}.*" \
+           # libicu is required by postgres, see `docker/complement/Dockerfile`
+           libicu76
+
+@@ -53,7 +47,8 @@
+
+     # Copy over dependencies
+     COPY --from=deps_base --parents /usr/lib/*-linux-gnu/libicu* /
+-    COPY --from=deps_base /usr/bin/redis-server /usr/local/bin
++    COPY --from=redis_base /usr/local/bin/redis-server /usr/local/bin/redis-server
++    RUN redis-server --version
+     COPY --from=deps_base /uv /
+     COPY --from=deps_base /usr/sbin/nginx /usr/sbin
+     COPY --from=deps_base /usr/share/nginx /usr/share/nginx

@@ -1,18 +1,17 @@
 use palpo_core::serde::CanonicalJsonError;
+use salvo::Scribe;
 use salvo::http::header::{CONTENT_TYPE, HeaderValue};
 use salvo::http::{Response, StatusError};
 #[cfg(feature = "openapi")]
 use salvo::oapi::{
     self, Components, Content, EndpointOutRegister, Operation, RefOr, ToResponse, ToSchema,
 };
-use salvo::{Scribe, async_trait};
 use serde::Serialize;
 
 use crate::core::serde::CanonicalJsonValue;
 
 pub struct Cjson<T>(pub T);
 
-#[async_trait]
 impl<T> Scribe for Cjson<T>
 where
     T: Serialize + Send,

@@ -164,6 +164,7 @@ web-time = { workspace = true }
 wildmatch = { workspace = true }
 
 [dev-dependencies]
+salvo = { workspace = true, features = ["test"] }
 tracing-subscriber = { workspace = true, features = ["env-filter", "json"] }
 strass = { workspace = true }
 

@@ -20,6 +20,11 @@ The Complement API and upstream cases were reviewed at
 also pinned to `217e4c0f48e01db000127ed9bfb5251eefc51a2c`. Source revisions,
 Palpo executable/image identity and fixture configuration hashes are retained
 with each run; see [CI gates](../../docs/development/ci-gates.md).
+The pinned Synapse worker Dockerfile is patched to use the official Redis 7.2
+image at an immutable digest. This avoids the external Redis apt repository,
+whose signing-key download can fail in CI. The worker image verifies the
+Redis executable at build time, and the patched Dockerfile hash is recorded
+in the provenance artifact.
 
 | Area | Previous mixed coverage | Coverage in the manifest |
 | --- | --- | --- |

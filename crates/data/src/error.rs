@@ -2,7 +2,6 @@ use std::borrow::Cow;
 use std::io;
 use std::string::FromUtf8Error;
 
-use async_trait::async_trait;
 use palpo_core::MatrixError;
 #[cfg(feature = "openapi")]
 use salvo::http::StatusError;
@@ -112,9 +111,8 @@ fn matrix_error_from_diesel(method: &Method, error: &diesel::result::Error) -> M
     }
 }
 
-#[async_trait]
 impl Writer for DataError {
-    async fn write(mut self, req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    async fn write(self, req: &mut Request, depot: &mut Depot, res: &mut Response) {
         let matrix = match self {
             Self::Public(msg) => MatrixError::unknown(msg),
             Self::Internal(_msg) => MatrixError::unknown("Unknown data internal error."),

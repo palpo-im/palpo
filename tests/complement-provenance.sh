@@ -20,6 +20,7 @@ fi
     printf 'complement_revision=%s\n' "$complement_revision"
     if [[ -n "$synapse_src" ]]; then
         printf 'synapse_revision=%s\n' "$synapse_revision"
+        sha256sum "$synapse_src/docker/Dockerfile-workers"
         printf 'synapse_image=%s\n' "$synapse_image"
         docker image inspect --format 'synapse_image_id={{.Id}}' "$synapse_image"
     fi

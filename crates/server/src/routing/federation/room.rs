@@ -527,15 +527,8 @@ async fn send_knock(
         );
     };
 
-    let origin: OwnedServerName = serde_json::from_value(
-        value
-            .get("origin")
-            .ok_or_else(|| MatrixError::bad_json("event does not have an origin server name"))?
-            .clone()
-            .into(),
-    )
-    .map_err(|e| MatrixError::bad_json(format!("event has an invalid origin server name: {e}")))?;
-
+    // Use the authenticated federation origin, which was matched to the
+    // sender above. Modern knock PDUs need not contain a legacy origin field.
     let event: JsonObject = serde_json::from_str(body.0.get())
         .map_err(|e| MatrixError::invalid_param(format!("invalid knock event PDU: {e}")))?;
 
@@ -553,7 +546,7 @@ async fn send_knock(
     .await?;
 
     handler::process_incoming_pdu(
-        &origin,
+        origin,
         &event_id,
         &args.room_id,
         &room_version,

@@ -937,9 +937,15 @@ impl MatrixServer {
     /// Apply Palpo's error handling, CORS, logging, and optional compression to
     /// the composed router. Authentication remains on the Matrix routes.
     pub fn service(&self, router: Router) -> Service {
+        self.configure_service(Service::new(router))
+    }
+
+    /// Configure an existing embedding service. Its middleware runs outside the
+    /// Palpo middleware, allowing it to inspect the final response after CORS.
+    pub fn configure_service(&self, service: Service) -> Service {
         let conf = config::get();
         let catcher = Catcher::default().hoop(hoops::catch_status_error);
-        let service = Service::new(router)
+        let service = service
             .catcher(catcher)
             .hoop(hoops::default_accept_json)
             .hoop(Logger::new())
