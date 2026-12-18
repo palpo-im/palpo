@@ -102,6 +102,11 @@ async fn import_membership_join(room: &OwnedRoomId, user: &OwnedUserId) {
     .await
     .unwrap();
     joining.remove("event_id");
+    // Modern peers send a signed membership PDU without the legacy origin.
+    joining.remove("origin");
+    joining.remove("hashes");
+    joining.remove("signatures");
+    crate::server_key::hash_and_sign_event(&mut joining, &crate::core::RoomVersionId::V11).unwrap();
     crate::federation::membership::send_join_v2(
         config::server_name(),
         room,

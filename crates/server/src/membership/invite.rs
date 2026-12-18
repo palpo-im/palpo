@@ -536,22 +536,10 @@ pub async fn invite_user(
             .into());
         }
 
-        let origin: OwnedServerName = serde_json::from_value(
-            serde_json::to_value(
-                value
-                    .get("origin")
-                    .ok_or(MatrixError::bad_json("event needs an origin field"))?,
-            )
-            .expect("CanonicalJson is valid json value"),
-        )
-        .map_err(|e| {
-            MatrixError::bad_json(format!(
-                "origin field in event is not a valid server name: {e}"
-            ))
-        })?;
-
+        // This invite originated locally and its event ID was verified above.
+        // Do not depend on a legacy origin field in the countersigned response.
         handler::process_incoming_pdu(
-            &origin,
+            inviter_id.server_name(),
             &event_id,
             room_id,
             &room_version_id,

@@ -221,20 +221,13 @@ pub async fn send_join_v1(
     crate::room::policy::check_federation_event(room_id, &event_id, &mut value, &room_version_id)
         .await?;
 
-    let origin: OwnedServerName = serde_json::from_value(
-        serde_json::to_value(
-            value
-                .get("origin")
-                .ok_or(MatrixError::invalid_param("event needs an origin field"))?,
-        )
-        .expect("CanonicalJson is valid json value"),
-    )
-    .map_err(|_| MatrixError::invalid_param("origin field is invalid"))?;
+    // The requesting server is authenticated and matched to the sender above.
+    // Modern federation PDUs need not contain the legacy origin field.
 
     initialize_remote_join_device_snapshot(&sender, frame_id).await?;
 
     handler::process_incoming_pdu(
-        &origin,
+        origin,
         &event_id,
         room_id,
         &room_version_id,
