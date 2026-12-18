@@ -1,11 +1,11 @@
 use palpo_core::serde::CanonicalJsonError;
+use salvo::Scribe;
 use salvo::http::header::{CONTENT_TYPE, HeaderValue};
 use salvo::http::{Response, StatusError};
 #[cfg(feature = "openapi")]
 use salvo::oapi::{
     self, Components, Content, EndpointOutRegister, Operation, RefOr, ToResponse, ToSchema,
 };
-use salvo::Scribe;
 use serde::Serialize;
 
 use crate::core::serde::CanonicalJsonValue;
