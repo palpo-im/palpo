@@ -228,6 +228,7 @@ sha2 = { workspace = true }
 subtle = { workspace = true }
 
 [dev-dependencies]
+salvo = { workspace = true, features = ["test"] }
 palpo-data = { workspace = true, features = ["test-sql-spy"] }
 http = { workspace = true }
 
