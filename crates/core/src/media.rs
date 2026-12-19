@@ -183,7 +183,7 @@ pub fn thumbnail_request(
     {
         let mut query = url.query_pairs_mut();
         if let Some(method) = args.method {
-            query.append_pair("method", &method.to_string());
+            query.append_pair("method", method.as_ref());
         }
         query.append_pair("width", &args.width.to_string());
         query.append_pair("height", &args.height.to_string());

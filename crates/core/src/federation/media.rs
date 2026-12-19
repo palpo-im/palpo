@@ -32,7 +32,7 @@ pub fn thumbnail_request(origin: &str, args: ThumbnailReqArgs) -> SendResult<Sen
     {
         let mut query = url.query_pairs_mut();
         if let Some(method) = args.method {
-            query.append_pair("method", &method.to_string());
+            query.append_pair("method", method.as_ref());
         }
         if let Some(animated) = args.animated {
             query.append_pair("animated", if animated { "true" } else { "false" });
