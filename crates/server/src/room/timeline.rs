@@ -6,12 +6,11 @@ use horme::{OptionalExtension as _, RunQueryDsl};
 use serde::Deserialize;
 
 use crate::core::Seqnum;
+use crate::core::events::TimelineEventType;
 use crate::core::events::push_rules::{PushRulesEvent, PushRulesEventContent};
 use crate::core::events::relation::RelationType;
-use crate::core::events::room::canonical_alias::RoomCanonicalAliasEventContent;
 use crate::core::events::room::encrypted::Relation;
 use crate::core::events::room::member::MembershipState;
-use crate::core::events::{StateEventType, TimelineEventType};
 use crate::core::identifiers::*;
 use crate::core::presence::PresenceState;
 use crate::core::push::{
@@ -750,12 +749,13 @@ async fn append_pdu_fenced(
             Vec::with_capacity(candidate_recipients.len());
         let mut outbound_pushes: Vec<(OwnedUserId, String)> = Vec::new();
 
+        let visibility = pdu.fanout_visibility(&candidate_recipients);
         for user_id in &candidate_recipients {
             let Some(input) = push_inputs.remove(user_id) else {
                 continue;
             };
             let allowed = if input.membership == "join" {
-                pdu.user_can_see(user_id).await?
+                visibility.allows(user_id).await?
             } else {
                 input.membership == "invite"
                     && input.membership_event_id == pdu.event_id
@@ -816,8 +816,9 @@ async fn append_pdu_fenced(
     }
 
     let all_appservices = crate::appservice::all().await?;
+    let service_room = super::AppserviceRoom::new(&pdu.room_id);
     for appservice in all_appservices.values() {
-        if super::appservice_in_room(&pdu.room_id, appservice).await? {
+        if service_room.includes(appservice).await? {
             crate::sending::send_pdu_appservice(appservice.registration.id.clone(), &pdu.event_id)
                 .await?;
             continue;
@@ -851,28 +852,7 @@ async fn append_pdu_fenced(
                         })
                     })
         };
-        let matching_aliases = super::local_aliases_for_room(&pdu.room_id)
-            .await
-            .unwrap_or_default()
-            .iter()
-            .any(|room_alias| appservice.aliases.is_match(room_alias.as_str()))
-            || if let Ok(pdu) =
-                super::get_state(&pdu.room_id, &StateEventType::RoomCanonicalAlias, "", None).await
-            {
-                pdu.get_content::<RoomCanonicalAliasEventContent>()
-                    .is_ok_and(|content| {
-                        content
-                            .alias
-                            .is_some_and(|alias| appservice.aliases.is_match(alias.as_str()))
-                            || content
-                                .alt_aliases
-                                .iter()
-                                .any(|alias| appservice.aliases.is_match(alias.as_str()))
-                    })
-            } else {
-                false
-            };
-
+        let matching_aliases = service_room.matches_alias(appservice).await;
         if matching_aliases || appservice.rooms.is_match(pdu.room_id.as_str()) || matching_users() {
             crate::sending::send_pdu_appservice(appservice.registration.id.clone(), &pdu.event_id)
                 .await?;

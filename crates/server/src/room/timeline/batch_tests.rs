@@ -190,3 +190,139 @@ async fn review_timeline_batch_preserves_events_and_bounds_storage_queries() {
     assert!(!spy.snapshot().iter().any(|sql| sql.contains("event_datas")));
     spy.uninstall().await;
 }
+
+#[test]
+#[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL; run alone"]
+fn fanout_reuses_before_frame_and_bridge_inputs() {
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(fanout())
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn fanout() {
+    use salvo::prelude::*;
+    use salvo::test::{ResponseExt, TestClient};
+
+    use crate::core::appservice::Registration;
+    use crate::core::{OwnedDeviceId, UserId};
+    crate::test_database::init();
+    crate::config::CONFIG
+        .set(
+            serde_json::from_value(json!({
+                "server_name": "fanout.test", "db":{"url":"unused"}, "auto_join_rooms":[]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    let service = Service::new(crate::routing::root());
+    let mut members = Vec::new();
+    for name in ["alice", "bob", "carol"] {
+        let id = UserId::parse(format!("@{name}:fanout.test")).unwrap();
+        crate::data::user::create_user(&crate::data::user::NewDbUser {
+            id: id.clone(),
+            ty: None,
+            is_admin: false,
+            is_guest: false,
+            is_local: true,
+            localpart: name.into(),
+            server_name: id.server_name().to_owned(),
+            appservice_id: None,
+            created_at: UnixMillis::now(),
+        })
+        .await
+        .unwrap();
+        crate::data::user::device::create_device(&id, &OwnedDeviceId::from("D"), name, None, None)
+            .await
+            .unwrap();
+        members.push(id);
+    }
+    let mut created = TestClient::post("http://localhost/_matrix/client/v3/createRoom")
+        .add_header("Authorization", "Bearer alice", true)
+        .json(&json!({"room_version":"11","preset":"public_chat"}))
+        .send(&service)
+        .await;
+    let result = created.take_json::<JsonValue>().await.unwrap();
+    let room: OwnedRoomId = result["room_id"].as_str().unwrap().try_into().unwrap();
+    for name in ["bob", "carol"] {
+        let joined = TestClient::post(format!("http://localhost/_matrix/client/v3/join/{room}"))
+            .add_header("Authorization", format!("Bearer {name}"), true)
+            .json(&json!({}))
+            .send(&service)
+            .await;
+        assert_eq!(joined.status_code, Some(StatusCode::OK));
+    }
+    let mut response = TestClient::put(format!(
+        "http://localhost/_matrix/client/v3/rooms/{room}/send/m.room.message/fanout"
+    ))
+    .add_header("Authorization", "Bearer alice", true)
+    .json(&json!({"msgtype":"m.text","body":"fanout"}))
+    .send(&service)
+    .await;
+    let result = response.take_json::<JsonValue>().await.unwrap();
+    let event: OwnedEventId = result["event_id"].as_str().unwrap().try_into().unwrap();
+    let pdu = super::get_pdu(&event).await.unwrap();
+    let spy = SqlSpy::install().await;
+    let view = pdu.fanout_visibility(&members);
+    for user in &members {
+        assert!(view.allows(user).await.unwrap());
+    }
+    let queries = spy.snapshot();
+    assert_eq!(
+        queries
+            .iter()
+            .filter(|sql| sql.contains("before_frame_id"))
+            .count(),
+        1,
+        "{queries:?}"
+    );
+    spy.reset();
+    for user in &members {
+        assert!(view.allows(user).await.unwrap());
+    }
+    assert!(
+        !spy.snapshot()
+            .iter()
+            .any(|sql| sql.contains("INNER JOIN") && sql.contains("event_datas"))
+    );
+    let outsider = UserId::parse("@other:fanout.test").unwrap();
+    assert_eq!(
+        view.allows(&outsider).await.unwrap(),
+        pdu.user_can_see(&outsider).await.unwrap()
+    );
+    for user in &members {
+        assert!(pdu.user_can_see(user).await.unwrap());
+    }
+    let snapshot = crate::room::AppserviceRoom::new(&room);
+    spy.reset();
+    for name in ["bob", "other", "carol"] {
+        let registration: Registration = serde_json::from_value(json!({
+            "id": name, "url":"http://127.0.0.1:65530", "as_token":"as", "hs_token":"hs",
+            "sender_localpart":format!("bridge_{name}"),"rate_limited":false,
+            "namespaces":{"users":[{"exclusive":true,"regex":format!("@{name}:fanout.test")}],"aliases":[],"rooms":[]}
+        })).unwrap();
+        let app = crate::appservice::RegistrationInfo::try_from(registration).unwrap();
+        assert_eq!(snapshot.includes(&app).await.unwrap(), name != "other");
+        assert!(!snapshot.matches_alias(&app).await);
+    }
+    let queries = spy.snapshot();
+    for pattern in [
+        "state_frame_id",
+        "room_aliases",
+        "SELECT \"room_users\".\"user_id\"",
+    ] {
+        assert_eq!(
+            queries.iter().filter(|sql| sql.contains(pattern)).count(),
+            1,
+            "{queries:?}"
+        );
+    }
+}
