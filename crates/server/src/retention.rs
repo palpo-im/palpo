@@ -1,6 +1,8 @@
 //! Local MSC1763 content retention, with permanent expiry and preserved event graphs.
 use std::collections::{HashMap, HashSet};
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use diesel::prelude::*;
 use horme::RunQueryDsl;
 use serde_json::Value;
@@ -262,11 +264,82 @@ pub fn validate_local(event_type: &str, state_key: Option<&str>, content: &str) 
     Ok(())
 }
 
+static SWEEP_CANDIDATES: AtomicU64 = AtomicU64::new(0);
+static FAILED_SWEEPS: AtomicU64 = AtomicU64::new(0);
+static LAST_SUCCESS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn append_metrics(out: &mut String) {
+    use std::fmt::Write;
+    for (name, ty, value) in [
+        ("candidates_total", "counter", &SWEEP_CANDIDATES),
+        ("failures_total", "counter", &FAILED_SWEEPS),
+        ("last_success_timestamp_seconds", "gauge", &LAST_SUCCESS),
+    ] {
+        let _ = writeln!(out, "# TYPE palpo_retention_sweep_{name} {ty}");
+        let _ = writeln!(
+            out,
+            "palpo_retention_sweep_{name} {}",
+            value.load(Ordering::Relaxed)
+        );
+    }
+}
+
 pub async fn sweep() -> AppResult<()> {
     if !enabled() {
         return Ok(());
     }
+    let result = sweep_policies().await;
+    if result.is_ok() {
+        LAST_SUCCESS.store(UnixMillis::now().get() / 1000, Ordering::Relaxed);
+    } else {
+        FAILED_SWEEPS.fetch_add(1, Ordering::Relaxed);
+    }
+    result
+}
 
+#[derive(Debug, PartialEq)]
+struct SweepGroup {
+    cutoff: u64,
+    rooms: Vec<String>,
+    exclude: bool,
+}
+
+// Each room belongs to at most one scan. A short override must never
+// widen the timestamp predicate for the default population.
+fn sweep_groups(
+    default: Option<u64>,
+    overrides: HashMap<OwnedRoomId, Option<u64>>,
+) -> Vec<SweepGroup> {
+    let mut groups = std::collections::BTreeMap::<u64, Vec<String>>::new();
+    let mut excluded = Vec::new();
+    for (room, cutoff) in overrides {
+        if cutoff == default {
+            continue;
+        }
+        if default.is_some() {
+            excluded.push(room.to_string());
+        }
+        if let Some(cutoff) = cutoff {
+            groups.entry(cutoff).or_default().push(room.to_string());
+        }
+    }
+    let mut scans = Vec::new();
+    if let Some(cutoff) = default {
+        scans.push(SweepGroup {
+            cutoff,
+            rooms: excluded,
+            exclude: true,
+        });
+    }
+    scans.extend(groups.into_iter().map(|(cutoff, rooms)| SweepGroup {
+        cutoff,
+        rooms,
+        exclude: false,
+    }));
+    scans
+}
+
+async fn sweep_policies() -> AppResult<()> {
     let now = UnixMillis::now().get();
     let conf = &config::get().retention;
     let default_cutoff = conf
@@ -302,36 +375,21 @@ pub async fn sweep() -> AppResult<()> {
         explicit_cutoffs.insert(room_id, cutoff);
     }
 
-    let Some(max_cutoff) = default_cutoff
-        .into_iter()
-        .chain(explicit_cutoffs.values().copied().flatten())
-        .max()
-    else {
-        return Ok(());
-    };
-    let sql_max_cutoff = UnixMillis(max_cutoff.min(i64::MAX as u64));
+    let mut failed = false;
+    for group in sweep_groups(default_cutoff, explicit_cutoffs) {
+        failed |= sweep_group(group).await?;
+    }
+    if failed {
+        return Err(AppError::internal(
+            "One or more retention events could not be purged",
+        ));
+    }
+    Ok(())
+}
 
-    let active_only_rooms: Option<Vec<String>> = if default_cutoff.is_none() {
-        let rooms: Vec<String> = explicit_cutoffs
-            .iter()
-            .filter_map(|(room_id, cutoff)| cutoff.map(|_| room_id.to_string()))
-            .collect();
-        if rooms.is_empty() {
-            return Ok(());
-        }
-        Some(rooms)
-    } else {
-        None
-    };
-    let inactive_rooms: Vec<String> = if default_cutoff.is_some() {
-        explicit_cutoffs
-            .iter()
-            .filter_map(|(room_id, cutoff)| cutoff.is_none().then(|| room_id.to_string()))
-            .collect()
-    } else {
-        Vec::new()
-    };
-
+async fn sweep_group(group: SweepGroup) -> AppResult<bool> {
+    let mut failed = false;
+    let sql_max_cutoff = UnixMillis(group.cutoff.min(i64::MAX as u64));
     let mut cursor = i64::MIN;
     loop {
         let mut query = events::table
@@ -345,60 +403,42 @@ pub async fn sweep() -> AppResult<()> {
                 "NOT EXISTS (SELECT 1 FROM event_forward_extremities WHERE event_forward_extremities.room_id = events.room_id AND event_forward_extremities.event_id = events.id)",
             ))
             .into_boxed();
-        if let Some(rooms) = &active_only_rooms {
-            query = query.filter(events::room_id.eq_any(rooms));
-        } else if !inactive_rooms.is_empty() {
-            query = query.filter(diesel::dsl::not(events::room_id.eq_any(&inactive_rooms)));
+        if !group.exclude {
+            query = query.filter(events::room_id.eq_any(&group.rooms));
+        } else if !group.rooms.is_empty() {
+            query = query.filter(diesel::dsl::not(events::room_id.eq_any(&group.rooms)));
         }
 
         let batch = query
             .order(events::sn.asc())
             .limit(200)
-            .select((
-                events::id,
-                events::room_id,
-                events::sn,
-                events::origin_server_ts,
-            ))
-            .load::<(OwnedEventId, OwnedRoomId, i64, UnixMillis)>(&mut crate::data::db())
+            .select((events::id, events::room_id, events::sn))
+            .load::<(OwnedEventId, OwnedRoomId, i64)>(&mut crate::data::db())
             .await?;
-        if batch.is_empty() {
+        let Some(last) = batch.last() else {
             break;
-        }
-
-        let mut eligible_ids = Vec::with_capacity(batch.len());
-        let mut eligible_events = Vec::with_capacity(batch.len());
-        for (event_id, room_id, sn, origin_server_ts) in batch {
-            cursor = sn;
-            let room_cutoff = explicit_cutoffs
-                .get(&room_id)
-                .copied()
-                .unwrap_or(default_cutoff);
-            if room_cutoff.is_some_and(|cutoff| origin_server_ts.get() <= cutoff) {
-                eligible_ids.push(event_id.clone());
-                eligible_events.push((event_id, room_id));
-            }
-        }
-
-        if !eligible_ids.is_empty() {
-            let mut payloads: HashMap<OwnedEventId, Value> = event_datas::table
-                .filter(event_datas::event_id.eq_any(&eligible_ids))
-                .select((event_datas::event_id, event_datas::json_data))
-                .load::<(OwnedEventId, Value)>(&mut crate::data::db())
-                .await?
-                .into_iter()
-                .collect();
-            for (event_id, room_id) in eligible_events {
-                if let Some(mut json) = payloads.remove(&event_id)
-                    && let Err(error) = sanitize_json(&event_id, &room_id, &mut json).await
-                {
-                    tracing::error!(?error, %event_id, "message retention could not purge event; will retry");
-                }
+        };
+        cursor = last.2;
+        SWEEP_CANDIDATES.fetch_add(batch.len() as u64, Ordering::Relaxed);
+        let eligible_ids: Vec<_> = batch.iter().map(|(id, _, _)| id).collect();
+        let mut payloads: HashMap<OwnedEventId, Value> = event_datas::table
+            .filter(event_datas::event_id.eq_any(&eligible_ids))
+            .select((event_datas::event_id, event_datas::json_data))
+            .load::<(OwnedEventId, Value)>(&mut crate::data::db())
+            .await?
+            .into_iter()
+            .collect();
+        for (event_id, room_id, _) in batch {
+            if let Some(mut json) = payloads.remove(&event_id)
+                && let Err(error) = sanitize_json(&event_id, &room_id, &mut json).await
+            {
+                failed = true;
+                tracing::error!(?error, %event_id, "message retention could not purge event; will retry");
             }
         }
         tokio::task::yield_now().await;
     }
-    Ok(())
+    Ok(failed)
 }
 
 pub fn start() {
@@ -417,6 +457,31 @@ pub fn start() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retention_short_override_does_not_expand_default_scan() {
+        let room = |name: &str| OwnedRoomId::try_from(format!("!{name}:example.org")).unwrap();
+        let overrides = HashMap::from([
+            (room("short"), Some(99)),
+            (room("other"), Some(99)),
+            (room("off"), None),
+            (room("default"), Some(10)),
+        ]);
+        let scans = sweep_groups(Some(10), overrides.clone());
+        assert_eq!(scans.len(), 2);
+        assert!(scans[0].exclude);
+        assert_eq!(scans[0].cutoff, 10);
+        assert_eq!(scans[0].rooms.len(), 3);
+        assert!(scans[0].rooms.contains(&room("off").to_string()));
+        assert!(!scans[1].exclude);
+        assert_eq!(scans[1].cutoff, 99);
+        assert_eq!(scans[1].rooms.len(), 2);
+        assert!(
+            sweep_groups(None, overrides)
+                .iter()
+                .all(|g| !g.exclude && !g.rooms.contains(&room("off").to_string()))
+        );
+    }
+
     #[test]
     fn retention_expiry_boundaries_and_future_timestamps() {
         assert!(!lifetime_elapsed(1000, 100, 1099));
