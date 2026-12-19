@@ -344,8 +344,29 @@ async fn expiry_policy_changes_and_restart_recovery() {
         .await,
     )
     .await;
+    // A failing scan must not advance the last-success gauge. The empty
+    // database is dedicated to this test, so no other worker sees the rename.
+    let failures = FAILED_SWEEPS.load(Ordering::Relaxed);
+    let last_success = LAST_SUCCESS.load(Ordering::Relaxed);
+    diesel::sql_query("ALTER TABLE event_retention_expired RENAME TO unavailable_expiry")
+        .execute(&mut crate::data::db())
+        .await
+        .unwrap();
+    let failed = sweep().await;
+    diesel::sql_query("ALTER TABLE unavailable_expiry RENAME TO event_retention_expired")
+        .execute(&mut crate::data::db())
+        .await
+        .unwrap();
+    assert!(failed.is_err());
+    assert_eq!(FAILED_SWEEPS.load(Ordering::Relaxed), failures + 1);
+    assert_eq!(LAST_SUCCESS.load(Ordering::Relaxed), last_success);
     sweep().await.unwrap();
     sweep().await.unwrap();
+    let mut metrics = String::new();
+    append_metrics(&mut metrics);
+    assert!(metrics.contains("palpo_retention_sweep_failures_total 1\n"));
+    assert!(LAST_SUCCESS.load(Ordering::Relaxed) > 0);
+    assert!(SWEEP_CANDIDATES.load(Ordering::Relaxed) > 0);
     assert!(was_expired(&terminal_id).await.unwrap());
     let restart = std::process::Command::new(std::env::current_exe().unwrap())
         .arg("retention_restart_probe")
