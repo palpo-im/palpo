@@ -10,6 +10,8 @@ use crate::config::StorageConfig;
 static STORAGE: OnceLock<PreparedStorage> = OnceLock::new();
 
 pub(crate) struct PreparedStorage {
+    #[cfg(windows)]
+    filesystem: bool,
     operator: Operator,
     redirect: Option<RedirectConfig>,
 }
@@ -42,6 +44,8 @@ impl PreparedStorage {
             _ => None,
         };
         Ok(Self {
+            #[cfg(windows)]
+            filesystem: matches!(config, StorageConfig::Fs { .. }),
             operator: op,
             redirect,
         })
@@ -154,12 +158,22 @@ fn build_s3_operator(
 
 /// Build the storage key for a media file.
 pub fn media_key(server_name: &str, media_id: &str) -> String {
+    // A Matrix origin can include a port or an IPv6 literal. Windows
+    // filesystems reject colons in directory components. Keep S3 keys
+    // unchanged so the same bucket remains portable across hosts.
+    #[cfg(windows)]
+    if server_name.contains(':') && STORAGE.get().is_some_and(|storage| storage.filesystem) {
+        return format!("media/{}/{media_id}", server_name.replace(':', "%3A"));
+    }
     format!("media/{server_name}/{media_id}")
 }
 
 /// Build the storage key for a thumbnail file.
 pub fn thumbnail_key(server_name: &str, media_id: &str, thumbnail_id: i64) -> String {
-    format!("media/{server_name}/{media_id}.thumbnails/{thumbnail_id}")
+    format!(
+        "{}.thumbnails/{thumbnail_id}",
+        media_key(server_name, media_id)
+    )
 }
 
 /// Write bytes to storage.
