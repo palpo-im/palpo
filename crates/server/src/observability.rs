@@ -434,6 +434,10 @@ fn escape_prometheus_label(input: &str) -> String {
 pub async fn prometheus_metrics() -> String {
     let diag = check().await;
     let mut out = String::with_capacity(2048);
+    #[cfg(feature = "unstable-msc1763")]
+    if crate::retention::enabled() {
+        crate::retention::append_metrics(&mut out);
+    }
 
     let bool_gauge = |flag: bool| u8::from(flag);
 
