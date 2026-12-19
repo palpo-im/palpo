@@ -1,6 +1,4 @@
-#[cfg(feature = "unstable-msc4495")]
-use std::collections::BTreeSet;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::pending;
 use std::panic::AssertUnwindSafe;
 use std::sync::OnceLock;
@@ -174,6 +172,7 @@ async fn process(receiver: &mut mpsc::Receiver<super::WakeupMessage>) -> AppResu
         >,
     >::new();
     let mut statuses = HashMap::<OutgoingKind, TransactionStatus>::new();
+    let mut deadlines = RetryDeadlines::default();
     let mut queue = VecDeque::new();
     let mut queued = HashSet::new();
     let mut pending_wakeups = HashSet::new();
@@ -209,27 +208,7 @@ async fn process(receiver: &mut mpsc::Receiver<super::WakeupMessage>) -> AppResu
         // backoff/lease deadline. Move them to the tail, so an always-busy
         // destination cannot monopolize a released slot while others wait.
         let now = Instant::now();
-        let due: Vec<_> = statuses
-            .iter()
-            .filter_map(|(kind, status)| match status {
-                TransactionStatus::Failed(tries, at) if at.elapsed() >= retry_backoff(*tries) => {
-                    Some((kind.clone(), Some(*tries)))
-                }
-                TransactionStatus::Deferred(wake_at) if *wake_at <= now => {
-                    Some((kind.clone(), None))
-                }
-                _ => None,
-            })
-            .collect();
-        for (kind, maybe_tries) in due {
-            match maybe_tries {
-                Some(tries) => {
-                    statuses.insert(kind.clone(), TransactionStatus::Retrying(tries));
-                }
-                None => {
-                    statuses.remove(&kind);
-                }
-            }
+        while let Some(kind) = deadlines.pop_due(&mut statuses, now) {
             if queued.insert(kind.clone()) {
                 queue.push_back(kind);
             }
@@ -266,7 +245,7 @@ async fn process(receiver: &mut mpsc::Receiver<super::WakeupMessage>) -> AppResu
                 .boxed(),
             );
         }
-        let retry_delay = next_retry_delay(&statuses);
+        let retry_delay = deadlines.next_delay();
         tokio::select! {
             Some((kind, result)) = futures.next() => {
                 match result {
@@ -285,11 +264,11 @@ async fn process(receiver: &mut mpsc::Receiver<super::WakeupMessage>) -> AppResu
                     Ok(DestinationOutcome::Deferred(delay)) => {
                         let _ = pending_wakeups.remove(&kind);
                         let wake_at = Instant::now() + delay.max(Duration::from_millis(10));
-                        statuses.insert(kind, TransactionStatus::Deferred(wake_at));
+                        deadlines.schedule(&mut statuses, kind, 0, wake_at);
                     }
                     Err((_, next_tries)) => {
                         pending_wakeups.remove(&kind);
-                        statuses.insert(kind, TransactionStatus::Failed(next_tries, Instant::now()));
+                        deadlines.schedule(&mut statuses, kind, next_tries, Instant::now() + retry_backoff(next_tries));
                     }
                 }
             }
@@ -310,9 +289,9 @@ async fn process(receiver: &mut mpsc::Receiver<super::WakeupMessage>) -> AppResu
                         crate::observability::worker_ready();
                         for kind in kinds {
                             // `queued_kinds` excludes destinations with an active lease or
-                            // active persisted backoff; clear stale Failed or Deferred entries
+                            // active persisted backoff; remove stale retry deadlines
                             // once persisted backoff elapses or is reset via admin API.
-                            clear_stale_sweep_status(&kind, &mut statuses);
+                            deadlines.clear(&mut statuses, &kind);
                             enqueue_destination(kind, &mut queue, &mut queued, &statuses, &mut pending_wakeups);
                         }
                     }
@@ -332,15 +311,56 @@ async fn process(receiver: &mut mpsc::Receiver<super::WakeupMessage>) -> AppResu
     }
 }
 
-fn clear_stale_sweep_status(
-    kind: &OutgoingKind,
-    statuses: &mut HashMap<OutgoingKind, TransactionStatus>,
-) {
-    if matches!(
-        statuses.get(kind),
-        Some(TransactionStatus::Failed(_, _) | TransactionStatus::Deferred(_))
+/// One entry per waiting destination. A sweep can cancel persisted backoff
+/// early, so remove its old deadline rather than leaving stale timers around.
+#[derive(Default)]
+struct RetryDeadlines(BTreeSet<(Instant, OutgoingKind)>);
+
+impl RetryDeadlines {
+    fn schedule(
+        &mut self,
+        statuses: &mut HashMap<OutgoingKind, TransactionStatus>,
+        kind: OutgoingKind,
+        tries: u32,
+        at: Instant,
     ) {
-        statuses.remove(kind);
+        self.clear(statuses, &kind);
+        self.0.insert((at, kind.clone()));
+        statuses.insert(kind, TransactionStatus::Waiting(tries, at));
+    }
+
+    fn clear(
+        &mut self,
+        statuses: &mut HashMap<OutgoingKind, TransactionStatus>,
+        kind: &OutgoingKind,
+    ) {
+        if let Some(TransactionStatus::Waiting(_, at)) = statuses.get(kind) {
+            self.0.remove(&(*at, kind.clone()));
+            statuses.remove(kind);
+        }
+    }
+
+    fn next_delay(&self) -> Option<Duration> {
+        self.0
+            .first()
+            .map(|(at, _)| at.saturating_duration_since(Instant::now()))
+    }
+
+    fn pop_due(
+        &mut self,
+        statuses: &mut HashMap<OutgoingKind, TransactionStatus>,
+        now: Instant,
+    ) -> Option<OutgoingKind> {
+        if self.0.first()?.0 > now {
+            return None;
+        }
+        let (_, kind) = self.0.pop_first()?;
+        if let Some(TransactionStatus::Waiting(tries, _)) = statuses.remove(&kind)
+            && tries > 0
+        {
+            statuses.insert(kind.clone(), TransactionStatus::Retrying(tries));
+        }
+        Some(kind)
     }
 }
 
@@ -570,21 +590,22 @@ async fn destination_transaction_with_lease_options(
     }
 }
 
-async fn run_leased_destination_transaction(
+async fn prepare_destination_batch(
     kind: &OutgoingKind,
     lease: &data::sending::DestinationLease,
-) -> AppResult<LeasedStepOutcome> {
-    let mut claimed = super::active_requests_for(kind).await?;
+) -> AppResult<Option<super::PendingBatch>> {
+    let (mut claimed, mut window) = super::active_batch(kind).await?;
     if claimed.is_empty() {
         let queued = super::queued_requests(kind, super::QUEUED_REQUEST_LIMIT).await?;
         let Some(newly_claimed) = super::claim_queued_requests_for_lease(lease, &queued).await?
         else {
-            return Ok(LeasedStepOutcome::LeaseLost);
+            return Ok(None);
         };
         claimed = newly_claimed;
     }
-    let mut window = None;
-    if let OutgoingKind::Normal(server) = kind {
+    if let OutgoingKind::Normal(server) = kind
+        && window.is_none()
+    {
         let durable_edus = claimed
             .iter()
             .filter(|(_, event)| matches!(event, SendingEventType::Edu(_)))
@@ -597,12 +618,29 @@ async fn run_leased_destination_transaction(
                 super::claim_queued_requests_for_lease(lease, &[(id, SendingEventType::Flush)])
                     .await?
             else {
-                return Ok(LeasedStepOutcome::LeaseLost);
+                return Ok(None);
             };
             claimed = flush_claimed;
         }
+        // A crash before this commit has not dispatched anything yet. Once
+        // committed, all attempts replay the same window until the ACK.
+        if let Some((id, _)) = claimed.last()
+            && !selected.persist(lease, *id).await?
+        {
+            return Ok(None);
+        }
         window = Some(selected);
     }
+    Ok(Some((claimed, window)))
+}
+
+async fn run_leased_destination_transaction(
+    kind: &OutgoingKind,
+    lease: &data::sending::DestinationLease,
+) -> AppResult<LeasedStepOutcome> {
+    let Some((claimed, window)) = prepare_destination_batch(kind, lease).await? else {
+        return Ok(LeasedStepOutcome::LeaseLost);
+    };
     if claimed.is_empty() {
         #[cfg(test)]
         selection_tests::pause_empty_probe(kind).await;
@@ -615,9 +653,13 @@ async fn run_leased_destination_transaction(
     if !data::sending::is_destination_lease_active(lease).await? {
         return Ok(LeasedStepOutcome::LeaseLost);
     }
-    let rejected = super::send_events(kind.clone(), events, *ids.last().unwrap())
-        .await
-        .map_err(|(_, error)| error)?;
+    let origin_server_ts = window
+        .as_ref()
+        .map_or_else(crate::core::UnixMillis::now, |w| w.origin_server_ts);
+    let rejected =
+        super::send_events_at(kind.clone(), events, *ids.last().unwrap(), origin_server_ts)
+            .await
+            .map_err(|(_, error)| error)?;
     match acknowledge_destination_with_lease(kind, lease, window.as_ref(), &ids, &rejected).await? {
         AckOutcome::Committed => Ok(LeasedStepOutcome::Sent),
         AckOutcome::LeaseLost => Ok(LeasedStepOutcome::LeaseLost),
@@ -715,12 +757,26 @@ async fn acknowledge_destination_inner(
                     .await?;
                 data::sending::confirm_selector_position(conn, server, "receipt", &window.receipt)
                     .await?;
+                // The scheduler normally probes again in memory. Make that
+                // probe recoverable even if the last pending row disappears.
+                if window.has_more {
+                    diesel::sql_query(
+                        "INSERT INTO outgoing_requests (kind, server_id)
+                         SELECT 'normal', $1 WHERE NOT EXISTS (
+                             SELECT 1 FROM outgoing_requests WHERE kind = 'normal'
+                             AND server_id = $1 AND pdu_id IS NULL AND edu_json IS NULL
+                             AND state <> 'pending'
+                         )"
+                    )
+                    .bind::<diesel::sql_types::Text, _>(server.as_str())
+                    .execute(conn).await?;
+                }
             }
             if !rejected.is_empty() {
                 // Rotate the queue ID only after an explicit remote rejection. An ACK
                 // rollback restores the original ID and the same transport transaction.
                 diesel::sql_query(
-                    "UPDATE outgoing_requests SET id = DEFAULT, state = 'pdu_retry', \
+                    "UPDATE outgoing_requests SET id = DEFAULT, state = 'pdu_retry', data = NULL, \
                      retry_count = LEAST(retry_count, 54) + 1, last_failed_at = $1 \
                      WHERE id = ANY($2) AND state = 'pending' AND pdu_id = ANY($3)",
                 )
@@ -754,24 +810,11 @@ fn retry_backoff(tries: u32) -> Duration {
     Duration::from_millis(data::sending::retry_backoff_ms(tries) as u64)
 }
 
-fn next_retry_delay(
-    current_transaction_status: &HashMap<OutgoingKind, TransactionStatus>,
-) -> Option<Duration> {
-    let now = Instant::now();
-    current_transaction_status
-        .values()
-        .filter_map(|status| match status {
-            TransactionStatus::Failed(tries, time) => {
-                Some(retry_backoff(*tries).saturating_sub(time.elapsed()))
-            }
-            TransactionStatus::Deferred(wake_at) => Some(wake_at.saturating_duration_since(now)),
-            _ => None,
-        })
-        .min()
-}
-
-#[derive(Debug)]
-struct EduWindow {
+#[derive(Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub(super) struct EduWindow {
+    origin_server_ts: crate::core::UnixMillis,
+    has_more: bool,
+    #[serde(with = "snapshot_events")]
     events: EduVec,
     confirmed_through: Seqnum,
     // Presence pending rows are keyed by the actual presence selection bound,
@@ -779,6 +822,76 @@ struct EduWindow {
     presence_sn: Option<Seqnum>,
     device: data::sending::SelectorPosition,
     receipt: data::sending::SelectorPosition,
+}
+
+// Keep the original JSON text byte-for-byte for the transaction digest,
+// without expanding it to an array of integers in the queue.
+mod snapshot_events {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(
+        events: &[Vec<u8>],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let json = events
+            .iter()
+            .map(|event| std::str::from_utf8(event))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(serde::ser::Error::custom)?;
+        serializer.collect_seq(json)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<Vec<u8>>, D::Error> {
+        Ok(Vec::<String>::deserialize(deserializer)?
+            .into_iter()
+            .map(String::into_bytes)
+            .collect())
+    }
+}
+
+impl EduWindow {
+    // Only the tail row carries this snapshot. Legacy data is empty or a
+    // duplicate of edu_json. The prefix cannot collide with a JSON EDU.
+    const PREFIX: &'static [u8] = b"palpo-edu-v1:";
+
+    pub(super) fn decode(data: &[u8]) -> AppResult<Option<Self>> {
+        Ok(data
+            .strip_prefix(Self::PREFIX)
+            .map(serde_json::from_slice)
+            .transpose()?)
+    }
+
+    fn encode(&self) -> AppResult<Vec<u8>> {
+        let mut bytes = Self::PREFIX.to_vec();
+        serde_json::to_writer(&mut bytes, self)?;
+        Ok(bytes)
+    }
+
+    /// Persist all dynamic inputs to federation_batch_id alongside the
+    /// claimed IDs. PDU payloads still go through retention/redaction on
+    /// every attempt; never create an additional copy of message content.
+    async fn persist(&self, lease: &data::sending::DestinationLease, id: i64) -> AppResult<bool> {
+        use crate::data::schema::outgoing_requests;
+        let bytes = self.encode()?;
+        data::connect()
+            .transaction::<_, crate::AppError, _>(async |conn| {
+                if !data::sending::verify_destination_lease_in_tx(conn, lease).await? {
+                    return Ok(false);
+                }
+                let updated = diesel::update(
+                    outgoing_requests::table
+                        .find(id)
+                        .filter(outgoing_requests::state.eq("pending")),
+                )
+                .set(outgoing_requests::data.eq(bytes))
+                .execute(conn)
+                .await?;
+                Ok(updated == 1)
+            })
+            .await
+    }
 }
 
 async fn select_edus_device_changes(
@@ -1096,6 +1209,8 @@ async fn select_edu_window(server: &ServerName, slots: usize) -> AppResult<EduWi
         data::sending::selector_positions(server, since.saturating_sub(1)).await?;
     if slots == 0 {
         return Ok(EduWindow {
+            origin_server_ts: crate::core::UnixMillis::now(),
+            has_more: true,
             events: EduVec::new(),
             confirmed_through: since.saturating_sub(1),
             presence_sn: None,
@@ -1138,6 +1253,8 @@ async fn select_edu_window(server: &ServerName, slots: usize) -> AppResult<EduWi
         confirmed_through = confirmed_through.min(since.saturating_sub(1));
     }
     Ok(EduWindow {
+        origin_server_ts: crate::core::UnixMillis::now(),
+        has_more: confirmed_through < max,
         events,
         confirmed_through,
         presence_sn,
@@ -1149,6 +1266,32 @@ async fn select_edu_window(server: &ServerName, slots: usize) -> AppResult<EduWi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn federation_snapshot_preserves_wire_bytes_and_rejects_corruption() {
+        let legacy = br#"{ "content": {}, "edu_type":"m.receipt" }"#;
+        assert_eq!(EduWindow::decode(legacy).unwrap(), None);
+        assert_eq!(EduWindow::decode(&[]).unwrap(), None);
+        let snapshot = EduWindow {
+            origin_server_ts: crate::core::UnixMillis(42),
+            has_more: true,
+            events: vec![
+                legacy.to_vec(),
+                r#"{"status_msg":"再见"}"#.as_bytes().to_vec(),
+            ],
+            confirmed_through: 17,
+            presence_sn: Some(22),
+            device: data::sending::SelectorPosition {
+                sn: 18,
+                token: Some("@user:example.org".into()),
+            },
+            receipt: data::sending::SelectorPosition::complete(21),
+        };
+        let mut bytes = snapshot.encode().unwrap();
+        assert_eq!(EduWindow::decode(&bytes).unwrap().unwrap(), snapshot);
+        bytes.pop();
+        assert!(EduWindow::decode(&bytes).is_err());
+    }
 
     #[test]
     fn edu_selection_resumes_after_cursor_and_starts_fresh_without_one() {
@@ -1169,25 +1312,28 @@ mod tests {
     }
 
     #[test]
-    fn next_retry_delay_returns_zero_for_due_failed_transaction() {
+    fn next_retry_delay_orders_ties_and_cancels_reset_destinations() {
         let mut statuses = HashMap::new();
-        statuses.insert(
-            OutgoingKind::Normal(OwnedServerName::try_from("remote.example").unwrap()),
-            TransactionStatus::Failed(1, Instant::now() - Duration::from_secs(31)),
-        );
-
-        assert_eq!(next_retry_delay(&statuses), Some(Duration::ZERO));
-    }
-
-    #[test]
-    fn next_retry_delay_ignores_non_failed_transactions() {
-        let mut statuses = HashMap::new();
-        statuses.insert(
-            OutgoingKind::Normal(OwnedServerName::try_from("remote.example").unwrap()),
-            TransactionStatus::Running,
-        );
-
-        assert_eq!(next_retry_delay(&statuses), None);
+        let mut deadlines = RetryDeadlines::default();
+        let now = Instant::now();
+        let a = OutgoingKind::Appservice("a".into());
+        let b = OutgoingKind::Appservice("b".into());
+        deadlines.schedule(&mut statuses, a.clone(), 2, now);
+        deadlines.schedule(&mut statuses, b.clone(), 0, now);
+        assert_eq!(deadlines.next_delay(), Some(Duration::ZERO));
+        assert_eq!(deadlines.pop_due(&mut statuses, now), Some(a.clone()));
+        assert!(matches!(
+            statuses.get(&a),
+            Some(TransactionStatus::Retrying(2))
+        ));
+        assert_eq!(deadlines.pop_due(&mut statuses, now), Some(b.clone()));
+        assert!(!statuses.contains_key(&b));
+        deadlines.schedule(&mut statuses, b.clone(), 1, now);
+        deadlines.schedule(&mut statuses, b.clone(), 2, now + Duration::from_secs(60));
+        assert_eq!(deadlines.pop_due(&mut statuses, now), None);
+        deadlines.clear(&mut statuses, &b);
+        assert_eq!(deadlines.next_delay(), None);
+        assert!(!statuses.contains_key(&b));
     }
 
     #[tokio::test]

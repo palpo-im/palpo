@@ -797,11 +797,15 @@ async fn run_review() {
         let mut queue = VecDeque::new();
         let mut queued = HashSet::new();
         let mut pending_wakeups = HashSet::new();
-        statuses.insert(
+        let mut deadlines = RetryDeadlines::default();
+        deadlines.schedule(
+            &mut statuses,
             normal_kind.clone(),
-            TransactionStatus::Deferred(Instant::now() + Duration::from_secs(86_400)),
+            0,
+            Instant::now() + Duration::from_secs(86_400),
         );
-        clear_stale_sweep_status(&normal_kind, &mut statuses);
+        deadlines.clear(&mut statuses, &normal_kind);
+        assert_eq!(deadlines.next_delay(), None);
         enqueue_destination(
             normal_kind.clone(),
             &mut queue,
