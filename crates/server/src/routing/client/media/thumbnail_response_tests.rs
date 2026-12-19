@@ -27,7 +27,11 @@ impl Handler for Peer {
         res: &mut Response,
         _ctrl: &mut FlowCtrl,
     ) {
-        assert!(req.uri().path().starts_with("/_matrix/media/v3/thumbnail/"));
+        let federation = req
+            .uri()
+            .path()
+            .starts_with("/_matrix/federation/v1/media/thumbnail/");
+        assert!(federation || req.uri().path().starts_with("/_matrix/media/v3/thumbnail/"));
         assert!(
             req.headers()["authorization"]
                 .to_str()
@@ -35,6 +39,27 @@ impl Handler for Peer {
                 .starts_with("X-Matrix ")
         );
         self.0.fetch_add(1, Ordering::SeqCst);
+        if federation {
+            let query = req.uri().query().unwrap();
+            assert!(query.contains("method=crop") && query.contains("animated=false"));
+            if req.uri().path().ends_with("/old") {
+                res.status_code(StatusCode::NOT_FOUND);
+                res.render(Json(
+                    json!({"errcode":"M_UNRECOGNIZED","error":"legacy peer"}),
+                ));
+                return;
+            }
+            assert!(req.uri().path().ends_with("/png-authed"));
+            res.add_header("Content-Type", "multipart/mixed; boundary=test", true)
+                .unwrap();
+            res.add_header("Set-Cookie", "untrusted=1", true).unwrap();
+            let mut body = b"--test\r\nContent-Type: application/json\r\n\r\n{}\r\n--test\r\nContent-Type: image/png\r\n\r\n".to_vec();
+            body.extend_from_slice(IMAGE);
+            body.extend_from_slice(b"\r\n--test--\r\n");
+            res.write_body(body).unwrap();
+            return;
+        }
+        assert!(!req.uri().path().ends_with("/png-authed"));
         let html = req.uri().path().ends_with("/html");
         res.add_header(
             "Content-Type",
@@ -158,10 +183,12 @@ async fn run() {
     for (prefix, media, authenticated) in [
         ("/_matrix/media/v3", "png", false),
         ("/_matrix/client/v1/media", "png-authed", true),
+        ("/_matrix/client/v1/media", "png-authed", true), // served from cache
+        ("/_matrix/client/v1/media", "old", true),
         ("/_matrix/media/v3", "html", false),
     ] {
         let request = TestClient::get(format!(
-            "http://localhost{prefix}/thumbnail/127.0.0.1:{}/{media}?width=32&height=32",
+            "http://localhost{prefix}/thumbnail/127.0.0.1:{}/{media}?width=32&height=32&method=crop",
             address.port()
         ));
         let request = if authenticated {
@@ -207,6 +234,6 @@ async fn run() {
         let body = response.take_bytes(None).await.unwrap();
         assert_eq!(body.as_ref(), if media == "html" { HTML } else { IMAGE });
     }
-    assert_eq!(requests.load(Ordering::SeqCst), 3);
+    assert_eq!(requests.load(Ordering::SeqCst), 5);
     peer.abort();
 }
