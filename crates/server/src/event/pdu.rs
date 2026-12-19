@@ -123,82 +123,158 @@ impl SnPduEvent {
     }
 
     pub async fn user_can_see(&self, user_id: &UserId) -> AppResult<bool> {
+        self.fanout_visibility(&[]).allows(user_id).await
+    }
+
+    pub(crate) fn fanout_visibility<'a>(
+        &'a self,
+        candidates: &'a [OwnedUserId],
+    ) -> FanoutVisibility<'a> {
+        FanoutVisibility {
+            event: self,
+            candidates,
+            cache: Default::default(),
+            joined: Default::default(),
+        }
+    }
+}
+
+enum Visibility {
+    World,
+    Restricted {
+        frame_id: i64,
+        history_visibility: HistoryVisibility,
+        after_history_visibility: Option<HistoryVisibility>,
+    },
+}
+
+pub(crate) struct FanoutVisibility<'a> {
+    event: &'a SnPduEvent,
+    candidates: &'a [OwnedUserId],
+    cache: tokio::sync::OnceCell<Option<Visibility>>,
+    joined: tokio::sync::OnceCell<std::collections::HashSet<String>>,
+}
+
+async fn joined_at_event(
+    frame_id: i64,
+    candidates: &[OwnedUserId],
+) -> AppResult<std::collections::HashSet<String>> {
+    let layers = state::load_frame_info_arc(frame_id).await?;
+    let frame = &layers.last().expect("one state layer").full_state;
+    let mut joined = std::collections::HashSet::new();
+    for chunk in candidates.chunks(256) {
+        let fields = room_state_fields::table
+            .filter(room_state_fields::event_ty.eq("m.room.member"))
+            .filter(room_state_fields::state_key.eq_any(chunk.iter().map(|id| id.as_str())))
+            .select((room_state_fields::id, room_state_fields::state_key))
+            .load::<(i64, String)>(&mut crate::data::db())
+            .await?;
+        let keys: std::collections::HashMap<_, _> = fields
+            .into_iter()
+            .filter_map(|(field_id, key)| {
+                Some((
+                    state::find_compressed_event(frame, field_id)?.event_sn(),
+                    key,
+                ))
+            })
+            .collect();
+        if keys.is_empty() {
+            continue;
+        }
+        let ids = event_points::table
+            .filter(event_points::event_sn.eq_any(keys.keys().copied()))
+            .select(event_points::event_id)
+            .load::<OwnedEventId>(&mut crate::data::db())
+            .await?;
+        for pdu in crate::room::timeline::get_pdus(&ids).await? {
+            if let Some(key) = keys.get(&pdu.event_sn)
+                && pdu.event_ty == TimelineEventType::RoomMember
+                && pdu.state_key.as_deref() == Some(key.as_str())
+                && pdu.get_content::<RoomMemberEventContent>()?.membership == MembershipState::Join
+            {
+                joined.insert(key.clone());
+            }
+        }
+    }
+    Ok(joined)
+}
+
+impl FanoutVisibility<'_> {
+    pub(crate) async fn allows(&self, user_id: &UserId) -> AppResult<bool> {
         #[cfg(feature = "unstable-msc1763")]
         if crate::retention::is_expired(
-            &self.event_id,
-            &self.room_id,
-            self.state_key.as_deref(),
-            self.origin_server_ts,
+            &self.event.event_id,
+            &self.event.room_id,
+            self.event.state_key.as_deref(),
+            self.event.origin_server_ts,
         )
         .await?
         {
             return Ok(false);
         }
         // A policy refusal must not be bypassed by the own-membership exception.
-        if self.rejection_reason.is_some() {
+        if self.event.rejection_reason.is_some() {
             return Ok(false);
         }
         // Clients must always be able to observe their own membership transitions.
         // In particular, a `knock` -> `leave` transition would otherwise be hidden
         // by shared history visibility because neither side is a joined membership.
         // The event only describes the requesting user's own membership/profile.
-        if self.event_ty == TimelineEventType::RoomMember
-            && self.state_key.as_deref() == Some(user_id.as_str())
+        if self.event.event_ty == TimelineEventType::RoomMember
+            && self.event.state_key.as_deref() == Some(user_id.as_str())
         {
             return Ok(true);
         }
         // MSC4354: any joined user may see an event while it is sticky, regardless of
         // history visibility.
-        if crate::event::sticky::user_can_see_while_sticky(self, user_id).await? {
+        if crate::event::sticky::user_can_see_while_sticky(self.event, user_id).await? {
             return Ok(true);
         }
 
-        let frame_id = match state::get_pdu_before_frame_id(&self.event_id).await {
-            Ok(frame_id) => frame_id,
-            // Non-state event frames have always been immutable because `save_state`
-            // only rewrites events present in the state map. They are a safe fallback
-            // for data written before `before_frame_id` existed. Legacy state events
-            // deliberately fail closed instead of risking future-state disclosure.
-            Err(e) if e.is_not_found() && self.state_key.is_none() => {
-                match state::get_pdu_frame_id(&self.event_id).await {
-                    Ok(frame_id) => frame_id,
-                    Err(e) if e.is_not_found() => return Ok(false),
-                    Err(e) => return Err(e),
-                }
-            }
-            Err(e) if e.is_not_found() => return Ok(false),
-            Err(e) => return Err(e),
-        };
-        let state::StateBefore::Resolved(history_visibility) =
-            state::history_visibility_before(self, frame_id).await?
-        else {
+        let visibility = self
+            .cache
+            .get_or_try_init(|| self.event.visibility())
+            .await?;
+        let Some(visibility) = visibility else {
             return Ok(false);
         };
-        let after_history_visibility = (self.event_ty == TimelineEventType::RoomHistoryVisibility)
-            .then(|| {
-                self.get_content::<RoomHistoryVisibilityEventContent>()
-                    .map(|content| content.history_visibility)
-                    .unwrap_or(HistoryVisibility::Shared)
-            });
-        if history_visibility == HistoryVisibility::WorldReadable
-            || after_history_visibility == Some(HistoryVisibility::WorldReadable)
+        let Visibility::Restricted {
+            frame_id,
+            history_visibility,
+            after_history_visibility,
+        } = visibility
+        else {
+            return Ok(true);
+        };
+        let frame_id = *frame_id;
+        // Only use actual room member PDUs selected from this immutable before-frame.
+        // Current membership is insufficient for historical visibility.
+        if self.candidates.len() > 1
+            && self.event.state_key.is_none()
+            && self.event.sticky_duration_ms().is_none()
+            && self
+                .joined
+                .get_or_try_init(|| Box::pin(joined_at_event(frame_id, self.candidates)))
+                .await?
+                .contains(user_id.as_str())
         {
             return Ok(true);
         }
-        let after_membership = (self.event_ty == TimelineEventType::RoomMember
-            && self.state_key.as_deref() == Some(user_id.as_str()))
+        let after_membership = (self.event.event_ty == TimelineEventType::RoomMember
+            && self.event.state_key.as_deref() == Some(user_id.as_str()))
         .then(|| {
-            self.get_content::<RoomMemberEventContent>()
+            self.event
+                .get_content::<RoomMemberEventContent>()
                 .ok()
                 .map(|content| content.membership)
         })
         .flatten();
-        let uses_shared_visibility = state::uses_shared_history_visibility(&history_visibility)
+        let uses_shared_visibility = state::uses_shared_history_visibility(history_visibility)
             || after_history_visibility
                 .as_ref()
                 .is_some_and(state::uses_shared_history_visibility);
         let state::StateBefore::Resolved(membership) =
-            state::user_membership_before(self, frame_id, user_id).await?
+            state::user_membership_before(self.event, frame_id, user_id).await?
         else {
             return Ok(false);
         };
@@ -209,23 +285,70 @@ impl SnPduEvent {
             return Ok(true);
         }
         let joined_after = uses_shared_visibility
-            && room::user::joined_after(user_id, &self.room_id, &self.event_id, self.depth).await?;
+            && room::user::joined_after(
+                user_id,
+                &self.event.room_id,
+                &self.event.event_id,
+                self.event.depth,
+            )
+            .await?;
 
         Ok(
-            state::history_visibility_allows(
-                &history_visibility,
-                membership.as_ref(),
-                joined_after,
-            ) || after_history_visibility.as_ref().is_some_and(|visibility| {
-                state::history_visibility_allows(visibility, membership.as_ref(), joined_after)
-            }) || after_membership.as_ref().is_some_and(|membership| {
-                state::history_visibility_allows(
-                    &history_visibility,
-                    Some(membership),
-                    joined_after,
-                )
-            }),
+            state::history_visibility_allows(history_visibility, membership.as_ref(), joined_after)
+                || after_history_visibility.as_ref().is_some_and(|visibility| {
+                    state::history_visibility_allows(visibility, membership.as_ref(), joined_after)
+                })
+                || after_membership.as_ref().is_some_and(|membership| {
+                    state::history_visibility_allows(
+                        history_visibility,
+                        Some(membership),
+                        joined_after,
+                    )
+                }),
         )
+    }
+}
+
+impl SnPduEvent {
+    async fn visibility(&self) -> AppResult<Option<Visibility>> {
+        let frame_id = match state::get_pdu_before_frame_id(&self.event_id).await {
+            Ok(frame_id) => frame_id,
+            // Non-state event frames have always been immutable because `save_state`
+            // only rewrites events present in the state map. They are a safe fallback
+            // for data written before `before_frame_id` existed. Legacy state events
+            // deliberately fail closed instead of risking future-state disclosure.
+            Err(e) if e.is_not_found() && self.state_key.is_none() => {
+                match state::get_pdu_frame_id(&self.event_id).await {
+                    Ok(frame_id) => frame_id,
+                    Err(e) if e.is_not_found() => return Ok(None),
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(e) if e.is_not_found() => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let state::StateBefore::Resolved(history_visibility) =
+            state::history_visibility_before(self, frame_id).await?
+        else {
+            return Ok(None);
+        };
+        let after_history_visibility = (self.event_ty == TimelineEventType::RoomHistoryVisibility)
+            .then(|| {
+                self.get_content::<RoomHistoryVisibilityEventContent>()
+                    .map(|content| content.history_visibility)
+                    .unwrap_or(HistoryVisibility::Shared)
+            });
+        if history_visibility == HistoryVisibility::WorldReadable
+            || after_history_visibility == Some(HistoryVisibility::WorldReadable)
+        {
+            return Ok(Some(Visibility::World));
+        }
+
+        Ok(Some(Visibility::Restricted {
+            frame_id,
+            history_visibility,
+            after_history_visibility,
+        }))
     }
 
     pub async fn add_unsigned_membership(&mut self, user_id: &UserId) -> AppResult<()> {
