@@ -184,7 +184,8 @@ fn decode_percent(input: &str) -> String {
 
 #[derive(Clone)]
 struct BridgeMock {
-    service: Arc<Service>,
+    client_room: OwnedRoomId,
+    federation_room: OwnedRoomId,
     bridge_user: OwnedUserId,
     observed: Arc<Mutex<Vec<(String, String, Option<String>, Option<String>)>>>,
 }
@@ -236,14 +237,11 @@ impl Handler for BridgeMock {
 
         match alias_id.alias() {
             "irc_client" | "irc_fed" => {
-                let created = client_ok(
-                    &self.service,
-                    AS_TOKEN,
-                    TestClient::post("http://localhost/_matrix/client/v3/createRoom")
-                        .json(&json!({"room_version": "11", "visibility": "public"})),
-                )
-                .await;
-                let room_id: OwnedRoomId = created["room_id"].as_str().unwrap().try_into().unwrap();
+                let room_id = if alias_id.alias() == "irc_client" {
+                    self.client_room.clone()
+                } else {
+                    self.federation_room.clone()
+                };
                 crate::room::set_alias(room_id, alias_id, &self.bridge_user)
                     .await
                     .unwrap();
@@ -465,7 +463,7 @@ async fn run_review_case() {
         .await
         .unwrap();
 
-    let service = Arc::new(Service::new(crate::routing::root()));
+    let service = Service::new(crate::routing::root());
 
     // -------------------------------------------------------------------------
     // 1. Appservice room alias query (`{}` body, Bearer hs_token, 404/500, federation
@@ -477,16 +475,6 @@ async fn run_review_case() {
         .clone()
         .into_std()
         .unwrap();
-    let observed_as_calls = Arc::new(Mutex::new(Vec::new()));
-    let bridge_mock = BridgeMock {
-        service: Arc::clone(&service),
-        bridge_user: bridge_user.clone(),
-        observed: Arc::clone(&observed_as_calls),
-    };
-    let _bridge_guard = RunningServer(tokio::spawn(
-        Server::new(bridge_listener).serve(Router::with_path("{*path}").goal(bridge_mock)),
-    ));
-
     let registration: Registration = serde_json::from_value(json!({
         "id": "irc-bridge",
         "url": format!("http://{bridge_addr}/bridge"),
@@ -502,6 +490,31 @@ async fn run_review_case() {
     crate::appservice::register_appservice(registration)
         .await
         .unwrap();
+
+    // Keep room creation outside the bridge's one-second HTTP read budget.
+    // Only the callback may claim an alias, so both lookups still need the bridge.
+    async fn create_bridge_room(service: &Service) -> OwnedRoomId {
+        let created = client_ok(
+            service,
+            AS_TOKEN,
+            TestClient::post("http://localhost/_matrix/client/v3/createRoom")
+                .json(&json!({"room_version":"11","visibility":"public"})),
+        )
+        .await;
+        created["room_id"].as_str().unwrap().try_into().unwrap()
+    }
+    let client_room = create_bridge_room(&service).await;
+    let federation_room = create_bridge_room(&service).await;
+    let observed_as_calls = Arc::new(Mutex::new(Vec::new()));
+    let bridge_mock = BridgeMock {
+        client_room: client_room.clone(),
+        federation_room: federation_room.clone(),
+        bridge_user,
+        observed: Arc::clone(&observed_as_calls),
+    };
+    let _bridge_guard = RunningServer(tokio::spawn(
+        Server::new(bridge_listener).serve(Router::with_path("{*path}").goal(bridge_mock)),
+    ));
 
     // Client directory lookup resolves appservice `{}` 200 OK response and sends Bearer hs_token.
     let client_alias_body = client_ok(
@@ -552,6 +565,8 @@ async fn run_review_case() {
         .unwrap()
         .try_into()
         .unwrap();
+    assert_eq!(bridged_client_room, client_room);
+    assert_eq!(bridged_fed_room, federation_room);
     assert_ne!(bridged_client_room, bridged_fed_room);
     assert!(
         fed_dir_body["servers"]
