@@ -268,6 +268,52 @@ async fn contract() {
         assert_eq!(found, expected, "filter={filter}, response={history}");
     }
 
+    // A name change inside a gap must be applied before replaying the
+    // message. A later rename in the timeline must not overwrite it.
+    let before_gap = sync(&service, None, json!({}), false).await;
+    let cursor = before_gap["next_batch"].as_str().unwrap();
+    for name in ["Gap", "Final"] {
+        ok(
+            &service,
+            TestClient::put(format!(
+                "http://localhost/_matrix/client/v3/rooms/{room}/state/m.room.name/"
+            ))
+            .json(&json!({"name": name})),
+        )
+        .await;
+        if name == "Gap" {
+            ok(&service, TestClient::put(format!(
+                "http://localhost/_matrix/client/v3/rooms/{room}/send/m.room.message/gap-message"
+            )).json(&json!({"msgtype":"m.text", "body":"in between"}))).await;
+        }
+    }
+    for full in [false, true] {
+        let limited = sync(
+            &service,
+            Some(cursor),
+            json!({"room":{"timeline":{"limit":2}}}),
+            full,
+        )
+        .await;
+        let timeline = events(&limited, room, "timeline");
+        assert_eq!(timeline.len(), 2, "{limited}");
+        assert_eq!(timeline[0]["content"]["body"], "in between");
+        assert_eq!(timeline[1]["content"]["name"], "Final");
+        let state_names: Vec<_> = events(&limited, room, "state")
+            .into_iter()
+            .filter(|event| event["type"] == "m.room.name")
+            .map(|event| event["content"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(state_names, ["Gap"], "{limited}");
+    }
+    let complete = sync(&service, Some(cursor), json!({}), false).await;
+    assert_eq!(events(&complete, room, "timeline").len(), 3);
+    assert!(
+        events(&complete, room, "state")
+            .iter()
+            .all(|event| event["type"] != "m.room.name")
+    );
+
     let last = sync(&service, None, json!({}), false).await;
     let leave_since = last["next_batch"].as_str().unwrap();
     ok(
@@ -298,4 +344,18 @@ async fn contract() {
     assert!(failure.1.get("next_batch").is_none());
     let retry = sync(&service, Some(leave_since), json!({}), false).await;
     assert!(retry["rooms"]["leave"].get(room).is_some(), "{retry}");
+
+    for (room_filter, expected) in [
+        (json!({}), false),
+        (json!({"include_leave":false}), false),
+        (json!({"include_leave":true}), true),
+        (json!({"include_leave":true,"not_rooms":[room]}), false),
+    ] {
+        let response = sync(&service, None, json!({"room":room_filter}), false).await;
+        assert_eq!(
+            response["rooms"]["leave"].get(room).is_some(),
+            expected,
+            "{response}"
+        );
+    }
 }

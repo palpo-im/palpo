@@ -2036,4 +2036,100 @@ async fn sync_response_filters() {
     let unfiltered = sync(&service, None, None).await;
     assert!(unfiltered["rooms"]["join"].get(joined_id).is_some());
     assert!(unfiltered["rooms"]["invite"].get(invited_id).is_some());
+
+    // Two matching presence senders and global events, plus a distinct
+    // room-scoped event. Apply limits after filtering in both filter forms.
+    provision("carol").await;
+    let carol = UserId::parse(format!("@carol:{SERVER}")).unwrap();
+    request(
+        TestClient::post(format!(
+            "http://localhost/_matrix/client/v3/rooms/{joined_id}/invite"
+        ))
+        .add_header("Authorization", "Bearer alice-presence", true)
+        .json(&json!({"user_id":carol})),
+        &service,
+    )
+    .await;
+    request(
+        TestClient::post(format!(
+            "http://localhost/_matrix/client/v3/join/{joined_id}"
+        ))
+        .add_header("Authorization", "Bearer carol-presence", true)
+        .json(&json!({})),
+        &service,
+    )
+    .await;
+    request(
+        TestClient::put(format!(
+            "http://localhost/_matrix/client/v3/presence/{carol}/status"
+        ))
+        .add_header("Authorization", "Bearer carol-presence", true)
+        .json(&json!({"presence":"online"})),
+        &service,
+    )
+    .await;
+    let room: OwnedRoomId = joined_id.try_into().unwrap();
+    for ty in ["org.review.one", "org.review.two"] {
+        data::user::set_data(&alice, None, ty, json!({"value":true}))
+            .await
+            .unwrap();
+    }
+    data::user::set_data(
+        &alice,
+        Some(room.clone()),
+        "org.review.room",
+        json!({"value":true}),
+    )
+    .await
+    .unwrap();
+    let changes = data::user::data_changes(Some(&room), &alice, 0, None)
+        .await
+        .unwrap();
+    assert!(!changes.is_empty());
+    assert!(
+        changes
+            .iter()
+            .all(|event| matches!(event, crate::core::events::AnyRawAccountDataEvent::Room(_)))
+    );
+
+    let mut filter =
+        json!({"presence":{"senders":[bob, carol]},"account_data":{"types":["org.review.*"]}});
+    let control = sync(&service, None, Some(filter.clone())).await;
+    assert_eq!(presence_users(&control).len(), 2, "{control}");
+    assert_eq!(
+        control["account_data"]["events"].as_array().unwrap().len(),
+        2
+    );
+    filter["presence"]["limit"] = json!(1);
+    filter["account_data"]["limit"] = json!(1);
+    let inline = sync(&service, None, Some(filter.clone())).await;
+    let stored = request(
+        TestClient::post(format!(
+            "http://localhost/_matrix/client/v3/user/{alice}/filter"
+        ))
+        .add_header("Authorization", "Bearer alice-presence", true)
+        .json(&filter),
+        &service,
+    )
+    .await;
+    let id = stored["filter_id"].as_str().unwrap();
+    let by_id = request(
+        TestClient::get(format!(
+            "http://localhost/_matrix/client/v3/sync?timeout=0&filter={id}"
+        ))
+        .add_header("Authorization", "Bearer alice-presence", true),
+        &service,
+    )
+    .await;
+    for response in [&inline, &by_id] {
+        assert_eq!(presence_users(response), [bob.as_str()], "{response}");
+        assert_eq!(
+            response["account_data"]["events"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(
+            response["account_data"]["events"][0]["type"],
+            "org.review.one"
+        );
+    }
 }

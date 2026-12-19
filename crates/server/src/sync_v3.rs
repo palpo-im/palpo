@@ -1,4 +1,4 @@
-use std::collections::hash_map::Entry;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use indexmap::IndexMap;
@@ -354,7 +354,7 @@ pub async fn sync_events(
     let full_state = args.full_state;
 
     let mut joined_rooms = BTreeMap::new();
-    let mut presence_updates = HashMap::new();
+    let mut presence_updates = BTreeMap::new();
     // Users that have joined any encrypted rooms the sender was in
     let mut joined_users = HashSet::new();
     // Users that have left any encrypted rooms the sender was in
@@ -523,40 +523,15 @@ pub async fn sync_events(
     // contribute activity to the real sync sets.
 
     let mut left_rooms = BTreeMap::new();
-    let all_left_rooms = room::user::left_rooms(sender_id, since_tk).await?;
-
-    for room_id in all_left_rooms.keys() {
-        let left_sn = match room::user::left_sn(room_id, sender_id).await {
-            Ok(left_sn) => left_sn,
-            // A concurrent rejoin may remove this departure from the current membership.
-            Err(error) if error.is_not_found() => continue,
-            Err(error) => return Err(error),
-        };
-        // Left before last sync
-        let Some(left_publication) = timeline::publication::position(room_id, left_sn).await?
-        else {
-            continue;
-        };
-        if left_publication > curr_sn
-            || since_tk.map(|t| t.stream_ordering()) > Some(left_publication)
-        {
+    for room_id in published_departures(sender_id, since_tk, curr_sn, &filter.room).await? {
+        if !includes_room(&filter.room, &room_id) {
             continue;
         }
         let left_room = load_left_room(
-            sender_id,
-            device_id,
-            room_id,
-            since_tk,
-            Some(BatchToken::new_live(curr_sn)),
-            left_sn,
-            next_batch,
-            full_state,
-            &filter,
-            &mut joined_users,
-            &mut left_users,
+            sender_id, device_id, &room_id, since_tk, next_batch, &filter,
         )
         .await?;
-        left_rooms.insert(room_id.to_owned(), left_room);
+        left_rooms.insert(room_id, left_room);
     }
 
     let invited_rooms: BTreeMap<_, _> = std::mem::take(&mut invite_snapshot.rooms)
@@ -664,11 +639,10 @@ pub async fn sync_events(
                     .flatten()
                     .is_some_and(|ty| includes_global_event(&filter.account_data, &ty, None))
         })
+        .take(filter.account_data.limit.unwrap_or(usize::MAX))
         .collect(),
     };
 
-    // Room membership still drives device lists when the room body is filtered.
-    left_rooms.retain(|room_id, _| includes_room(&filter.room, room_id));
     let rooms = Rooms {
         leave: left_rooms,
         join: joined_rooms,
@@ -682,6 +656,7 @@ pub async fn sync_events(
             .filter(|event| {
                 includes_global_event(&filter.presence, "m.presence", Some(&event.sender))
             })
+            .take(filter.presence.limit.unwrap_or(usize::MAX))
             .map(|v| RawJson::new(&v).expect("PresenceEvent always serializes successfully"))
             .collect(),
     };
@@ -770,6 +745,42 @@ struct CapturedRoom {
     last_read: Option<Seqnum>,
 }
 
+/// State::Before ends just before the first returned publication. Use
+/// resolved live state, which can differ from the event's own DAG branch.
+async fn timeline_start_frame(
+    room_id: &RoomId,
+    timeline: &TimelineData,
+    current_frame_id: i64,
+    initial: bool,
+) -> AppResult<Option<i64>> {
+    let Some((_, first)) = timeline.events.first() else {
+        return Ok(Some(current_frame_id));
+    };
+    if let Some(position) = timeline::publication::position(room_id, first.event_sn).await? {
+        // Preserve the existing initial-sync creation/name baseline.
+        let until = if initial
+            && matches!(
+                first.event_ty,
+                TimelineEventType::RoomCreate | TimelineEventType::RoomName
+            ) {
+            position
+        } else {
+            position.saturating_sub(1)
+        };
+        Ok(captured_sync_frames(&[room_id.to_owned()], until)
+            .await?
+            .remove(room_id)
+            .map(|publication| publication.frame_id))
+    } else {
+        // Historical backfill has no live publication position.
+        match state::get_pdu_before_frame_id(&first.event_id).await {
+            Ok(frame) => Ok(Some(frame)),
+            Err(error) if error.is_not_found() => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+}
+
 async fn load_joined_room_with_frames(
     sender_id: &UserId,
     device_id: &DeviceId,
@@ -853,34 +864,14 @@ async fn load_joined_room_with_frames(
         } else if let Some(previous) = since_frame_id
             && previous != current_frame_id
         {
-            let before_layers = state::load_frame_info_arc(previous).await?;
-            let before = std::sync::Arc::clone(
-                &before_layers
-                    .last()
-                    .expect("there is always one layer")
-                    .full_state,
-            );
-            let current_layers = state::load_frame_info_arc(current_frame_id).await?;
-            let current = std::sync::Arc::clone(
-                &current_layers
-                    .last()
-                    .expect("there is always one layer")
-                    .full_state,
-            );
-            for compressed in current.difference(&before) {
-                if state::get_field(compressed.field_id()).await?.event_ty
-                    == StateEventType::RoomMember
-                {
-                    let (_, event) = compressed.split().await?;
-                    collect_membership_change(
-                        &timeline::get_pdu(&event).await?,
-                        sender_id,
-                        joined_users,
-                        left_users,
-                    )
-                    .await?;
-                }
-            }
+            collect_window_membership(
+                previous,
+                current_frame_id,
+                sender_id,
+                joined_users,
+                left_users,
+            )
+            .await?;
         }
         return Ok((JoinedRoom::default(), None));
     }
@@ -1014,6 +1005,13 @@ async fn load_joined_room_with_frames(
             };
 
             let joined_since_last_sync = joined_since_incremental;
+            let response_frame = timeline_start_frame(
+                room_id,
+                &timeline,
+                current_frame_id,
+                initial_sync || joined_since_last_sync,
+            )
+            .await?;
             if initial_sync
                 || (full_state && since_frame_id.is_none())
                 || since_tk.event_sn() == 0
@@ -1022,40 +1020,6 @@ async fn load_joined_room_with_frames(
                 // Probably since = 0, we will do an initial sync
                 let (joined_member_count, invited_member_count, heroes) =
                     calculate_counts().await?;
-                let response_frame = if full_state {
-                    Some(current_frame_id)
-                } else if let Some((_, first_event)) = timeline.events.first() {
-                    // Live events can come from a concurrent DAG branch. Use the
-                    // resolved publication snapshot, not the branch's local state.
-                    if let Some(position) =
-                        timeline::publication::position(room_id, first_event.event_sn).await?
-                    {
-                        // At creation there is no earlier state. Preserve the
-                        // room-name echo for filtered timelines starting with a name.
-                        let inclusive = matches!(
-                            first_event.event_ty,
-                            TimelineEventType::RoomCreate | TimelineEventType::RoomName
-                        );
-                        let until = if inclusive {
-                            position
-                        } else {
-                            position.saturating_sub(1)
-                        };
-                        captured_sync_frames(&[room_id.to_owned()], until)
-                            .await?
-                            .remove(room_id)
-                            .map(|publication| publication.frame_id)
-                    } else {
-                        // Backfilled history has no live publication position.
-                        match state::get_pdu_before_frame_id(&first_event.event_id).await {
-                            Ok(frame) => Some(frame),
-                            Err(error) if error.is_not_found() => None,
-                            Err(error) => return Err(error),
-                        }
-                    }
-                } else {
-                    Some(current_frame_id)
-                };
                 let (current_state_ids, state_fields) = if let Some(frame) = response_frame {
                     let ids = state::get_full_state_ids(frame).await?;
                     let field_ids: Vec<i64> = ids.keys().copied().collect();
@@ -1193,43 +1157,40 @@ async fn load_joined_room_with_frames(
                 let mut state_events = Vec::new();
                 let mut lazy_loaded = HashSet::new();
 
-                if full_state || since_frame_id != current_frame_id {
-                    let curr_layers = state::load_frame_info_arc(current_frame_id).await?;
-                    let curr_full_state = std::sync::Arc::clone(
-                        &curr_layers
-                            .last()
-                            .expect("there is always one layer")
-                            .full_state,
-                    );
-                    let since_full_state = if since_frame_id == current_frame_id {
-                        std::sync::Arc::clone(&curr_full_state)
-                    } else {
-                        let since_layers = state::load_frame_info_arc(since_frame_id).await?;
-                        std::sync::Arc::clone(
-                            &since_layers
-                                .last()
-                                .expect("there is always one layer")
-                                .full_state,
-                        )
-                    };
-
+                let send_member_count = since_frame_id != current_frame_id
+                    && collect_window_membership(
+                        since_frame_id,
+                        current_frame_id,
+                        sender_id,
+                        joined_users,
+                        left_users,
+                    )
+                    .await?;
+                if let Some(frame) = response_frame
+                    && (full_state || since_frame_id != frame)
+                {
+                    let before_layers = state::load_frame_info_arc(frame).await?;
+                    let before = &before_layers
+                        .last()
+                        .expect("there is always one layer")
+                        .full_state;
+                    let since_layers = state::load_frame_info_arc(since_frame_id).await?;
+                    let since = &since_layers
+                        .last()
+                        .expect("there is always one layer")
+                        .full_state;
                     let entries = if full_state {
-                        either::Either::Left(curr_full_state.iter().map(|entry| {
-                            (
-                                entry,
-                                since_frame_id != current_frame_id
-                                    && !since_full_state.contains(entry),
-                            )
-                        }))
+                        either::Either::Left(before.iter())
                     } else {
-                        either::Either::Right(
-                            curr_full_state
-                                .difference(&since_full_state)
-                                .map(|entry| (entry, true)),
-                        )
+                        either::Either::Right(before.difference(since))
                     };
 
-                    for (compressed, changed) in entries {
+                    for compressed in entries {
+                        if let Some(state_limit) = filter.room.state.limit
+                            && state_events.len() >= state_limit
+                        {
+                            break;
+                        }
                         let (_, id) = compressed.split().await?;
                         let pdu = match timeline::get_pdu(&id).await {
                             Ok(pdu) => pdu,
@@ -1238,18 +1199,6 @@ async fn load_joined_room_with_frames(
                                 continue;
                             }
                         };
-                        // Membership drives independent presence/device streams.
-                        // Read its real delta before response filters or limits,
-                        // even if another request already filled the lazy cache.
-                        if changed && pdu.event_ty == TimelineEventType::RoomMember {
-                            collect_membership_change(&pdu, sender_id, joined_users, left_users)
-                                .await?;
-                        }
-                        if let Some(state_limit) = filter.room.state.limit
-                            && state_events.len() >= state_limit
-                        {
-                            continue;
-                        }
                         if pdu.event_ty == TimelineEventType::RoomMember {
                             match UserId::parse(
                                 pdu.state_key
@@ -1269,42 +1218,53 @@ async fn load_joined_room_with_frames(
                     }
                 }
 
-                for (_, event) in &timeline.events {
-                    if let Some(state_limit) = filter.room.state.limit
-                        && state_events.len() >= state_limit
-                    {
-                        break;
-                    }
-                    if lazy_loaded.contains(&event.sender) {
-                        continue;
-                    }
-                    if !room::lazy_loading::lazy_load_was_sent_before(
-                        sender_id,
-                        device_id,
-                        room_id,
-                        &event.sender,
-                    )
-                    .await?
-                        || lazy_load_send_redundant
-                    {
-                        let member_event = match state::get_state(
-                            current_frame_id,
-                            &StateEventType::RoomMember,
-                            event.sender.as_str(),
-                        )
-                        .await
+                if lazy_load_enabled && let Some(frame) = response_frame {
+                    for (_, event) in &timeline.events {
+                        if let Some(state_limit) = filter.room.state.limit
+                            && state_events.len() >= state_limit
                         {
-                            Ok(member_event) => member_event,
-                            Err(error) if error.is_not_found() => continue,
-                            Err(error) => return Err(error),
-                        };
-                        lazy_loaded.insert(event.sender.clone());
-                        if member_event.can_pass_filter(&filter.room.state) {
-                            state_events.push(member_event);
+                            break;
+                        }
+                        if lazy_loaded.contains(&event.sender) {
+                            continue;
+                        }
+                        if !room::lazy_loading::lazy_load_was_sent_before(
+                            sender_id,
+                            device_id,
+                            room_id,
+                            &event.sender,
+                        )
+                        .await?
+                            || lazy_load_send_redundant
+                        {
+                            let member_event = match state::get_state(
+                                frame,
+                                &StateEventType::RoomMember,
+                                event.sender.as_str(),
+                            )
+                            .await
+                            {
+                                Ok(member_event) => member_event,
+                                Err(error) if error.is_not_found() => continue,
+                                Err(error) => return Err(error),
+                            };
+                            lazy_loaded.insert(event.sender.clone());
+                            if member_event.can_pass_filter(&filter.room.state) {
+                                state_events.push(member_event);
+                            }
                         }
                     }
                 }
                 if deliver_room {
+                    // A join inside the returned timeline is no longer echoed in
+                    // before-state. Record the delivered membership by its state
+                    // key (not its sender) after computing any lazy pre-state.
+                    lazy_loaded.extend(timeline.events.values().filter_map(|event| {
+                        if event.event_ty != TimelineEventType::RoomMember {
+                            return None;
+                        }
+                        UserId::parse(event.state_key.as_deref()?).ok()
+                    }));
                     room::lazy_loading::lazy_load_mark_sent(
                         sender_id,
                         device_id,
@@ -1315,9 +1275,10 @@ async fn load_joined_room_with_frames(
                     .await;
                 }
 
-                let send_member_count = state_events
-                    .iter()
-                    .any(|event| event.event_ty == TimelineEventType::RoomMember);
+                let send_member_count = send_member_count
+                    || state_events
+                        .iter()
+                        .any(|event| event.event_ty == TimelineEventType::RoomMember);
 
                 let (joined_member_count, invited_member_count, heroes) = if send_member_count {
                     calculate_counts().await?
@@ -1630,6 +1591,46 @@ async fn joined_period_at(frame_id: i64, user_id: &UserId) -> AppResult<Option<S
     ))
 }
 
+/// Presence/device changes use the entire captured window independently
+/// of where the response timeline starts and which room events are filtered.
+async fn collect_window_membership(
+    previous: i64,
+    current_frame_id: i64,
+    sender_id: &UserId,
+    joined_users: &mut HashSet<OwnedUserId>,
+    left_users: &mut HashSet<OwnedUserId>,
+) -> AppResult<bool> {
+    let mut changed = false;
+    let before_layers = state::load_frame_info_arc(previous).await?;
+    let before = std::sync::Arc::clone(
+        &before_layers
+            .last()
+            .expect("there is always one layer")
+            .full_state,
+    );
+    let current_layers = state::load_frame_info_arc(current_frame_id).await?;
+    let current = std::sync::Arc::clone(
+        &current_layers
+            .last()
+            .expect("there is always one layer")
+            .full_state,
+    );
+    for compressed in current.difference(&before) {
+        if state::get_field(compressed.field_id()).await?.event_ty == StateEventType::RoomMember {
+            changed = true;
+            let (_, event) = compressed.split().await?;
+            collect_membership_change(
+                &timeline::get_pdu(&event).await?,
+                sender_id,
+                joined_users,
+                left_users,
+            )
+            .await?;
+        }
+    }
+    Ok(changed)
+}
+
 async fn collect_membership_change(
     event: &SnPduEvent,
     sender_id: &UserId,
@@ -1663,19 +1664,64 @@ async fn collect_membership_change(
     Ok(())
 }
 
+/// Initial sync only includes departures on request. Incremental departures
+/// are membership transitions and must be delivered even with default filters.
+/// Select eligible publication identities together, without loading event JSON.
+async fn published_departures(
+    user: &UserId,
+    since: Option<BatchToken>,
+    until: Seqnum,
+    filter: &RoomDataFilter,
+) -> AppResult<Vec<OwnedRoomId>> {
+    use diesel::prelude::*;
+    use horme::RunQueryDsl;
+
+    use crate::data::schema::{event_points, events, room_users};
+
+    if (since.is_none() && !filter.include_leave)
+        || filter.rooms.as_ref().is_some_and(Vec::is_empty)
+    {
+        return Ok(Vec::new());
+    }
+    let mut query = room_users::table
+        .inner_join(
+            event_points::table.on(event_points::event_id
+                .eq(room_users::event_id)
+                .and(event_points::room_id.eq(room_users::room_id))),
+        )
+        .inner_join(
+            events::table.on(events::id
+                .eq(event_points::event_id)
+                .and(events::room_id.eq(event_points::room_id))),
+        )
+        .filter(room_users::user_id.eq(user))
+        .filter(room_users::membership.eq_any(["leave", "ban"]))
+        .filter(events::is_outlier.eq(false))
+        .filter(events::soft_failed.eq(false))
+        .filter(events::is_rejected.eq(false))
+        .filter(events::stream_ordering.ge(0))
+        .filter(event_points::live_published_sn.le(until))
+        .select(room_users::room_id)
+        .into_boxed();
+    if let Some(token) = since {
+        query = query.filter(event_points::live_published_sn.ge(token.stream_ordering()));
+        if !matches!(token, BatchToken::Publication { .. }) {
+            query = query.filter(room_users::event_sn.ge(token.event_sn()));
+        }
+    } else {
+        query = query.filter(room_users::forgotten.eq(false));
+    }
+    Ok(query.load::<OwnedRoomId>(&mut data::db()).await?)
+}
+
 #[tracing::instrument(skip_all)]
 async fn load_left_room(
     sender_id: &UserId,
     device_id: &DeviceId,
     room_id: &RoomId,
     since_tk: Option<BatchToken>,
-    _until_tk: Option<BatchToken>,
-    _left_sn: Seqnum,
     next_batch: BatchToken,
-    _full_state: bool,
     filter: &FilterDefinition,
-    _joined_users: &mut HashSet<OwnedUserId>,
-    _left_users: &mut HashSet<OwnedUserId>,
 ) -> AppResult<LeftRoom> {
     let conf = crate::config::get();
     if !room::room_exists(room_id).await? {
