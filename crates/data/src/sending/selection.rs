@@ -10,7 +10,7 @@ use crate::core::identifiers::*;
 
 /// `token = None` means the entire sequence number is confirmed. A token
 /// resumes strictly after that user in a partially delivered device tie.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SelectorPosition {
     pub sn: i64,
     pub token: Option<String>,
