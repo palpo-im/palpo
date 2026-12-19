@@ -1,4 +1,3 @@
-use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use indexmap::IndexMap;
@@ -318,17 +317,20 @@ pub async fn sync_events(
         512 * 1024,
     )
     .await?;
-    let (_, invite_batch, _, account_cursor) = args
+    let (_, invite_batch, _, cursors) = args
         .since
         .as_deref()
         .map(crate::event::sync_token_parts)
         .transpose()?
         .unwrap_or_default();
     let since_sn = since_tk.unwrap_or(BatchToken::LIVE_MIN).event_sn();
-    if account_cursor.is_some_and(|sn| sn > since_sn) {
+    if cursors.account.is_some_and(|sn| sn > since_sn) {
         return Err(
             MatrixError::invalid_param("Account data position exceeds sync position").into(),
         );
+    }
+    if cursors.presence.is_some_and(|sn| sn > since_sn) {
+        return Err(MatrixError::invalid_param("Presence position exceeds sync position").into());
     }
     crate::membership::acknowledge_invite_delivery(sender_id, device_id, invite_batch).await?;
     // Capture invitations before constructing any stream-bounded response data.
@@ -360,7 +362,6 @@ pub async fn sync_events(
     let full_state = args.full_state;
 
     let mut joined_rooms = BTreeMap::new();
-    let mut presence_updates = BTreeMap::new();
     // Users that have joined any encrypted rooms the sender was in
     let mut joined_users = HashSet::new();
     // Users that have left any encrypted rooms the sender was in
@@ -572,49 +573,36 @@ pub async fn sync_events(
         knocked_rooms.insert(room_id, knocked_room);
     }
 
+    let mut presence = Presence { events: Vec::new() };
+    let mut pending_presence = None;
     if config::get().presence.allow_local {
-        // Take presence updates from this room
-        for (user_id, (_, presence_event)) in
-            crate::data::user::presences_since(since_tk.unwrap_or(BatchToken::LIVE_MIN).event_sn())
-                .await?
-        {
-            if user_id == sender_id || !presence_visible_to(&user_id, sender_id).await? {
-                continue;
-            }
-
-            match presence_updates.entry(user_id) {
-                Entry::Vacant(slot) => {
-                    slot.insert(presence_event);
-                }
-                Entry::Occupied(mut slot) => {
-                    let curr_event = slot.get_mut();
-                    let curr_content = &mut curr_event.content;
-                    let new_content = presence_event.content;
-
-                    // Update existing presence event with more info
-                    curr_content.presence = new_content.presence;
-                    curr_content.status_msg =
-                        new_content.status_msg.or(curr_content.status_msg.take());
-                    curr_content.last_active_ago =
-                        new_content.last_active_ago.or(curr_content.last_active_ago);
-                    curr_content.display_name = new_content
-                        .display_name
-                        .or(curr_content.display_name.take());
-                    curr_content.avatar_url =
-                        new_content.avatar_url.or(curr_content.avatar_url.take());
-                    curr_content.currently_active = new_content
-                        .currently_active
-                        .or(curr_content.currently_active);
-                }
+        // Presence rows have unique stream positions. Merge older snapshots for
+        // new members before paging so the first omitted position is inclusive.
+        let mut updates =
+            data::user::presences_between(cursors.presence.unwrap_or(since_sn), curr_sn).await?;
+        updates.retain(|(user, _)| joined_users.remove(user) || user != sender_id);
+        for user in joined_users {
+            if let Some(row) = data::user::get_presence(&user).await?
+                && row.occur_sn <= curr_sn
+            {
+                let event = row.to_presence_event(&user).await?;
+                updates.push((user, (row.occur_sn, event)));
             }
         }
-        for joined_user in &joined_users {
-            if !presence_updates.contains_key(joined_user)
-                && presence_visible_to(joined_user, sender_id).await?
-                && let Ok(presence) = data::user::last_presence(joined_user).await
+        updates.sort_unstable_by_key(|(_, (sn, _))| *sn);
+        for (user, (sn, event)) in updates {
+            if !includes_global_event(&filter.presence, "m.presence", Some(&user))
+                || !presence_visible_to(&user, sender_id).await?
             {
-                presence_updates.insert(joined_user.to_owned(), presence);
+                continue;
             }
+            if presence.events.len() >= filter.presence.limit.unwrap_or(usize::MAX) {
+                pending_presence = Some(sn);
+                break;
+            }
+            presence
+                .events
+                .push(RawJson::new(&event).expect("PresenceEvent always serializes successfully"));
         }
     }
 
@@ -631,7 +619,7 @@ pub async fn sync_events(
     let mut account_events = data::user::data_changes_map(
         None,
         sender_id,
-        account_cursor.unwrap_or(since_sn),
+        cursors.account.unwrap_or(since_sn),
         Some(curr_sn),
         |sn, event| (sn, event),
     )
@@ -662,16 +650,6 @@ pub async fn sync_events(
         invite: invited_rooms,
         knock: knocked_rooms,
         peek: peeked_rooms,
-    };
-    let presence = Presence {
-        events: presence_updates
-            .into_values()
-            .filter(|event| {
-                includes_global_event(&filter.presence, "m.presence", Some(&event.sender))
-            })
-            .take(filter.presence.limit.unwrap_or(usize::MAX))
-            .map(|v| RawJson::new(&v).expect("PresenceEvent always serializes successfully"))
-            .collect(),
     };
     let device_lists = crate::user::device_lists::changes(
         sender_id,
@@ -712,6 +690,9 @@ pub async fn sync_events(
                 .collect::<Vec<_>>(),
         )
         .await?;
+    if let Some(sn) = pending_presence {
+        res_body.next_batch.push_str(&format!("_r{sn}"));
+    }
     if let Some(sn) = pending_account {
         res_body.next_batch.push_str(&format!("_a{sn}"));
     }

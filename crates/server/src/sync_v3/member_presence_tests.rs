@@ -2133,6 +2133,7 @@ async fn sync_response_filters() {
         );
         let next = response["next_batch"].as_str().unwrap();
         let second = sync(&service, Some(next), Some(filter.clone())).await;
+        assert_eq!(presence_users(&second), [carol.as_str()], "{second}");
         assert_eq!(
             second["account_data"]["events"].as_array().unwrap().len(),
             1
@@ -2152,5 +2153,34 @@ async fn sync_response_filters() {
                 .as_array()
                 .is_none_or(Vec::is_empty)
         );
+        assert!(presence_users(&third).is_empty(), "{third}");
+    }
+
+    // Existing members do not get a membership snapshot on incremental sync.
+    // Write in reverse lexical order to exercise stream ordering and retries.
+    let since = sync(&service, None, None).await;
+    for (user, token) in [(&carol, "carol-presence"), (&bob, "bob-presence")] {
+        request(
+            TestClient::put(format!(
+                "http://localhost/_matrix/client/v3/presence/{user}/status"
+            ))
+            .add_header("Authorization", format!("Bearer {token}"), true)
+            .json(&json!({"presence":"unavailable","status_msg":"away"})),
+            &service,
+        )
+        .await;
+    }
+    let first = sync(&service, since["next_batch"].as_str(), Some(filter.clone())).await;
+    assert_eq!(presence_users(&first), [carol.as_str()], "{first}");
+    for _ in 0..2 {
+        let second = sync(&service, first["next_batch"].as_str(), Some(filter.clone())).await;
+        assert_eq!(presence_users(&second), [bob.as_str()], "{second}");
+        let drained = sync(
+            &service,
+            second["next_batch"].as_str(),
+            Some(filter.clone()),
+        )
+        .await;
+        assert!(presence_users(&drained).is_empty(), "{drained}");
     }
 }
