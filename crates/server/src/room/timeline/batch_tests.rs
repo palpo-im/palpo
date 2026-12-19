@@ -209,10 +209,11 @@ fn fanout_reuses_before_frame_and_bridge_inputs() {
 }
 
 async fn fanout() {
-    use crate::core::appservice::Registration;
-    use crate::core::{OwnedDeviceId, UserId};
     use salvo::prelude::*;
     use salvo::test::{ResponseExt, TestClient};
+
+    use crate::core::appservice::Registration;
+    use crate::core::{OwnedDeviceId, UserId};
     crate::test_database::init();
     crate::config::CONFIG
         .set(
