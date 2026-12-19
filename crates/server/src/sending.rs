@@ -129,7 +129,7 @@ fn should_send_federation_target(
     server != own_server_name && federation.is_server_allowed(server)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum OutgoingKind {
     Appservice(String),
     Push(OwnedUserId, String), // user and pushkey
@@ -181,9 +181,8 @@ pub fn max_request() -> Arc<Semaphore> {
 
 enum TransactionStatus {
     Running,
-    Failed(u32, Instant), // number of times failed, time of last failure
-    Deferred(Instant),    // wake instant when active lease or persisted DB backoff expires
-    Retrying(u32),        // number of times failed
+    Waiting(u32, Instant), // retry count and deadline for backoff or lease expiry
+    Retrying(u32),         // number of times failed
 }
 
 /// Returns a reqwest client which can be used to send requests
@@ -785,14 +784,24 @@ async fn integration_pdu(event_id: &EventId) -> AppResult<Option<crate::SnPduEve
     Ok(Some(pdu))
 }
 
-#[tracing::instrument(skip(events, kind))]
+#[cfg(test)]
 pub(crate) async fn send_events(
     kind: OutgoingKind,
     events: Vec<SendingEventType>,
     batch_id: i64,
 ) -> Result<Vec<OwnedEventId>, (OutgoingKind, AppError)> {
+    send_events_at(kind, events, batch_id, UnixMillis::now()).await
+}
+
+#[tracing::instrument(skip(events, kind))]
+async fn send_events_at(
+    kind: OutgoingKind,
+    events: Vec<SendingEventType>,
+    batch_id: i64,
+    origin_server_ts: UnixMillis,
+) -> Result<Vec<OwnedEventId>, (OutgoingKind, AppError)> {
     let attempt = crate::observability::SendAttempt::start(&kind);
-    let result = send_events_inner(kind, events, batch_id).await;
+    let result = send_events_inner(kind, events, batch_id, origin_server_ts).await;
     attempt.finish(result.as_ref().err().map(|(_, error)| error));
     result
 }
@@ -801,6 +810,7 @@ async fn send_events_inner(
     kind: OutgoingKind,
     events: Vec<SendingEventType>,
     batch_id: i64,
+    origin_server_ts: UnixMillis,
 ) -> Result<Vec<OwnedEventId>, (OutgoingKind, AppError)> {
     match &kind {
         OutgoingKind::Appservice(id) => {
@@ -1012,17 +1022,7 @@ async fn send_events_inner(
                 }
             }
 
-            let payload_hash = general_purpose::URL_SAFE_NO_PAD.encode(utils::hash_keys(
-                events.iter().filter_map(|e| match e {
-                    SendingEventType::Edu(b) => Some(&**b),
-                    SendingEventType::Pdu(b) => Some(b.as_bytes()),
-                    SendingEventType::Flush => None,
-                }),
-            ));
-            // A per-event retry has a new queue row; replaying an unacknowledged
-            // transport attempt keeps its transaction identity.
-            let txn_id = format!("{batch_id}-{payload_hash}");
-
+            let txn_id = federation_batch_id(batch_id, &events);
             let request = send_message_request(
                 &server.origin().await,
                 &txn_id,
@@ -1030,7 +1030,7 @@ async fn send_events_inner(
                     origin: config::get().server_name.to_owned(),
                     pdus: pdu_jsons,
                     edus: edu_jsons,
-                    origin_server_ts: UnixMillis::now(),
+                    origin_server_ts,
                 },
             )
             .map_err(|e| (kind.clone(), e.into()))?
@@ -1044,6 +1044,20 @@ async fn send_events_inner(
                 .map_err(|e| (kind, e.into()))
         }
     }
+}
+
+fn federation_batch_id(batch_id: i64, events: &[SendingEventType]) -> String {
+    let payload_hash =
+        general_purpose::URL_SAFE_NO_PAD.encode(utils::hash_keys(events.iter().filter_map(|e| {
+            match e {
+                SendingEventType::Edu(b) => Some(&**b),
+                SendingEventType::Pdu(b) => Some(b.as_bytes()),
+                SendingEventType::Flush => None,
+            }
+        })));
+    // A per-event retry has a new queue row; replaying an unacknowledged
+    // transport attempt keeps its transaction identity.
+    format!("{batch_id}-{payload_hash}")
 }
 
 /// A successful HTTP response may still explicitly reject individual room events.
@@ -1216,9 +1230,16 @@ fn outgoing_request(
     }
 }
 
+#[cfg(test)]
 async fn active_requests_for(
     outgoing_kind: &OutgoingKind,
 ) -> AppResult<Vec<(i64, SendingEventType)>> {
+    Ok(active_batch(outgoing_kind).await?.0)
+}
+
+type PendingBatch = (Vec<(i64, SendingEventType)>, Option<guard::EduWindow>);
+
+async fn active_batch(outgoing_kind: &OutgoingKind) -> AppResult<PendingBatch> {
     let mut query = outgoing_requests::table
         .filter(outgoing_requests::kind.eq(outgoing_kind.name()))
         .filter(outgoing_requests::state.eq("pending"))
@@ -1239,10 +1260,17 @@ async fn active_requests_for(
         }
     }
 
-    let list = query
+    let rows = query
         .order_by(outgoing_requests::id.asc())
         .load::<DbOutgoingRequest>(&mut crate::data::db())
-        .await?
+        .await?;
+    let snapshot = rows
+        .last()
+        .and_then(|row| row.data.as_deref())
+        .map(guard::EduWindow::decode)
+        .transpose()?
+        .flatten();
+    let list = rows
         .into_iter()
         .map(|r| {
             if let Some(value) = r.edu_json {
@@ -1255,7 +1283,7 @@ async fn active_requests_for(
         })
         .collect();
 
-    Ok(list)
+    Ok((list, snapshot))
 }
 
 /// Distinct destinations with queued or unacknowledged requests whose

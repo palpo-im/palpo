@@ -333,6 +333,8 @@ async fn review_outbound_windows_are_bounded_and_acknowledged_atomically() {
     execute("CREATE FUNCTION review_reject_selector_ack() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected ACK failure'; END $$").await;
     execute("CREATE TRIGGER review_selector_ack BEFORE DELETE ON outgoing_requests FOR EACH ROW EXECUTE FUNCTION review_reject_selector_ack()").await;
     let window = EduWindow {
+        origin_server_ts: crate::core::UnixMillis::now(),
+        has_more: true,
         events: vec![],
         confirmed_through: 100,
         presence_sn: Some(2000),
@@ -797,4 +799,127 @@ async fn review_outbound_scheduler_is_fair_under_slow_claim_and_ack() {
         .unwrap();
     drop(begin_lock);
     execute("CREATE INDEX review_begin_cleanup ON outgoing_requests (id)").await;
+}
+
+#[tokio::test]
+#[ignore = "run alone with an empty dedicated PALPO_TEST_DATABASE_URL"]
+async fn federation_retry_replays_window_and_recovers_receipt_continuation() {
+    configure();
+    let server: &ServerName = REMOTE.try_into().unwrap();
+    let kind = OutgoingKind::Normal(server.to_owned());
+    execute("INSERT INTO room_joined_servers (room_id,server_id,occur_sn) VALUES ('!a:selectors.example','recipient.example',1)").await;
+    execute("INSERT INTO event_receipts (sn,ty,room_id,user_id,event_id,event_sn,json_data,receipt_at) SELECT 999+i,'m.read','!a:selectors.example','@r'||i||':selectors.example:8448','$r'||i,999+i,'{}',0 FROM generate_series(1,257) i").await;
+    execute("SELECT setval('occur_sn_seq', 1256)").await;
+    data::sending::initialize_edu_cursor(server, 999)
+        .await
+        .unwrap();
+    let id = super::super::queue_request(&kind, &SendingEventType::Flush)
+        .await
+        .unwrap();
+
+    async fn acquire(kind: &OutgoingKind) -> data::sending::DestinationLease {
+        let data::sending::LeaseAcquisition::Acquired(lease) =
+            data::sending::try_acquire_destination_lease(kind.as_destination(), "test", 60000)
+                .await
+                .unwrap()
+        else {
+            panic!("expected an available lease")
+        };
+        lease
+    }
+    fn txn_id(id: i64, window: &EduWindow) -> String {
+        let events = window
+            .events
+            .iter()
+            .cloned()
+            .map(SendingEventType::Edu)
+            .collect::<Vec<_>>();
+        super::super::federation_batch_id(id, &events)
+    }
+    let lease = acquire(&kind).await;
+    let (rows, first) = prepare_destination_batch(&kind, &lease)
+        .await
+        .unwrap()
+        .unwrap();
+    let first = first.unwrap();
+    assert_eq!(rows, vec![(id, SendingEventType::Flush)]);
+    assert!(first.has_more);
+    assert_eq!(first.receipt.sn, 1255);
+    assert!(
+        data::sending::release_destination_lease(&lease)
+            .await
+            .unwrap()
+    );
+
+    // Replace a selected receipt during an unacknowledged attempt. Fresh
+    // selection now yields a different transaction, but recovery must not.
+    receipt(
+        1257,
+        "!a:selectors.example",
+        "@r1:selectors.example:8448",
+        "$new",
+        "m.read",
+        json!({}),
+    )
+    .await;
+    execute("SELECT setval('occur_sn_seq', 1257)").await;
+    let fresh = select_edu_window(server, super::super::EDU_LIMIT)
+        .await
+        .unwrap();
+    assert_ne!(txn_id(id, &first), txn_id(id, &fresh));
+    let lease = acquire(&kind).await;
+    let (retry_rows, retry) = prepare_destination_batch(&kind, &lease)
+        .await
+        .unwrap()
+        .unwrap();
+    let retry = retry.unwrap();
+    assert_eq!(retry_rows, rows);
+    assert_eq!(txn_id(id, &first), txn_id(id, &retry));
+    assert_eq!(first, retry);
+    assert!(matches!(
+        acknowledge_destination_with_lease(&kind, &lease, Some(&retry), &[id], &[])
+            .await
+            .unwrap(),
+        AckOutcome::Committed
+    ));
+
+    // Restart with no in-memory wakeups. A durable flush must make the
+    // remaining page discoverable, and disappear after the final ACK.
+    assert!(
+        super::super::queued_kinds_with_leases(true)
+            .await
+            .unwrap()
+            .contains(&kind)
+    );
+    let lease = acquire(&kind).await;
+    let (tail, last) = prepare_destination_batch(&kind, &lease)
+        .await
+        .unwrap()
+        .unwrap();
+    let last = last.unwrap();
+    assert_eq!(tail.len(), 1);
+    assert_ne!(tail[0].0, id);
+    assert!(!last.has_more);
+    let body = decoded(&last.events);
+    let reads = &body[0]["content"]["!a:selectors.example"]["m.read"];
+    assert_eq!(
+        reads["@r257:selectors.example:8448"]["event_ids"],
+        json!(["$r257"])
+    );
+    assert_eq!(
+        reads["@r1:selectors.example:8448"]["event_ids"],
+        json!(["$new"])
+    );
+    assert!(matches!(
+        acknowledge_destination_with_lease(&kind, &lease, Some(&last), &[tail[0].0], &[])
+            .await
+            .unwrap(),
+        AckOutcome::Committed
+    ));
+    assert!(
+        !super::super::queued_kinds_with_leases(true)
+            .await
+            .unwrap()
+            .contains(&kind)
+    );
 }
