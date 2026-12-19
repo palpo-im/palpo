@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
@@ -79,7 +80,14 @@ static WAKEUP_TX: LazyLock<tokio::sync::watch::Sender<WakeupState>> = LazyLock::
 // One permit per long poll coalesces concurrent writes across its rooms. Holding
 // the subscription removes every index entry on timeout, cancellation or return.
 type Subscribers = HashMap<String, HashMap<usize, (Arc<Notify>, bool)>>;
-static SUBSCRIBERS: LazyLock<Mutex<Subscribers>> = LazyLock::new(Mutex::default);
+// Acquire at most one shard for one key. The post-registration snapshot
+// catches changes that raced registration on a different shard.
+fn subscribers(key: &str) -> &'static Mutex<Subscribers> {
+    static HASH: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+    static SHARDS: LazyLock<[Mutex<Subscribers>; 64]> =
+        LazyLock::new(|| std::array::from_fn(|_| Mutex::default()));
+    &SHARDS[HASH.hash_one(key) as usize % SHARDS.len()]
+}
 
 struct Subscription<'a> {
     notify: Arc<Notify>,
@@ -94,8 +102,8 @@ impl<'a> Subscription<'a> {
             user,
             rooms,
         };
-        let mut index = SUBSCRIBERS.lock().unwrap();
         for key in subscription.keys() {
+            let mut index = subscribers(key).lock().unwrap();
             index.entry(key.to_owned()).or_default().insert(
                 Arc::as_ptr(&subscription.notify) as usize,
                 (subscription.notify.clone(), profiles),
@@ -111,8 +119,8 @@ impl<'a> Subscription<'a> {
 
 impl Drop for Subscription<'_> {
     fn drop(&mut self) {
-        let mut index = SUBSCRIBERS.lock().unwrap();
         for key in self.keys() {
+            let mut index = subscribers(key).lock().unwrap();
             if let Some(waiters) = index.get_mut(key) {
                 waiters.remove(&(Arc::as_ptr(&self.notify) as usize));
                 if waiters.is_empty() {
@@ -125,12 +133,21 @@ impl Drop for Subscription<'_> {
 
 pub(crate) fn notify_scope(id: &str) {
     let profile_id = id.strip_prefix("profile:");
-    if let Some(waiters) = SUBSCRIBERS.lock().unwrap().get(profile_id.unwrap_or(id)) {
-        for (notify, profiles) in waiters.values() {
-            if profile_id.is_none() || *profiles {
-                notify.notify_one();
-            }
-        }
+    let key = profile_id.unwrap_or(id);
+    let waiting = {
+        let index = subscribers(key).lock().unwrap();
+        let Some(waiters) = index.get(key) else {
+            return;
+        };
+        waiters
+            .values()
+            .filter(|(_, profiles)| profile_id.is_none() || *profiles)
+            .map(|(notify, _)| Arc::clone(notify))
+            .collect::<Vec<_>>()
+    };
+    // Wakers may synchronously cancel the subscription and lock its shard.
+    for notify in waiting {
+        notify.notify_one();
     }
 }
 
@@ -563,11 +580,25 @@ async fn watch_from_ref(
     let scoped = Subscription::new(user_id, &baseline.watched_rooms, profile_updates);
     let deadline = tokio::time::Instant::now() + DEFAULT_MAX_WATCH_DURATION;
     let mut woken_by_notify = false;
+    let mut scoped_recheck_at = None;
+    let mut last_scoped_check = None;
     let mut spurious_cooldown: Option<Duration> = None;
 
     loop {
         if crate::SHUTDOWN.load(Ordering::Acquire) {
             return Ok(false);
+        }
+        // Leave the first scoped signal immediate. If its snapshot was unchanged,
+        // coalesce subsequent signals for at most one short window. Never reset
+        // the timer on another write, so a hot room cannot starve this waiter.
+        if let Some(when) = scoped_recheck_at.take() {
+            if when > tokio::time::Instant::now() {
+                tokio::select! {
+                    _ = crate::ROTATE.watch() => return Ok(false),
+                    _ = tokio::time::sleep_until(when) => {}
+                }
+            }
+            last_scoped_check = Some(tokio::time::Instant::now());
         }
         // Mark the current wakeup generation as seen BEFORE querying the snapshot so a
         // NOTIFY arriving concurrently with load_watch_snapshot resolves wakeup_rx.changed()
@@ -586,6 +617,8 @@ async fn watch_from_ref(
             return Ok(false);
         }
 
+        let next_scoped_check =
+            last_scoped_check.map_or(now, |last| (last + WAKEUP_COALESCE_WINDOW).min(deadline));
         if woken_by_notify {
             woken_by_notify = false;
             let delay = next_spurious_cooldown(spurious_cooldown);
@@ -593,7 +626,10 @@ async fn watch_from_ref(
             let cooldown = delay.min(deadline - now);
             tokio::select! {
                 _ = crate::ROTATE.watch() => return Ok(false),
-                _ = scoped.notify.notified() => continue,
+                _ = scoped.notify.notified() => {
+                    scoped_recheck_at = Some(next_scoped_check);
+                    continue;
+                },
                 _ = tokio::time::sleep(cooldown) => {
                     if crate::SHUTDOWN.load(Ordering::Acquire) {
                         return Ok(false);
@@ -621,7 +657,10 @@ async fn watch_from_ref(
             }
             tokio::select! {
                 _ = crate::ROTATE.watch() => return Ok(false),
-                _ = scoped.notify.notified() => break,
+                _ = scoped.notify.notified() => {
+                    scoped_recheck_at = Some(next_scoped_check);
+                    break;
+                },
                 changed = wakeup_rx.changed() => {
                     if crate::SHUTDOWN.load(Ordering::Acquire) || changed.is_err() {
                         return Ok(false);
@@ -715,6 +754,37 @@ mod tests {
         for id in [rooms[0].as_str(), rooms[1].as_str(), user.as_str()] {
             super::notify_scope(id);
             assert!(waiter.notify.notified().now_or_never().is_some());
+        }
+    }
+
+    #[test]
+    fn scoped_notification_releases_index_before_wake_and_drop() {
+        use std::task::{Context, Poll, Wake, Waker};
+        struct CheckLock;
+        const ROOM: &str = "!fanout-regression:test";
+        impl Wake for CheckLock {
+            fn wake(self: Arc<Self>) {
+                // A wake may call arbitrary code on the notifying thread.
+                let start = std::time::Instant::now();
+                while super::subscribers(ROOM).try_lock().is_err() {
+                    assert!(start.elapsed() < Duration::from_secs(1));
+                    std::thread::yield_now();
+                }
+            }
+        }
+        let user = crate::core::UserId::parse("@fanout-regression:test").unwrap();
+        let rooms = [ROOM.to_owned()];
+        {
+            let waiter = super::Subscription::new(&user, &rooms, false);
+            let waker = Waker::from(Arc::new(CheckLock));
+            let mut context = Context::from_waker(&waker);
+            let mut signal = std::pin::pin!(waiter.notify.notified());
+            assert_eq!(signal.as_mut().poll(&mut context), Poll::Pending);
+            super::notify_scope(ROOM);
+            assert_eq!(signal.as_mut().poll(&mut context), Poll::Ready(()));
+        }
+        for key in [ROOM, user.as_str()] {
+            assert!(!super::subscribers(key).lock().unwrap().contains_key(key));
         }
     }
 

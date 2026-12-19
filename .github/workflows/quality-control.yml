@@ -271,6 +271,7 @@ jobs:
             sending::guard::lease_backoff_review_tests::review_active_active_destination_leases_and_monotonic_backoff
             directory::tests::review_public_rooms_filters_networks_and_bidirectional_pages
             room::timeline::batch_tests::review_timeline_batch_preserves_events_and_bounds_storage_queries
+            room::timeline::batch_tests::fanout_reuses_before_frame_and_bridge_inputs
             directory::batch_tests::review_public_directory_batching_preserves_pages_and_measures_queries
             sending::pdu_batch_tests::review_federation_pdu_batch_preserves_semantics_and_measures_queries
             sending::guard::selection_tests::review_outbound_windows_are_bounded_and_acknowledged_atomically

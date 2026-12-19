@@ -279,58 +279,119 @@ pub async fn appservice_in_room(
     room_id: &RoomId,
     appservice: &RegistrationInfo,
 ) -> AppResult<bool> {
-    let current_frame_id = get_current_frame_id(room_id).await?;
-    if let Some(frame_id) = current_frame_id {
-        let cached = FRAME_APPSERVICE_IN_ROOM_CACHE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_mut(&(room_id.to_owned(), appservice.registration.id.clone()))
-            .copied();
-        if let Some(entry) = cached
-            && entry.state_frame_id == frame_id
-        {
-            return Ok(entry.in_room);
+    AppserviceRoom::new(room_id).includes(appservice).await
+}
+
+/// Single-append snapshot. Never share this across events, since aliases and
+/// membership can change independently.
+struct AppserviceRoom<'a> {
+    room_id: &'a RoomId,
+    frame: tokio::sync::OnceCell<Option<i64>>,
+    users: tokio::sync::OnceCell<Vec<String>>,
+    aliases: tokio::sync::OnceCell<Vec<OwnedRoomAliasId>>,
+}
+
+impl<'a> AppserviceRoom<'a> {
+    fn new(room_id: &'a RoomId) -> Self {
+        Self {
+            room_id,
+            frame: Default::default(),
+            users: Default::default(),
+            aliases: Default::default(),
         }
     }
 
-    let bridge_user_id = UserId::parse_with_server_name(
-        appservice.registration.sender_localpart.as_str(),
-        &config::get().server_name,
-    )
-    .ok();
-
-    let bridge_user_joined = match bridge_user_id.as_ref() {
-        Some(id) => user::is_joined(id, room_id).await.unwrap_or(false),
-        None => false,
-    };
-
-    let in_room = bridge_user_joined || {
-        let user_ids = room_users::table
-            .filter(room_users::room_id.eq(room_id))
-            .filter(room_users::membership.eq("join"))
-            .select(room_users::user_id)
-            .load::<String>(&mut crate::data::db())
-            .await?;
-        user_ids
+    async fn matches_alias(&self, appservice: &RegistrationInfo) -> bool {
+        self.aliases
+            .get_or_init(|| async {
+                let mut aliases = local_aliases_for_room(self.room_id)
+                    .await
+                    .unwrap_or_default();
+                if let Ok(&Some(frame)) = self
+                    .frame
+                    .get_or_try_init(|| get_current_frame_id(self.room_id))
+                    .await
+                    && let Ok(content) = state::get_state_content::<RoomCanonicalAliasEventContent>(
+                        frame,
+                        &StateEventType::RoomCanonicalAlias,
+                        "",
+                    )
+                    .await
+                {
+                    aliases.extend(content.alias);
+                    aliases.extend(content.alt_aliases);
+                }
+                aliases
+            })
+            .await
             .iter()
-            .any(|user_id| appservice.users.is_match(user_id.as_str()))
-    };
-
-    if let Some(frame_id) = current_frame_id {
-        FRAME_APPSERVICE_IN_ROOM_CACHE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                (room_id.to_owned(), appservice.registration.id.clone()),
-                CachedAppserviceMembership {
-                    state_frame_id: frame_id,
-                    in_room,
-                },
-            );
+            .any(|alias| appservice.aliases.is_match(alias.as_str()))
     }
 
-    Ok(in_room)
+    async fn includes(&self, appservice: &RegistrationInfo) -> AppResult<bool> {
+        let room_id = self.room_id;
+        let current_frame_id = *self
+            .frame
+            .get_or_try_init(|| get_current_frame_id(room_id))
+            .await?;
+        if let Some(frame_id) = current_frame_id {
+            let cached = FRAME_APPSERVICE_IN_ROOM_CACHE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(&(room_id.to_owned(), appservice.registration.id.clone()))
+                .copied();
+            if let Some(entry) = cached
+                && entry.state_frame_id == frame_id
+            {
+                return Ok(entry.in_room);
+            }
+        }
+
+        let bridge_user_id = UserId::parse_with_server_name(
+            appservice.registration.sender_localpart.as_str(),
+            &config::get().server_name,
+        )
+        .ok();
+
+        let bridge_user_joined = match bridge_user_id.as_ref() {
+            Some(id) => user::is_joined(id, room_id).await.unwrap_or(false),
+            None => false,
+        };
+
+        let in_room = bridge_user_joined || {
+            let user_ids = self
+                .users
+                .get_or_try_init(|| async {
+                    room_users::table
+                        .filter(room_users::room_id.eq(room_id))
+                        .filter(room_users::membership.eq("join"))
+                        .select(room_users::user_id)
+                        .load::<String>(&mut crate::data::db())
+                        .await
+                })
+                .await?;
+            user_ids
+                .iter()
+                .any(|user_id| appservice.users.is_match(user_id.as_str()))
+        };
+
+        if let Some(frame_id) = current_frame_id {
+            FRAME_APPSERVICE_IN_ROOM_CACHE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    (room_id.to_owned(), appservice.registration.id.clone()),
+                    CachedAppserviceMembership {
+                        state_frame_id: frame_id,
+                        in_room,
+                    },
+                );
+        }
+
+        Ok(in_room)
+    }
 }
+
 pub async fn is_room_exists(room_id: &RoomId) -> AppResult<bool> {
     diesel_exists!(
         rooms::table.filter(rooms::id.eq(room_id)).select(rooms::id),
