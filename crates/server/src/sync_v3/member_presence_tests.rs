@@ -2131,5 +2131,26 @@ async fn sync_response_filters() {
             response["account_data"]["events"][0]["type"],
             "org.review.one"
         );
+        let next = response["next_batch"].as_str().unwrap();
+        let second = sync(&service, Some(next), Some(filter.clone())).await;
+        assert_eq!(
+            second["account_data"]["events"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(
+            second["account_data"]["events"][0]["type"],
+            "org.review.two"
+        );
+        let third = sync(
+            &service,
+            second["next_batch"].as_str(),
+            Some(filter.clone()),
+        )
+        .await;
+        assert!(
+            third["account_data"]["events"]
+                .as_array()
+                .is_none_or(Vec::is_empty)
+        );
     }
 }

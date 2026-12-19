@@ -318,12 +318,18 @@ pub async fn sync_events(
         512 * 1024,
     )
     .await?;
-    let invite_batch = args
+    let (_, invite_batch, _, account_cursor) = args
         .since
         .as_deref()
-        .map(crate::event::split_sync_token)
+        .map(crate::event::sync_token_parts)
         .transpose()?
-        .and_then(|(_, batch, _)| batch);
+        .unwrap_or_default();
+    let since_sn = since_tk.unwrap_or(BatchToken::LIVE_MIN).event_sn();
+    if account_cursor.is_some_and(|sn| sn > since_sn) {
+        return Err(
+            MatrixError::invalid_param("Account data position exceeds sync position").into(),
+        );
+    }
     crate::membership::acknowledge_invite_delivery(sender_id, device_id, invite_batch).await?;
     // Capture invitations before constructing any stream-bounded response data.
     // Current invitation eligibility must not advance the original stream window.
@@ -620,28 +626,35 @@ pub async fn sync_events(
     )
     .await?;
 
+    // Page only this stream. Rewinding the main cursor would replay room
+    // events and interfere with device/invitation acknowledgements.
+    let mut account_events = data::user::data_changes_map(
+        None,
+        sender_id,
+        account_cursor.unwrap_or(since_sn),
+        Some(curr_sn),
+        |sn, event| (sn, event),
+    )
+    .await?
+    .into_iter()
+    .filter_map(|(sn, event)| {
+        let event = extract_variant!(event, AnyRawAccountDataEvent::Global)?;
+        (filter.account_data.is_empty()
+            || event
+                .get_field::<String>("type")
+                .ok()
+                .flatten()
+                .is_some_and(|ty| includes_global_event(&filter.account_data, &ty, None)))
+        .then_some((sn, event))
+    });
     let account_data = GlobalAccountData {
-        events: data::user::data_changes(
-            None,
-            sender_id,
-            since_tk.unwrap_or(BatchToken::LIVE_MIN).event_sn(),
-            None,
-        )
-        .await?
-        .into_iter()
-        .filter_map(|e| extract_variant!(e, AnyRawAccountDataEvent::Global))
-        .filter(|event| {
-            // Global account data events have no sender.
-            filter.account_data.is_empty()
-                || event
-                    .get_field::<String>("type")
-                    .ok()
-                    .flatten()
-                    .is_some_and(|ty| includes_global_event(&filter.account_data, &ty, None))
-        })
-        .take(filter.account_data.limit.unwrap_or(usize::MAX))
-        .collect(),
+        events: account_events
+            .by_ref()
+            .take(filter.account_data.limit.unwrap_or(usize::MAX))
+            .map(|(_, event)| event)
+            .collect(),
     };
+    let pending_account = account_events.next().map(|(sn, _)| sn);
 
     let rooms = Rooms {
         leave: left_rooms,
@@ -699,6 +712,9 @@ pub async fn sync_events(
                 .collect::<Vec<_>>(),
         )
         .await?;
+    if let Some(sn) = pending_account {
+        res_body.next_batch.push_str(&format!("_a{sn}"));
+    }
     if let Some(delivery) = delivery {
         res_body.next_batch.push_str(&format!("_i{delivery}"));
     }
@@ -1167,7 +1183,7 @@ async fn load_joined_room_with_frames(
                     )
                     .await?;
                 if let Some(frame) = response_frame
-                    && (full_state || since_frame_id != frame)
+                    && (full_state || since_frame_id != frame || frame != current_frame_id)
                 {
                     let before_layers = state::load_frame_info_arc(frame).await?;
                     let before = &before_layers
@@ -1185,6 +1201,23 @@ async fn load_joined_room_with_frames(
                         either::Either::Right(before.difference(since))
                     };
 
+                    // A timeline filter can hide a later state change even
+                    // when it admits the message preceding it. Prefer the
+                    // final value for such keys; keep the actual before-state
+                    // for keys the client can advance by replaying the timeline.
+                    let mut omitted = BTreeMap::new();
+                    if frame != current_frame_id {
+                        let layers = state::load_frame_info_arc(current_frame_id).await?;
+                        let current = &layers.last().expect("there is always one layer").full_state;
+                        for event in current.difference(before) {
+                            if !timeline.events.contains_key(&event.event_sn()) {
+                                omitted.insert(event.field_id(), *event);
+                            }
+                        }
+                    }
+                    let entries = entries
+                        .filter(|event| !omitted.contains_key(&event.field_id()))
+                        .chain(omitted.values());
                     for compressed in entries {
                         if let Some(state_limit) = filter.room.state.limit
                             && state_events.len() >= state_limit

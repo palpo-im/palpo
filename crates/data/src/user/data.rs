@@ -465,6 +465,17 @@ pub async fn data_changes(
     since_sn: Seqnum,
     until_sn: Option<Seqnum>,
 ) -> DataResult<Vec<AnyRawAccountDataEvent>> {
+    data_changes_map(room_id, user_id, since_sn, until_sn, |_, event| event).await
+}
+
+/// Keep the stream position with each event for consumers that paginate after filtering.
+pub async fn data_changes_map<T>(
+    room_id: Option<&RoomId>,
+    user_id: &UserId,
+    since_sn: Seqnum,
+    until_sn: Option<Seqnum>,
+    map: impl Fn(Seqnum, AnyRawAccountDataEvent) -> T,
+) -> DataResult<Vec<T>> {
     let mut user_datas = Vec::new();
 
     let query = user_datas::table
@@ -497,15 +508,12 @@ pub async fn data_changes(
             "type": kind,
             "content": db_data.json_data
         });
-        if db_data.room_id.is_none() {
-            user_datas.push(AnyRawAccountDataEvent::Global(RawJson::from_value(
-                &account_data,
-            )?));
+        let event = if db_data.room_id.is_none() {
+            AnyRawAccountDataEvent::Global(RawJson::from_value(&account_data)?)
         } else {
-            user_datas.push(AnyRawAccountDataEvent::Room(RawJson::from_value(
-                &account_data,
-            )?));
-        }
+            AnyRawAccountDataEvent::Room(RawJson::from_value(&account_data)?)
+        };
+        user_datas.push(map(db_data.occur_sn, event));
     }
 
     Ok(user_datas)

@@ -7,6 +7,15 @@ use crate::core::Seqnum;
 pub(crate) fn split_sync_token(
     input: &str,
 ) -> Result<(&str, Option<i64>, Option<&str>), MatrixError> {
+    let (base, invite, presence, _) = sync_token_parts(input)?;
+    Ok((base, invite, presence))
+}
+
+/// The account-data position is independent of room and inbox acknowledgements.
+pub(crate) fn sync_token_parts(
+    input: &str,
+) -> Result<(&str, Option<i64>, Option<&str>, Option<Seqnum>), MatrixError> {
+    let mut account = None;
     let mut parts = input.split('_');
     let base = parts.next().unwrap_or_default();
     let mut invite = None;
@@ -33,6 +42,17 @@ pub(crate) fn split_sync_token(
                     "duplicate presence delivery token",
                 ));
             }
+        } else if let Some(id) = part.strip_prefix('a') {
+            let sn = id
+                .parse::<Seqnum>()
+                .ok()
+                .filter(|sn| *sn >= 0)
+                .ok_or_else(|| MatrixError::invalid_param("invalid account data position"))?;
+            if account.replace(sn).is_some() {
+                return Err(MatrixError::invalid_param(
+                    "duplicate account data position",
+                ));
+            }
         } else if let Some(id) = part.strip_prefix('w')
             && !window_seen
             && !id.is_empty()
@@ -44,7 +64,7 @@ pub(crate) fn split_sync_token(
             return Err(MatrixError::invalid_param("invalid sync response token"));
         }
     }
-    Ok((base, invite, presence))
+    Ok((base, invite, presence, account))
 }
 
 #[derive(Clone, Debug, Default)]
@@ -511,6 +531,17 @@ mod tests {
         }
         // Signed numeric parsing follows the existing live-token convention.
         assert_eq!("p+42".parse::<BatchToken>().unwrap().to_string(), "p42");
+    }
+
+    #[test]
+    fn account_cursor_coexists_with_invitation_and_presence() {
+        assert_eq!(
+            sync_token_parts("p42_a32_i19_pabc").unwrap(),
+            ("p42", Some(19), Some("abc"), Some(32))
+        );
+        for bad in ["p42_a", "p42_a-1", "p42_a3_a4"] {
+            assert!(bad.parse::<BatchToken>().is_err());
+        }
     }
 
     #[test]

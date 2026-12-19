@@ -306,6 +306,25 @@ async fn contract() {
             .collect();
         assert_eq!(state_names, ["Gap"], "{limited}");
     }
+    // A message-only timeline cannot replay Final. Return it once,
+    // replacing the earlier Gap value for the same state key.
+    let messages_only = json!({"room":{"timeline":{"types":["m.room.message"]}}});
+    let filtered = sync(&service, Some(cursor), messages_only.clone(), false).await;
+    assert_eq!(events(&filtered, room, "timeline").len(), 1);
+    let names: Vec<_> = events(&filtered, room, "state")
+        .into_iter()
+        .filter(|event| event["type"] == "m.room.name")
+        .map(|event| event["content"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["Final"], "{filtered}");
+    let mut excluded = messages_only;
+    excluded["room"]["state"] = json!({"not_types":["m.room.name"]});
+    let hidden = sync(&service, Some(cursor), excluded, false).await;
+    assert!(
+        events(&hidden, room, "state")
+            .iter()
+            .all(|e| e["type"] != "m.room.name")
+    );
     let complete = sync(&service, Some(cursor), json!({}), false).await;
     assert_eq!(events(&complete, room, "timeline").len(), 3);
     assert!(
