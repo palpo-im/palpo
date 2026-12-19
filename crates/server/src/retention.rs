@@ -1,6 +1,5 @@
 //! Local MSC1763 content retention, with permanent expiry and preserved event graphs.
 use std::collections::{HashMap, HashSet};
-
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use diesel::prelude::*;
@@ -420,7 +419,7 @@ async fn sweep_group(group: SweepGroup) -> AppResult<bool> {
         };
         cursor = last.2;
         SWEEP_CANDIDATES.fetch_add(batch.len() as u64, Ordering::Relaxed);
-        let eligible_ids: Vec<_> = batch.iter().map(|(id, _, _)| id).collect();
+        let eligible_ids: Vec<_> = batch.iter().map(|(id, ..)| id).collect();
         let mut payloads: HashMap<OwnedEventId, Value> = event_datas::table
             .filter(event_datas::event_id.eq_any(&eligible_ids))
             .select((event_datas::event_id, event_datas::json_data))
