@@ -1256,6 +1256,15 @@ async fn load_joined_room_with_frames(
                     }
                 }
                 if deliver_room {
+                    // A join inside the returned timeline is no longer echoed in
+                    // before-state. Record the delivered membership by its state
+                    // key (not its sender) after computing any lazy pre-state.
+                    lazy_loaded.extend(timeline.events.values().filter_map(|event| {
+                        if event.event_ty != TimelineEventType::RoomMember {
+                            return None;
+                        }
+                        UserId::parse(event.state_key.as_deref()?).ok()
+                    }));
                     room::lazy_loading::lazy_load_mark_sent(
                         sender_id,
                         device_id,
