@@ -1664,9 +1664,10 @@ async fn published_departures(
     until: Seqnum,
     filter: &RoomDataFilter,
 ) -> AppResult<Vec<OwnedRoomId>> {
-    use crate::data::schema::{event_points, events, room_users};
     use diesel::prelude::*;
     use horme::RunQueryDsl;
+
+    use crate::data::schema::{event_points, events, room_users};
 
     if (since.is_none() && !filter.include_leave)
         || filter.rooms.as_ref().is_some_and(Vec::is_empty)
