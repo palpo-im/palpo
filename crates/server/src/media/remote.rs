@@ -558,13 +558,21 @@ pub async fn fetch_remote_thumbnail(
     let _permit = admit_download(REMOTE_DOWNLOADS.clone())?;
     check_fetch_authorized(mxc)?;
 
-    let result = fetch_thumbnail_authenticated(mxc, user, server, timeout_ms, dim).await;
-
-    if result.is_err() {
-        return fetch_thumbnail_unauthenticated(mxc, user, server, timeout_ms, dim).await;
+    match fetch_thumbnail_authenticated(mxc, user, server, timeout_ms, dim).await {
+        // Only an unsupported endpoint warrants a second request. In particular,
+        // never retry a size rejection, a denial or malformed multipart as v3.
+        Err(AppError::Matrix(error))
+            if error.status_code == Some(StatusCode::NOT_FOUND)
+                && matches!(
+                    error.kind,
+                    crate::core::error::ErrorKind::Unrecognized
+                        | crate::core::error::ErrorKind::Unknown
+                ) =>
+        {
+            fetch_thumbnail_unauthenticated(mxc, user, server, timeout_ms, dim).await
+        }
+        result => result,
     }
-
-    result
 }
 
 async fn fetch_thumbnail_authenticated(
@@ -586,7 +594,8 @@ async fn fetch_thumbnail_authenticated(
             width: dim.width,
             height: dim.height,
             timeout_ms,
-            animated: Some(true),
+            // The shared cache does not distinguish animated variants.
+            animated: Some(false),
         },
     )?
     .into_inner();
