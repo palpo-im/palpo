@@ -488,22 +488,9 @@ fn apply_legacy_response_headers(
 async fn read_media_response(response: reqwest::Response, max_size: usize) -> AppResult<FileMeta> {
     let content_type = response_content_type(&response);
 
-    let Some(content_type) = content_type
-        .clone()
-        .filter(|content_type| is_multipart_mixed(content_type))
+    let Some(content_type) = content_type.filter(|content_type| is_multipart_mixed(content_type))
     else {
-        let content_disposition = response
-            .headers()
-            .get(CONTENT_DISPOSITION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| ContentDisposition::from_str(s).ok());
-        let file = read_response_limited(response, max_size).await?.to_vec();
-
-        return Ok(FileMeta {
-            content: Some(file),
-            content_type,
-            content_disposition,
-        });
+        return read_thumbnail_file(response, max_size).await;
     };
 
     let body = read_response_limited(response, max_size).await?;
@@ -516,10 +503,42 @@ async fn read_media_response(response: reqwest::Response, max_size: usize) -> Ap
             content_type: content.content_type,
             content_disposition: content.content_disposition,
         }),
-        FileOrLocation::Location(_) => Err(AppError::public(
-            "Remote media is served from an external location, which is not supported",
-        )),
+        FileOrLocation::Location(location) => {
+            // A Location is an independent, unsigned request. Keep the original
+            // download permit and byte budget, and never resolve nested envelopes.
+            let url = url::Url::parse(&location)
+                .map_err(|_| AppError::public("Invalid thumbnail location"))?;
+            if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+                return Err(AppError::public("Invalid thumbnail location"));
+            }
+            crate::utils::url_guard::ensure_safe_outbound_url(&url)?;
+            let response = crate::sending::thumbnail_location_client()
+                .get(url)
+                .send()
+                .await
+                .map_err(|error| error.without_url())?;
+            if response.status() != StatusCode::OK {
+                return Err(AppError::public("Delegated thumbnail unavailable"));
+            }
+            read_thumbnail_file(response, max_size).await
+        }
     }
+}
+
+async fn read_thumbnail_file(response: reqwest::Response, max_size: usize) -> AppResult<FileMeta> {
+    let content_type = response_content_type(&response);
+    let content_disposition = response
+        .headers()
+        .get(CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| ContentDisposition::from_str(s).ok());
+    let file = read_response_limited(response, max_size).await?.to_vec();
+
+    Ok(FileMeta {
+        content: Some(file),
+        content_type,
+        content_disposition,
+    })
 }
 
 fn response_content_type(response: &reqwest::Response) -> Option<String> {

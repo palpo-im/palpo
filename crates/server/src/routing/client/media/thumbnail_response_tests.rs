@@ -16,7 +16,7 @@ const IMAGE: &[u8] = b"\x89PNG\r\n\x1a\ncontrolled-thumbnail";
 const HTML: &[u8] = b"<script>parent.thumbnailExecuted=true</script>";
 
 #[derive(Clone)]
-struct Peer(Arc<AtomicUsize>);
+struct Peer(Arc<AtomicUsize>, std::net::SocketAddr);
 
 #[async_trait::async_trait]
 impl Handler for Peer {
@@ -27,6 +27,15 @@ impl Handler for Peer {
         res: &mut Response,
         _ctrl: &mut FlowCtrl,
     ) {
+        if req.uri().path() == "/object" {
+            assert!(req.headers().get("authorization").is_none());
+            assert!(req.headers().get("referer").is_none());
+            assert_eq!(req.uri().query(), Some("ticket=one"));
+            self.0.fetch_add(1, Ordering::SeqCst);
+            res.add_header("Content-Type", "image/png", true).unwrap();
+            res.write_body(IMAGE).unwrap();
+            return;
+        }
         let federation = req
             .uri()
             .path()
@@ -47,6 +56,12 @@ impl Handler for Peer {
                 res.render(Json(
                     json!({"errcode":"M_UNRECOGNIZED","error":"legacy peer"}),
                 ));
+                return;
+            }
+            if req.uri().path().ends_with("/delegated") {
+                res.add_header("Content-Type", "multipart/mixed; boundary=test", true)
+                    .unwrap();
+                res.write_body(format!("--test\r\nContent-Type: application/json\r\n\r\n{{}}\r\n--test\r\nLocation: https://{}/object?ticket=one\r\n\r\n\r\n--test--\r\n", self.1)).unwrap();
                 return;
             }
             assert!(req.uri().path().ends_with("/png-authed"));
@@ -176,7 +191,8 @@ async fn run() {
         .unwrap();
     let requests = Arc::new(AtomicUsize::new(0));
     let peer = tokio::spawn(
-        Server::new(acceptor).serve(Router::with_path("{*path}").get(Peer(requests.clone()))),
+        Server::new(acceptor)
+            .serve(Router::with_path("{*path}").get(Peer(requests.clone(), address))),
     );
     let service = Service::new(crate::routing::root());
 
@@ -184,6 +200,8 @@ async fn run() {
         ("/_matrix/media/v3", "png", false),
         ("/_matrix/client/v1/media", "png-authed", true),
         ("/_matrix/client/v1/media", "png-authed", true), // served from cache
+        ("/_matrix/client/v1/media", "delegated", true),
+        ("/_matrix/client/v1/media", "delegated", true),
         ("/_matrix/client/v1/media", "old", true),
         ("/_matrix/media/v3", "html", false),
     ] {
@@ -234,6 +252,6 @@ async fn run() {
         let body = response.take_bytes(None).await.unwrap();
         assert_eq!(body.as_ref(), if media == "html" { HTML } else { IMAGE });
     }
-    assert_eq!(requests.load(Ordering::SeqCst), 5);
+    assert_eq!(requests.load(Ordering::SeqCst), 7);
     peer.abort();
 }
