@@ -289,6 +289,22 @@ pub(crate) fn build_federation_srv_client(conf: &ServerConfig) -> FederationSrvC
     }
 }
 
+/// Fetch delegated thumbnail bytes without forwarding federation credentials
+/// or sending a signed storage URL as a Referer on a redirect.
+pub(crate) fn thumbnail_location_client() -> reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            restricted_client_builder(crate::config::get(), 2, false)
+                .expect("failed to configure delegated thumbnail client")
+                .https_only(true)
+                .referer(false)
+                .build()
+                .expect("failed to build delegated thumbnail client")
+        })
+        .clone()
+}
+
 pub(crate) fn build_well_known_client(conf: &ServerConfig) -> reqwest::Client {
     restricted_client_builder(conf, 10, false)
         .expect("failed to configure discovery client")

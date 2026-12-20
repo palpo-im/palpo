@@ -550,12 +550,24 @@ async fn get_thumbnail_inner(
             server_name: &args.server_name,
             media_id: &args.media_id,
         };
+        if authenticated {
+            let dim = Dimension::new(args.width, args.height, args.method.clone());
+            let meta = fetch_remote_thumbnail(&mxc, None, None, args.timeout_ms, &dim).await?;
+            let bytes = meta
+                .content
+                .ok_or_else(|| MatrixError::not_found("Thumbnail not found"))?;
+            let content_type = meta
+                .content_type
+                .as_deref()
+                .unwrap_or("application/octet-stream");
+            apply_download_headers(res, content_type, None)?;
+            res.add_header("Cross-Origin-Resource-Policy", "cross-origin", true)?;
+            res.body = ResBody::Once(bytes.into());
+            return Ok(());
+        }
         crate::media::check_fetch_authorized(&mxc)?;
-        let _unauthed_permit = if authenticated {
-            None
-        } else {
-            Some(crate::media::admit_unauthenticated_remote_fetch(&args.server_name, req).await?)
-        };
+        let _unauthed_permit =
+            crate::media::admit_unauthenticated_remote_fetch(&args.server_name, req).await?;
         let _remote_permit = crate::media::admit_remote_download()?;
 
         let origin = args.server_name.origin().await;
@@ -582,13 +594,9 @@ async fn get_thumbnail_inner(
             .unwrap_or("application/octet-stream")
             .to_owned();
         let media_conf = &config::get().media;
-        let max_size = if authenticated {
-            media_conf.max_remote_thumbnail_size
-        } else {
-            media_conf
-                .max_remote_thumbnail_size
-                .min(media_conf.max_unauthenticated_remote_fetch_size)
-        };
+        let max_size = media_conf
+            .max_remote_thumbnail_size
+            .min(media_conf.max_unauthenticated_remote_fetch_size);
         if response
             .content_length()
             .is_some_and(|length| length > max_size as u64)
@@ -597,23 +605,7 @@ async fn get_thumbnail_inner(
         }
         let bytes = utils::read_response_limited(response, max_size).await?;
 
-        // Never persist unauthenticated legacy remote thumbnail fetches or
-        // non-image / malformed payloads to storage or database tables.
-        if authenticated
-            && crate::media::is_cachable_remote_thumbnail(&content_type, &bytes)
-            && let Err(e) = crate::media::save_thumbnail(
-                &mxc,
-                None,
-                Some(&content_type),
-                None,
-                &Dimension::new(args.width, args.height, args.method.clone()),
-                &bytes,
-            )
-            .await
-        {
-            tracing::warn!("Failed to cache remote thumbnail: {e}");
-        }
-
+        // Legacy unauthenticated fetches never populate the shared cache.
         apply_download_headers(res, &content_type, None)?;
         res.add_header("Cross-Origin-Resource-Policy", "cross-origin", true)?;
         res.body = ResBody::Once(bytes);
