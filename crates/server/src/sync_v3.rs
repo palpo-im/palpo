@@ -576,31 +576,27 @@ pub async fn sync_events(
     let mut presence = Presence { events: Vec::new() };
     let mut pending_presence = None;
     if config::get().presence.allow_local {
-        // Presence rows have unique stream positions. Merge older snapshots for
-        // new members before paging so the first omitted position is inclusive.
-        let mut updates =
-            data::user::presences_between(cursors.presence.unwrap_or(since_sn), curr_sn).await?;
-        updates.retain(|(user, _)| joined_users.remove(user) || user != sender_id);
-        for user in joined_users {
-            // A new member needs a current snapshot even if presence sharing
-            // restamped the row after the room publication boundary.
-            if let Some(row) = data::user::get_presence(&user).await? {
-                let event = row.to_presence_event(&user).await?;
-                updates.push((user, (row.occur_sn, event)));
-            }
-        }
-        updates.sort_unstable_by_key(|(_, (sn, _))| *sn);
-        for (user, (sn, event)) in updates {
-            if !includes_global_event(&filter.presence, "m.presence", Some(&user))
-                || !presence_visible_to(&user, sender_id).await?
+        // New members need a snapshot even if presence sharing restamped
+        // their row after the room publication boundary.
+        let include_self = joined_users.contains(sender_id);
+        let joined = joined_users.into_iter().collect::<Vec<_>>();
+        let updates =
+            data::user::sync_presence_rows(cursors.presence.unwrap_or(since_sn), curr_sn, &joined)
+                .await?;
+        for row in updates {
+            let user = &row.user_id;
+            if (!include_self && user == sender_id)
+                || !includes_global_event(&filter.presence, "m.presence", Some(user))
+                || !presence_visible_to(user, sender_id).await?
             {
                 continue;
             }
             if presence.events.len() >= filter.presence.limit.unwrap_or(usize::MAX) {
                 // Later snapshots are already reachable via the main cursor.
-                pending_presence = (sn <= curr_sn).then_some(sn);
+                pending_presence = (row.occur_sn <= curr_sn).then_some(row.occur_sn);
                 break;
             }
+            let event = row.to_presence_event(user).await?;
             presence
                 .events
                 .push(RawJson::new(&event).expect("PresenceEvent always serializes successfully"));
@@ -1018,20 +1014,35 @@ async fn load_joined_room_with_frames(
                 // Probably since = 0, we will do an initial sync
                 let (joined_member_count, invited_member_count, heroes) =
                     calculate_counts().await?;
-                let (current_state_ids, state_fields) = if let Some(frame) = response_frame {
-                    let ids = state::get_full_state_ids(frame).await?;
-                    let field_ids: Vec<i64> = ids.keys().copied().collect();
-                    let fields = state::get_fields(&field_ids).await?;
-                    (ids, fields)
-                } else {
-                    (Default::default(), Default::default())
+                let mut response_ids = match response_frame {
+                    Some(frame) => state::get_full_state_ids(frame).await?,
+                    None => IndexMap::new(),
                 };
+                if response_frame != Some(current_frame_id) {
+                    let current = state::get_full_state_ids(current_frame_id).await?;
+                    joined_users.extend(joined_users_from_state(&current).await?);
+                    // Keep the before-state where the timeline supplies the final
+                    // event. Otherwise the client cannot replay the missing change.
+                    response_ids.extend(
+                        current
+                            .into_iter()
+                            .filter(|(_, id)| !timeline_pdu_ids.contains(id)),
+                    );
+                }
+                let field_ids = response_ids.keys().copied().collect::<Vec<_>>();
+                let state_fields = state::get_fields(&field_ids).await?;
+                if response_frame == Some(current_frame_id) {
+                    joined_users.extend(
+                        joined_users_from_state_with_fields(&response_ids, Some(&state_fields))
+                            .await?,
+                    );
+                }
                 let mut state_events = Vec::new();
                 let mut lazy_loaded = HashSet::new();
 
                 if filter.room.state.limit != Some(0) {
                     let mut candidates = Vec::new();
-                    for (state_key_id, event_id) in &current_state_ids {
+                    for (state_key_id, event_id) in &response_ids {
                         let DbRoomStateField {
                             event_ty,
                             state_key,
@@ -1132,17 +1143,6 @@ async fn load_joined_room_with_frames(
                     .await;
                 }
 
-                if response_frame == Some(current_frame_id) {
-                    joined_users.extend(
-                        joined_users_from_state_with_fields(
-                            &current_state_ids,
-                            Some(&state_fields),
-                        )
-                        .await?,
-                    );
-                } else {
-                    joined_users.extend(joined_users_at_frame(current_frame_id).await?);
-                }
                 (
                     heroes,
                     joined_member_count,

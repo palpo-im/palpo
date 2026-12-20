@@ -309,14 +309,43 @@ async fn contract() {
     // A message-only timeline cannot replay Final. Return it once,
     // replacing the earlier Gap value for the same state key.
     let messages_only = json!({"room":{"timeline":{"types":["m.room.message"]}}});
-    let filtered = sync(&service, Some(cursor), messages_only.clone(), false).await;
-    assert_eq!(events(&filtered, room, "timeline").len(), 1);
-    let names: Vec<_> = events(&filtered, room, "state")
+    for (since, full) in [(Some(cursor), false), (None, true), (None, false)] {
+        let filtered = sync(&service, since, messages_only.clone(), full).await;
+        let messages = events(&filtered, room, "timeline");
+        if since.is_some() {
+            assert_eq!(messages.len(), 1, "{filtered}");
+        } else {
+            assert!(!messages.is_empty(), "{filtered}");
+        }
+        assert!(
+            messages
+                .iter()
+                .all(|event| event["type"] == "m.room.message")
+        );
+        let names: Vec<_> = events(&filtered, room, "state")
+            .into_iter()
+            .filter(|event| event["type"] == "m.room.name")
+            .map(|event| event["content"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["Final"], "{filtered}");
+    }
+    let initial = sync(
+        &service,
+        None,
+        json!({"room":{"timeline":{"limit":2}}}),
+        true,
+    )
+    .await;
+    assert_eq!(
+        events(&initial, room, "timeline")[1]["content"]["name"],
+        "Final"
+    );
+    let names: Vec<_> = events(&initial, room, "state")
         .into_iter()
         .filter(|event| event["type"] == "m.room.name")
         .map(|event| event["content"]["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["Final"], "{filtered}");
+    assert_eq!(names, ["Gap"], "{initial}");
     let mut excluded = messages_only;
     excluded["room"]["state"] = json!({"not_types":["m.room.name"]});
     let hidden = sync(&service, Some(cursor), excluded, false).await;

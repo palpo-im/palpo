@@ -2170,8 +2170,28 @@ async fn sync_response_filters() {
         )
         .await;
     }
+    // A stale unavailable row must age on the client even though federation
+    // serializes retries relative to the persisted update time.
+    {
+        use data::schema::user_presences as rows;
+        use diesel::prelude::*;
+        use horme::RunQueryDsl;
+        let old = UnixMillis(UnixMillis::now().0 - 3_600_000);
+        diesel::update(rows::table.filter(rows::user_id.eq(&carol)))
+            .set((rows::last_active_at.eq(Some(old)), rows::updated_at.eq(old)))
+            .execute(&mut data::db())
+            .await
+            .unwrap();
+    }
     let first = sync(&service, since["next_batch"].as_str(), Some(filter.clone())).await;
     assert_eq!(presence_users(&first), [carol.as_str()], "{first}");
+    assert!(
+        first["presence"]["events"][0]["content"]["last_active_ago"]
+            .as_u64()
+            .unwrap()
+            >= 3_600_000,
+        "{first}"
+    );
     for _ in 0..2 {
         let second = sync(&service, first["next_batch"].as_str(), Some(filter.clone())).await;
         assert_eq!(presence_users(&second), [bob.as_str()], "{second}");
