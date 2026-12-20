@@ -39,7 +39,7 @@ pub async fn get_content(
                 metadata
                     .file_name
                     .as_ref()
-                    .map(|name| mime_infer::from_path(name).first_or_octet_stream())
+                    .map(|name| mime_infer::from_last_extension(name).first_or_octet_stream())
                     .unwrap_or(mime::APPLICATION_OCTET_STREAM)
             })
             .to_string();
