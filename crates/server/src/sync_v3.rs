@@ -582,9 +582,9 @@ pub async fn sync_events(
             data::user::presences_between(cursors.presence.unwrap_or(since_sn), curr_sn).await?;
         updates.retain(|(user, _)| joined_users.remove(user) || user != sender_id);
         for user in joined_users {
-            if let Some(row) = data::user::get_presence(&user).await?
-                && row.occur_sn <= curr_sn
-            {
+            // A new member needs a current snapshot even if presence sharing
+            // restamped the row after the room publication boundary.
+            if let Some(row) = data::user::get_presence(&user).await? {
                 let event = row.to_presence_event(&user).await?;
                 updates.push((user, (row.occur_sn, event)));
             }
@@ -597,7 +597,8 @@ pub async fn sync_events(
                 continue;
             }
             if presence.events.len() >= filter.presence.limit.unwrap_or(usize::MAX) {
-                pending_presence = Some(sn);
+                // Later snapshots are already reachable via the main cursor.
+                pending_presence = (sn <= curr_sn).then_some(sn);
                 break;
             }
             presence
