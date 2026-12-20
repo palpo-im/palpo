@@ -299,6 +299,29 @@ pub async fn presences_since(
     Ok(result)
 }
 
+/// Client sync needs the bounded stream plus current snapshots for new members.
+/// Keep the rows raw so only returned events incur profile lookups, and their
+/// ages reflect the response time rather than a federation retry timestamp.
+pub async fn sync_presence_rows(
+    since_sn: i64,
+    through_sn: i64,
+    joined: &[OwnedUserId],
+) -> DataResult<Vec<DbPresence>> {
+    user_presences::table
+        .filter(
+            user_presences::occur_sn
+                .between(since_sn, through_sn)
+                .or(user_presences::user_id.eq_any(joined)),
+        )
+        .order((
+            user_presences::occur_sn.asc(),
+            user_presences::user_id.asc(),
+        ))
+        .load::<DbPresence>(&mut crate::db())
+        .await
+        .map_err(Into::into)
+}
+
 /// Returns current presence rows inside one inclusive, stable EDU selection window.
 ///
 /// Ordering is part of the contract: federation can stop after a bounded number of

@@ -457,7 +457,7 @@ pub async fn get_room_account_data(
     Ok(result)
 }
 
-/// Returns all changes to the account data that happened after `since`.
+/// Returns changes for exactly one scope (None selects global account data).
 #[tracing::instrument(skip(room_id, user_id, since_sn))]
 pub async fn data_changes(
     room_id: Option<&RoomId>,
@@ -465,17 +465,27 @@ pub async fn data_changes(
     since_sn: Seqnum,
     until_sn: Option<Seqnum>,
 ) -> DataResult<Vec<AnyRawAccountDataEvent>> {
+    data_changes_map(room_id, user_id, since_sn, until_sn, |_, event| event).await
+}
+
+/// Keep the stream position with each event for consumers that paginate after filtering.
+pub async fn data_changes_map<T>(
+    room_id: Option<&RoomId>,
+    user_id: &UserId,
+    since_sn: Seqnum,
+    until_sn: Option<Seqnum>,
+    map: impl Fn(Seqnum, AnyRawAccountDataEvent) -> T,
+) -> DataResult<Vec<T>> {
     let mut user_datas = Vec::new();
 
     let query = user_datas::table
         .filter(user_datas::user_id.eq(user_id))
-        .filter(
-            user_datas::room_id
-                .eq(room_id)
-                .or(user_datas::room_id.is_null()),
-        )
         .filter(user_datas::occur_sn.ge(since_sn))
         .into_boxed();
+    let query = match room_id {
+        Some(room) => query.filter(user_datas::room_id.eq(room)),
+        None => query.filter(user_datas::room_id.is_null()),
+    };
     let db_datas = if let Some(until_sn) = until_sn {
         query
             .filter(user_datas::occur_sn.le(until_sn))
@@ -498,15 +508,12 @@ pub async fn data_changes(
             "type": kind,
             "content": db_data.json_data
         });
-        if db_data.room_id.is_none() {
-            user_datas.push(AnyRawAccountDataEvent::Global(RawJson::from_value(
-                &account_data,
-            )?));
+        let event = if db_data.room_id.is_none() {
+            AnyRawAccountDataEvent::Global(RawJson::from_value(&account_data)?)
         } else {
-            user_datas.push(AnyRawAccountDataEvent::Room(RawJson::from_value(
-                &account_data,
-            )?));
-        }
+            AnyRawAccountDataEvent::Room(RawJson::from_value(&account_data)?)
+        };
+        user_datas.push(map(db_data.occur_sn, event));
     }
 
     Ok(user_datas)
