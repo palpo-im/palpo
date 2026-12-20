@@ -3245,16 +3245,6 @@ checksum = "d5848f5a9e8117cf94f2f90faac24a87ff81600ff8628c1e3deaab572e76bfa1"
 
 [[package]]
 name = "mime-infer"
-version = "5.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0880fad9c29c499859f26e487007ebe42b231c64b2a2f66ee48e9e2d7d1b3d15"
-dependencies = [
- "mime",
- "unicase",
-]
-
-[[package]]
-name = "mime-infer"
 version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5b79aba187dabae621e49665b0ee20aaa5468883a650387d4af877eeab7e8925"
@@ -3772,7 +3762,7 @@ dependencies = [
  "lru-cache",
  "maplit",
  "mime",
- "mime-infer 5.0.0",
+ "mime-infer",
  "opendal",
  "palpo-core",
  "palpo-data",
@@ -5285,7 +5275,7 @@ dependencies = [
  "futures-util",
  "http",
  "indexmap",
- "mime-infer 6.0.0",
+ "mime-infer",
  "regex",
  "rust-embed",
  "salvo-oapi-macros",
@@ -5362,7 +5352,7 @@ checksum = "2078c73ebac83003f40b8528831d40b8ff633bf8493c5adff69e12f80ede4b76"
 dependencies = [
  "jiff",
  "mime",
- "mime-infer 6.0.0",
+ "mime-infer",
  "path-slash",
  "percent-encoding",
  "salvo_core",
@@ -5399,7 +5389,7 @@ dependencies = [
  "hyper-util",
  "indexmap",
  "mime",
- "mime-infer 6.0.0",
+ "mime-infer",
  "multimap",
  "multra",
  "parking_lot 0.13.0",
