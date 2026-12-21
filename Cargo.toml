@@ -36,7 +36,6 @@ bytes = "1.11.1"
 byteorder = "1.5.0"
 cargo_toml = "1.0.0"
 chksum = "0.4.0"
-chrono = { version = "0.4.45", features = ["serde"] }
 clap = { version = "4.6.1", default-features = false }
 cookie = "0.18.1"
 core_affinity = "0.8.3"
@@ -74,6 +73,7 @@ jsonwebtoken = { version = "12.0.0", default-features = false, features = [
     "use_pem",
     "aws_lc_rs",
 ] }
+jiff = { version = "1.1.1", default-features = false, features = ["std"] }
 js_option = "0.2.0"
 konst = "0.4.3"
 # ldap3 = { git = "https://github.com/palpo-im/ldap3", branch = "main", default-features = false, features = ["sync", "tls-rustls"] }

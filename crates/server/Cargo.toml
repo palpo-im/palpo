@@ -45,7 +45,6 @@ base64 = { workspace = true }
 bytes = { workspace = true }
 cargo_toml = { workspace = true }
 chksum = { workspace = true }
-chrono = { workspace = true, features = ["serde"] }
 clap = { workspace = true, features = [
     "std",
     "derive",
@@ -59,7 +58,6 @@ cyborgtime = { workspace = true }
 diesel = { workspace = true, features = [
     "postgres",
     "r2d2",
-    "chrono",
     "serde_json",
 ] }
 diesel-async = { workspace = true, features = ["postgres"] }
@@ -84,6 +82,7 @@ opendal = { workspace = true, features = [
 ] }
 ipaddress = { workspace = true }
 itertools = { workspace = true }
+jiff.workspace = true
 jsonwebtoken = { workspace = true }
 # ldap3 = { workspace = true }
 lru-cache = { workspace = true }

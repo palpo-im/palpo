@@ -116,7 +116,7 @@ as_variant = { workspace = true }
 base64.workspace = true
 bytes = { workspace = true }
 date_header = { workspace = true }
-diesel = { workspace = true, features = ["postgres", "serde_json", "chrono", "numeric", "r2d2"]}
+diesel = { workspace = true, features = ["postgres", "serde_json", "numeric", "r2d2"]}
 ed25519-dalek = { workspace = true, features = ["alloc", "pkcs8", "rand_core"] }
 form_urlencoded = { workspace = true }
 futures-util = { workspace = true, features = ["io"] }

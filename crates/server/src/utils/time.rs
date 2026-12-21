@@ -1,5 +1,7 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use jiff::Timestamp;
+
 use crate::{AppError, AppResult};
 
 #[inline]
@@ -42,19 +44,27 @@ pub fn parse_duration(duration: &str) -> AppResult<Duration> {
 
 #[must_use]
 pub fn rfc2822_from_seconds(epoch: i64) -> String {
-    use chrono::{DateTime, Utc};
-
-    DateTime::<Utc>::from_timestamp(epoch, 0)
-        .unwrap_or_default()
-        .to_rfc2822()
+    Timestamp::from_second(epoch)
+        .unwrap_or(Timestamp::UNIX_EPOCH)
+        .strftime("%a, %-d %b %Y %T %z")
+        .to_string()
 }
 
 #[must_use]
-pub fn format(ts: SystemTime, str: &str) -> String {
-    use chrono::{DateTime, Utc};
-
-    let dt: DateTime<Utc> = ts.into();
-    dt.format(str).to_string()
+pub fn format(ts: SystemTime, pattern: &str) -> String {
+    let ts = Timestamp::try_from(ts).expect("timestamp outside Jiff's range");
+    if pattern == "%+" {
+        // Preserve the admin API's explicit UTC offset and 0/3/6/9 fractional digits.
+        let precision = match ts.subsec_nanosecond() {
+            0 => 0,
+            ns if ns % 1_000_000 == 0 => 3,
+            ns if ns % 1_000 == 0 => 6,
+            _ => 9,
+        };
+        let utc = ts.display_with_offset(jiff::tz::Offset::UTC);
+        return format!("{utc:.precision$}");
+    }
+    ts.strftime(pattern).to_string()
 }
 
 #[must_use]
@@ -136,4 +146,34 @@ pub enum Unit {
     Millis(u128),
     Micros(u128),
     Nanos(u128),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utc_formats_preserve_single_digit_days_and_epoch_fallback() {
+        assert_eq!(rfc2822_from_seconds(-1), "Wed, 31 Dec 1969 23:59:59 +0000");
+        assert_eq!(
+            rfc2822_from_seconds(i64::MAX),
+            "Thu, 1 Jan 1970 00:00:00 +0000"
+        );
+        assert_eq!(format(UNIX_EPOCH, "%F %T"), "1970-01-01 00:00:00");
+    }
+
+    #[test]
+    fn admin_time_preserves_fractional_precision_and_offset() {
+        for (nanos, fraction) in [
+            (0, ""),
+            (120_000_000, ".120"),
+            (120_000, ".000120"),
+            (100, ".000000100"),
+        ] {
+            assert_eq!(
+                format(UNIX_EPOCH + Duration::from_nanos(nanos), "%+"),
+                format!("1970-01-01T00:00:00{fraction}+00:00")
+            );
+        }
+    }
 }

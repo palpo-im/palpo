@@ -13,7 +13,7 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 rand.workspace = true
-chrono.workspace = true
+jiff.workspace = true
 aes-gcm = "=0.11.1"
 sha2.workspace = true
 subtle = "2.6.1"
