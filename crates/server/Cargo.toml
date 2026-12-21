@@ -37,13 +37,9 @@ unstable-msc4360 = ["palpo-core/unstable-msc4360"]
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 [dependencies]
 js_option = { workspace = true, optional = true }
-ctor = { workspace = true }
-dtor = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
-bcrypt = { workspace = true }
-byteorder = { workspace = true }
 bytes = { workspace = true }
 cargo_toml = { workspace = true }
 chksum = { workspace = true }
@@ -55,11 +51,9 @@ clap = { workspace = true, features = [
     "usage",
     "error-context",
 ] }
-config = { workspace = true }
 core_affinity = { workspace = true }
 cookie = { workspace = true }
 cyborgtime = { workspace = true }
-data-encoding = { workspace = true }
 diesel = { workspace = true, features = [
     "postgres",
     "r2d2",
@@ -68,7 +62,6 @@ diesel = { workspace = true, features = [
 ] }
 diesel-async = { workspace = true, features = ["postgres"] }
 horme = { workspace = true }
-diesel_migrations = { workspace = true }
 dotenvy = { workspace = true }
 either = { workspace = true, features = ["serde"] }
 fast32 = { workspace = true }
@@ -92,7 +85,6 @@ itertools = { workspace = true }
 jsonwebtoken = { workspace = true }
 # ldap3 = { workspace = true }
 lru-cache = { workspace = true }
-maplit = { workspace = true }
 mime = { workspace = true }
 mime-infer = { workspace = true }
 # nix = { workspace = true }
@@ -187,22 +179,16 @@ salvo = { workspace = true, features = [
 ] }
 salvo_core = { workspace = true }
 sanitize-filename = { workspace = true }
-scheduled-thread-pool = { workspace = true }
 serde = { workspace = true, features = ["derive", "rc"] }
 serde_ignored = { workspace = true }
 serde_json = { workspace = true }
 serde_regex = { workspace = true }
 serde-saphyr = { workspace = true, features = ["figment"] }
 sha1 = { workspace = true }
-smallvec = { workspace = true }
-strum = { workspace = true }
-strum_macros = { workspace = true }
 tempfile = { workspace = true }
 termimad = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "parking_lot", "process", "signal"] }
-tokio-stream = { workspace = true, features = ["sync"] }
-tokio-util = { workspace = true, features = ["io"] }
 toml = { workspace = true, features = ["serde"] }
 tower-service = { workspace = true }
 tracing = { workspace = true, features = [
