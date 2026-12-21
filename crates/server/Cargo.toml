@@ -37,6 +37,8 @@ unstable-msc4360 = ["palpo-core/unstable-msc4360"]
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 [dependencies]
 js_option = { workspace = true, optional = true }
+ctor = { workspace = true }
+dtor = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
