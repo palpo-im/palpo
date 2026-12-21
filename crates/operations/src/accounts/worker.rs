@@ -230,14 +230,32 @@ async fn initialize(app: &App, c: &Configuration) -> Result<()> {
     Ok(())
 }
 
-fn card(c: &Configuration, row: &Value) -> Result<Value> {
-    let text = |key: &str| row[key].as_str().unwrap_or_default();
-    let expires = row["expiresAt"]
+fn approval_expiry(millis: &Value) -> Result<String> {
+    let ts = millis
         .as_u64()
         .and_then(|v| i64::try_from(v).ok())
-        .and_then(chrono::DateTime::from_timestamp_millis)
-        .ok_or_else(|| fail(503, "invalid_account_state"))?
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok())
+        .ok_or_else(|| fail(503, "invalid_account_state"))?;
+    Ok(format!("{ts:.3}"))
+}
+
+#[test]
+fn approval_expiry_requires_valid_utc_milliseconds() {
+    assert_eq!(
+        approval_expiry(&json!(0)).unwrap(),
+        "1970-01-01T00:00:00.000Z"
+    );
+    assert_eq!(
+        approval_expiry(&json!(120)).unwrap(),
+        "1970-01-01T00:00:00.120Z"
+    );
+    assert!(approval_expiry(&json!(-1)).is_err());
+    assert!(approval_expiry(&json!(i64::MAX)).is_err());
+}
+
+fn card(c: &Configuration, row: &Value) -> Result<Value> {
+    let text = |key: &str| row[key].as_str().unwrap_or_default();
+    let expires = approval_expiry(&row["expiresAt"])?;
     Ok(
         json!({"msgtype":"m.text","body":format!("Account request: {}\nName: {}\nReason: {}\nApprove creates an ordinary Matrix account without administrator privileges.",text("userId"),text("displayName"),text("reason")),
         "org.octos.approval_request":{"request_id":row["id"],"tool_name":"palpo.register_account","tool_args_digest":row["digest"],"title":format!("Register {}",text("userId")),"summary":format!("{}\n{}\nOrdinary user account; no administrator privileges.",text("displayName"),text("reason")),"risk_level":"normal","authorized_approvers":c.approvers,"expires_at":expires,"on_timeout":"notify"},

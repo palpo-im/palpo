@@ -765,7 +765,7 @@ pub async fn purge_history(
     let deleted_events =
         crate::data::room::timeline::purge_room_history(&room_id, before_ts).await?;
 
-    let purge_id = format!("{}_{}", room_id, chrono::Utc::now().timestamp_millis());
+    let purge_id = format!("{}_{}", room_id, jiff::Timestamp::now().as_millisecond());
 
     json_ok(PurgeHistoryResponse {
         purge_id,

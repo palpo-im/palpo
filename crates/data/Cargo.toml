@@ -26,7 +26,6 @@ deadpool = { workspace = true, features = ["managed", "rt_tokio_1"] }
 diesel = { workspace = true, features = [
     "postgres",
     "serde_json",
-    "chrono",
     "numeric",
 ] }
 diesel-async = { workspace = true, features = ["postgres", "deadpool"] }
