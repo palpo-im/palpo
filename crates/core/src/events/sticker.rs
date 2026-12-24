@@ -29,12 +29,26 @@ pub struct StickerEventContent {
 
     /// The URL to the sticker image.
     pub url: OwnedMxcUri,
+
+    /// Display metadata for this event only (MSC4144).
+    #[cfg(feature = "unstable-msc4144")]
+    #[serde(
+        rename = "com.beeper.per_message_profile",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub per_message_profile: Option<crate::events::per_message_profile::PerMessageProfile>,
 }
 
 impl StickerEventContent {
     /// Creates a new `StickerEventContent` with the given body, image info and
     /// URL.
     pub fn new(body: String, info: ImageInfo, url: OwnedMxcUri) -> Self {
-        Self { body, info, url }
+        Self {
+            body,
+            info,
+            url,
+            #[cfg(feature = "unstable-msc4144")]
+            per_message_profile: None,
+        }
     }
 }

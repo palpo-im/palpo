@@ -93,6 +93,14 @@ pub struct RoomMessageEventContent {
     /// [mentions]: https://spec.matrix.org/latest/client-server-api/#user-and-room-mentions
     #[serde(rename = "m.mentions", skip_serializing_if = "Option::is_none")]
     pub mentions: Option<Mentions>,
+
+    /// Display metadata for this event only (MSC4144).
+    #[cfg(feature = "unstable-msc4144")]
+    #[serde(
+        rename = "com.beeper.per_message_profile",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub per_message_profile: Option<crate::events::per_message_profile::PerMessageProfile>,
 }
 
 impl RoomMessageEventContent {
@@ -102,6 +110,8 @@ impl RoomMessageEventContent {
             msgtype,
             relates_to: None,
             mentions: None,
+            #[cfg(feature = "unstable-msc4144")]
+            per_message_profile: None,
         }
     }
 
@@ -298,9 +308,7 @@ impl RoomMessageEventContent {
 
     /// Apply the given new content from a [`Replacement`] to this message.
     pub fn apply_replacement(&mut self, new_content: RoomMessageEventContentWithoutRelation) {
-        let RoomMessageEventContentWithoutRelation { msgtype, mentions } = new_content;
-        self.msgtype = msgtype;
-        self.mentions = mentions;
+        *self = new_content.with_relation(self.relates_to.take());
     }
 
     /// Sanitize this message.

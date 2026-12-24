@@ -17,12 +17,18 @@ impl<'de> Deserialize<'de> for RoomMessageEventContent {
         let mut deserializer = serde_json::Deserializer::from_str(json.get());
         let relates_to = deserialize_relation(&mut deserializer).map_err(de::Error::custom)?;
 
-        let MentionsDeHelper { mentions } = from_raw_json_value(&json)?;
+        let MessageFields {
+            mentions,
+            #[cfg(feature = "unstable-msc4144")]
+            per_message_profile,
+        } = from_raw_json_value(&json)?;
 
         Ok(Self {
             msgtype: from_raw_json_value(&json)?,
             relates_to,
             mentions,
+            #[cfg(feature = "unstable-msc4144")]
+            per_message_profile,
         })
     }
 }
@@ -34,19 +40,28 @@ impl<'de> Deserialize<'de> for RoomMessageEventContentWithoutRelation {
     {
         let json = Box::<RawJsonValue>::deserialize(deserializer)?;
 
-        let MentionsDeHelper { mentions } = from_raw_json_value(&json)?;
+        let MessageFields {
+            mentions,
+            #[cfg(feature = "unstable-msc4144")]
+            per_message_profile,
+        } = from_raw_json_value(&json)?;
 
         Ok(Self {
             msgtype: from_raw_json_value(&json)?,
             mentions,
+            #[cfg(feature = "unstable-msc4144")]
+            per_message_profile,
         })
     }
 }
 
 #[derive(Deserialize)]
-struct MentionsDeHelper {
+struct MessageFields {
     #[serde(rename = "m.mentions")]
     mentions: Option<Mentions>,
+    #[cfg(feature = "unstable-msc4144")]
+    #[serde(rename = "com.beeper.per_message_profile")]
+    per_message_profile: Option<crate::events::per_message_profile::PerMessageProfile>,
 }
 
 /// Helper struct to determine the msgtype from a `serde_json::value::RawValue`

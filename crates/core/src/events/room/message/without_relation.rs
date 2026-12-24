@@ -24,6 +24,14 @@ pub struct RoomMessageEventContentWithoutRelation {
     /// [mentions]: https://spec.matrix.org/latest/client-server-api/#user-and-room-mentions
     #[serde(rename = "m.mentions", skip_serializing_if = "Option::is_none")]
     pub mentions: Option<Mentions>,
+
+    /// Display metadata for this event only (MSC4144).
+    #[cfg(feature = "unstable-msc4144")]
+    #[serde(
+        rename = "com.beeper.per_message_profile",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub per_message_profile: Option<crate::events::per_message_profile::PerMessageProfile>,
 }
 
 impl RoomMessageEventContentWithoutRelation {
@@ -33,6 +41,8 @@ impl RoomMessageEventContentWithoutRelation {
         Self {
             msgtype,
             mentions: None,
+            #[cfg(feature = "unstable-msc4144")]
+            per_message_profile: None,
         }
     }
 
@@ -90,11 +100,12 @@ impl RoomMessageEventContentWithoutRelation {
         self,
         relates_to: Option<Relation<RoomMessageEventContentWithoutRelation>>,
     ) -> RoomMessageEventContent {
-        let Self { msgtype, mentions } = self;
         RoomMessageEventContent {
-            msgtype,
+            msgtype: self.msgtype,
             relates_to,
-            mentions,
+            mentions: self.mentions,
+            #[cfg(feature = "unstable-msc4144")]
+            per_message_profile: self.per_message_profile,
         }
     }
 
@@ -244,6 +255,8 @@ impl RoomMessageEventContentWithoutRelation {
             new_content: RoomMessageEventContentWithoutRelation {
                 msgtype: self.msgtype.clone(),
                 mentions,
+                #[cfg(feature = "unstable-msc4144")]
+                per_message_profile: self.per_message_profile.clone(),
             },
         });
 
@@ -278,20 +291,17 @@ impl From<MessageType> for RoomMessageEventContentWithoutRelation {
 
 impl From<RoomMessageEventContent> for RoomMessageEventContentWithoutRelation {
     fn from(value: RoomMessageEventContent) -> Self {
-        let RoomMessageEventContent {
-            msgtype, mentions, ..
-        } = value;
-        Self { msgtype, mentions }
+        Self {
+            msgtype: value.msgtype,
+            mentions: value.mentions,
+            #[cfg(feature = "unstable-msc4144")]
+            per_message_profile: value.per_message_profile,
+        }
     }
 }
 
 impl From<RoomMessageEventContentWithoutRelation> for RoomMessageEventContent {
     fn from(value: RoomMessageEventContentWithoutRelation) -> Self {
-        let RoomMessageEventContentWithoutRelation { msgtype, mentions } = value;
-        Self {
-            msgtype,
-            relates_to: None,
-            mentions,
-        }
+        value.with_relation(None)
     }
 }
