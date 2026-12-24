@@ -29,6 +29,10 @@ impl Ruleset {
                 ConditionalPushRule::suppress_notices(),
                 ConditionalPushRule::invite_for_me(user_id),
                 ConditionalPushRule::member_event(),
+                #[cfg(feature = "unstable-msc4075")]
+                ConditionalPushRule::rtc_invite_for_me(user_id),
+                #[cfg(feature = "unstable-msc4075")]
+                ConditionalPushRule::rtc_invite_for_room(),
                 ConditionalPushRule::is_user_mention(user_id),
                 // Deprecated fallback kept for legacy mention behavior and compatibility tests.
                 #[allow(deprecated)]
@@ -241,6 +245,67 @@ impl ConditionalPushRule {
                 "type".into(),
                 "m.room.member".into(),
             ))],
+        }
+    }
+
+    /// Matches a MatrixRTC invite which contains the user’s Matrix ID in the list of `user_ids`
+    /// under the `m.mentions` property.
+    ///
+    /// This rule uses the unstable prefixes defined in [MSC4075].
+    ///
+    /// [MSC4075]: https://github.com/matrix-org/matrix-spec-proposals/pull/4075
+    #[cfg(feature = "unstable-msc4075")]
+    pub fn rtc_invite_for_me(user_id: &UserId) -> Self {
+        Self {
+            rule_id: PredefinedOverrideRuleId::RtcInviteForMe.to_string(),
+            default: true,
+            enabled: true,
+            conditions: vec![
+                EventPropertyIs(EventPropertyIsConditionData::new(
+                    "type".to_owned(),
+                    "org.matrix.msc4075.rtc.notification".into(),
+                )),
+                EventPropertyContains(EventPropertyContainsConditionData::new(
+                    r"content.m\.mentions.user_ids".to_owned(),
+                    user_id.as_str().into(),
+                )),
+            ],
+            actions: vec![
+                Action::Notify,
+                Action::SetTweak(Tweak::Sound("ring".into())),
+            ],
+        }
+    }
+
+    /// Matches a MatrixRTC invite from a sender with the proper power level with the `room`
+    /// property of the `m.mentions` property set to `true`.
+    ///
+    /// This rule uses the unstable prefixes defined in [MSC4075].
+    ///
+    /// [MSC4075]: https://github.com/matrix-org/matrix-spec-proposals/pull/4075
+    #[cfg(feature = "unstable-msc4075")]
+    pub fn rtc_invite_for_room() -> Self {
+        Self {
+            rule_id: PredefinedOverrideRuleId::RtcInviteForRoom.to_string(),
+            default: true,
+            enabled: true,
+            conditions: vec![
+                EventPropertyIs(EventPropertyIsConditionData::new(
+                    "type".to_owned(),
+                    "org.matrix.msc4075.rtc.notification".into(),
+                )),
+                EventPropertyIs(EventPropertyIsConditionData::new(
+                    r"content.m\.mentions.room".to_owned(),
+                    true.into(),
+                )),
+                SenderNotificationPermission(SenderNotificationPermissionConditionData::new(
+                    "room".to_owned(),
+                )),
+            ],
+            actions: vec![
+                Action::Notify,
+                Action::SetTweak(Tweak::Sound("ring".into())),
+            ],
         }
     }
 
@@ -759,6 +824,24 @@ pub enum PredefinedOverrideRuleId {
     /// `.m.rule.member_event`
     MemberEvent,
 
+    /// `.org.matrix.msc4075.rule.rtc.invite_for_me`
+    ///
+    /// This uses the unstable prefix defined in [MSC4075].
+    ///
+    /// [MSC4075]: https://github.com/matrix-org/matrix-spec-proposals/pull/4075
+    #[cfg(feature = "unstable-msc4075")]
+    #[palpo_enum(rename = ".org.matrix.msc4075.rule.rtc.invite_for_me")]
+    RtcInviteForMe,
+
+    /// `.org.matrix.msc4075.rule.rtc.invite_for_room`
+    ///
+    /// This uses the unstable prefix defined in [MSC4075].
+    ///
+    /// [MSC4075]: https://github.com/matrix-org/matrix-spec-proposals/pull/4075
+    #[cfg(feature = "unstable-msc4075")]
+    #[palpo_enum(rename = ".org.matrix.msc4075.rule.rtc.invite_for_room")]
+    RtcInviteForRoom,
+
     /// `.m.rule.is_user_mention`
     IsUserMention,
 
@@ -933,6 +1016,76 @@ mod tests {
     use super::PredefinedUnderrideRuleId;
     use crate::push::{Action, ConditionalPushRule, Ruleset};
     use crate::user_id;
+
+    #[test]
+    fn rtc_defaults_follow_feature_and_preserve_overrides() {
+        use crate::push::RuleKind;
+        let user = user_id!("@alice:example.org");
+        let mut stored = Ruleset::server_default(user);
+        let personal = ".org.matrix.msc4075.rule.rtc.invite_for_me";
+        let room = ".org.matrix.msc4075.rule.rtc.invite_for_room";
+        let enabled = cfg!(feature = "unstable-msc4075");
+        assert_eq!(stored.override_.shift_remove(personal), enabled);
+        if enabled {
+            stored.set_enabled(RuleKind::Override, room, false).unwrap();
+        }
+        stored.update_with_server_default(Ruleset::server_default(user));
+        assert_eq!(stored.override_.contains(personal), enabled);
+        assert_eq!(
+            stored.override_.get(room).map(|r| r.enabled),
+            enabled.then_some(false)
+        );
+    }
+
+    #[cfg(feature = "unstable-msc4075")]
+    #[tokio::test]
+    async fn rtc_invites_ring_only_for_matching_mentions() {
+        use crate::push::{PushConditionPowerLevelsCtx, PushConditionRoomCtx};
+        use crate::room_version_rules::RoomPowerLevelsRules;
+        use crate::serde::RawJson;
+        use serde_json::{Value, json};
+        let user = user_id!("@alice:example.org");
+        let rules = Ruleset::server_default(user);
+        let rtc = "org.matrix.msc4075.rtc.notification";
+        let personal = json!({"user_ids": [user]});
+        let room = json!({"room": true});
+        let ring = json!(["notify", {"set_tweak":"sound", "value":"ring"}]);
+        for (ty, mentions, level, should_ring) in [
+            (rtc, personal.clone(), 0, true),
+            (rtc, room.clone(), 50, true),
+            (rtc, room, 49, false),
+            (rtc, json!({}), 50, false),
+            (rtc, json!({"user_ids":["@other:example.org"]}), 50, false),
+            ("m.room.message", personal, 50, false),
+        ] {
+            let ctx = PushConditionRoomCtx::new(
+                crate::RoomId::parse("!room:example.org").unwrap(),
+                3,
+                user.to_owned(),
+                "Alice".into(),
+            )
+            .with_power_levels(PushConditionPowerLevelsCtx::new(
+                Default::default(),
+                level,
+                Default::default(),
+                RoomPowerLevelsRules {
+                    privileged_creators: None,
+                },
+            ));
+            let event = RawJson::<Value>::from_value(&json!({
+                "type":ty, "sender":"@bob:example.org", "content":{"m.mentions":mentions}
+            }))
+            .unwrap();
+            let actions = serde_json::to_value(rules.get_actions(&event, &ctx).await).unwrap();
+            if should_ring {
+                assert_eq!(actions, ring);
+            } else if ty == rtc {
+                assert_eq!(actions, json!([]));
+            } else {
+                assert_eq!(actions[1]["value"], "default");
+            }
+        }
+    }
 
     #[test]
     fn msc4563_switch_preserves_customized_direct_notifications() {
