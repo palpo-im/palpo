@@ -22,7 +22,7 @@ use indexmap::Equivalent;
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
-#[cfg(feature = "unstable-msc3932")]
+#[cfg(any(feature = "unstable-msc3932", feature = "unstable-msc4075"))]
 use crate::push::PredefinedOverrideRuleId;
 #[cfg(feature = "unstable-msc3932")]
 use crate::push::RoomVersionFeature;
@@ -102,6 +102,20 @@ impl ConditionalPushRule {
         }
 
         for cond in &self.conditions {
+            // Both event names share one user preference per RTC rule. Keep exact
+            // event_property_is semantics for every other rule, including custom ones.
+            #[cfg(feature = "unstable-msc4075")]
+            if self.default
+                && let PushCondition::EventPropertyIs(property) = cond
+                && property.key == "type"
+                && property.value.as_str() == Some("org.matrix.msc4075.rtc.notification")
+                && event.get_str("type") == Some("m.rtc.notification")
+                && (self.rule_id == PredefinedOverrideRuleId::RtcInviteForMe.as_ref()
+                    || self.rule_id == PredefinedOverrideRuleId::RtcInviteForRoom.as_ref())
+            {
+                continue;
+            }
+
             if !cond.applies(event, context).await {
                 return false;
             }

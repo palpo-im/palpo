@@ -265,6 +265,10 @@ impl ConditionalPushRule {
                     "type".to_owned(),
                     "org.matrix.msc4075.rtc.notification".into(),
                 )),
+                EventPropertyIs(EventPropertyIsConditionData::new(
+                    "content.notification_type".into(),
+                    "ring".into(),
+                )),
                 EventPropertyContains(EventPropertyContainsConditionData::new(
                     r"content.m\.mentions.user_ids".to_owned(),
                     user_id.as_str().into(),
@@ -293,6 +297,10 @@ impl ConditionalPushRule {
                 EventPropertyIs(EventPropertyIsConditionData::new(
                     "type".to_owned(),
                     "org.matrix.msc4075.rtc.notification".into(),
+                )),
+                EventPropertyIs(EventPropertyIsConditionData::new(
+                    "content.notification_type".into(),
+                    "ring".into(),
                 )),
                 EventPropertyIs(EventPropertyIsConditionData::new(
                     r"content.m\.mentions.room".to_owned(),
@@ -1040,49 +1048,75 @@ mod tests {
     #[cfg(feature = "unstable-msc4075")]
     #[tokio::test]
     async fn rtc_invites_ring_only_for_matching_mentions() {
+        use serde_json::{Value, json};
+
         use crate::push::{PushConditionPowerLevelsCtx, PushConditionRoomCtx};
         use crate::room_version_rules::RoomPowerLevelsRules;
         use crate::serde::RawJson;
-        use serde_json::{Value, json};
         let user = user_id!("@alice:example.org");
         let rules = Ruleset::server_default(user);
-        let rtc = "org.matrix.msc4075.rtc.notification";
         let personal = json!({"user_ids": [user]});
         let room = json!({"room": true});
         let ring = json!(["notify", {"set_tweak":"sound", "value":"ring"}]);
-        for (ty, mentions, level, should_ring) in [
-            (rtc, personal.clone(), 0, true),
-            (rtc, room.clone(), 50, true),
-            (rtc, room, 49, false),
-            (rtc, json!({}), 50, false),
-            (rtc, json!({"user_ids":["@other:example.org"]}), 50, false),
-            ("m.room.message", personal, 50, false),
+        for ty in [
+            "org.matrix.msc4075.rtc.notification",
+            "m.rtc.notification",
+            "m.room.message",
         ] {
-            let ctx = PushConditionRoomCtx::new(
-                crate::RoomId::parse("!room:example.org").unwrap(),
-                3,
-                user.to_owned(),
-                "Alice".into(),
-            )
-            .with_power_levels(PushConditionPowerLevelsCtx::new(
-                Default::default(),
-                level,
-                Default::default(),
-                RoomPowerLevelsRules {
-                    privileged_creators: None,
-                },
-            ));
-            let event = RawJson::<Value>::from_value(&json!({
-                "type":ty, "sender":"@bob:example.org", "content":{"m.mentions":mentions}
-            }))
-            .unwrap();
-            let actions = serde_json::to_value(rules.get_actions(&event, &ctx).await).unwrap();
-            if should_ring {
-                assert_eq!(actions, ring);
-            } else if ty == rtc {
-                assert_eq!(actions, json!([]));
-            } else {
-                assert_eq!(actions[1]["value"], "default");
+            for (mentions, level, notification_type, should_ring) in [
+                (personal.clone(), 0, Some("ring"), true),
+                (room.clone(), 50, Some("ring"), true),
+                (room.clone(), 49, Some("ring"), false),
+                (json!({}), 50, Some("ring"), false),
+                (
+                    json!({"user_ids":["@other:example.org"]}),
+                    50,
+                    Some("ring"),
+                    false,
+                ),
+                (personal.clone(), 0, Some("notification"), false),
+                (room.clone(), 50, Some("notification"), false),
+                (personal.clone(), 0, None, false),
+                (room.clone(), 50, None, false),
+            ] {
+                let ctx = PushConditionRoomCtx::new(
+                    crate::RoomId::parse("!room:example.org").unwrap(),
+                    3,
+                    user.to_owned(),
+                    "Alice".into(),
+                )
+                .with_power_levels(PushConditionPowerLevelsCtx::new(
+                    Default::default(),
+                    level,
+                    Default::default(),
+                    RoomPowerLevelsRules {
+                        privileged_creators: None,
+                    },
+                ));
+                let mut content = json!({"m.mentions":mentions,"sender_ts":1000,"lifetime":30000});
+                if let Some(kind) = notification_type {
+                    content["notification_type"] = json!(kind);
+                }
+                let event = RawJson::<Value>::from_value(&json!({
+                    "type":ty, "sender":"@bob:example.org", "content":content
+                }))
+                .unwrap();
+                let actions = serde_json::to_value(rules.get_actions(&event, &ctx).await).unwrap();
+                if should_ring && ty != "m.room.message" {
+                    assert_eq!(actions, ring);
+                } else {
+                    assert!(
+                        !actions
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|action| action["value"] == "ring"),
+                        "{ty} {content}: {actions}"
+                    );
+                    if mentions == personal {
+                        assert_eq!(actions[1]["value"], "default");
+                    }
+                }
             }
         }
     }
