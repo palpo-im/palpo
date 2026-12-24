@@ -243,6 +243,9 @@ event_enum! {
         #[cfg(feature = "unstable-msc4171")]
         #[palpo_enum(alias = "m.member_hints")]
         "io.element.functional_members" => super::member_hints,
+        #[cfg(feature = "unstable-msc4391")]
+        #[palpo_enum(alias = "m.bot.command_description")]
+        "org.matrix.msc4391.command_description" => super::bot::command_description,
     }
 
     /// Any to-device event.
@@ -520,5 +523,35 @@ impl AnyMessageLikeEventContent {
             | Self::Sticker(_)
             | Self::_Custom { .. } => None,
         }
+    }
+}
+
+#[test]
+fn bot_command_description_dispatch_follows_feature() {
+    for ty in [
+        "org.matrix.msc4391.command_description",
+        "m.bot.command_description",
+    ] {
+        let event = serde_json::from_value::<AnyStateEvent>(serde_json::json!({
+            "type": ty,
+            "state_key": "JBDLR6YMe+72yqsEMi/MVdTmjN3ynPThMz+M7QLATZQ=",
+            "content": { "command": "ping", "parameters": [] },
+            "origin_server_ts": 111,
+            "event_id": "$event",
+            "room_id": "!room:example.org",
+            "sender": "@bot:example.org",
+        }))
+        .unwrap();
+        #[cfg(feature = "unstable-msc4391")]
+        {
+            let AnyStateEvent::BotCommandDescription(crate::events::StateEvent::Original(event)) =
+                event
+            else {
+                panic!("expected a bot command description for {ty}");
+            };
+            assert_eq!(event.content.command, "ping");
+        }
+        #[cfg(not(feature = "unstable-msc4391"))]
+        assert!(matches!(event, AnyStateEvent::_Custom(_)));
     }
 }
