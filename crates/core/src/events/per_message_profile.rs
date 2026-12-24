@@ -2,7 +2,8 @@
 //!
 //! [MSC4144]: https://github.com/matrix-org/matrix-spec-proposals/pull/4144
 
-use serde::{Deserialize, Serialize, de, ser::SerializeStruct};
+use serde::ser::SerializeStruct;
+use serde::{Deserialize, Serialize, de};
 
 use crate::OwnedMxcUri;
 use crate::events::room::EncryptedFile;
@@ -205,9 +206,10 @@ mod tests {
 
     #[test]
     fn profile_survives_edits_and_stickers() {
+        use serde_json::{from_value, json, to_value};
+
         use crate::events::room::message::{ReplacementMetadata, RoomMessageEventContent};
         use crate::events::sticker::StickerEventContent;
-        use serde_json::{from_value, json, to_value};
         let key = "com.beeper.per_message_profile";
         let profile =
             json!({"id":"bridge-1","has_fallback":true,"displayname":"Alice","avatar_url":""});
