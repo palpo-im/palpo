@@ -2,13 +2,14 @@
 //!
 //! [MSC4391]: https://github.com/matrix-org/matrix-spec-proposals/pull/4391
 
-use crate::macros::EventContent;
-use crate::macros::StringEnum;
 use js_int::Int;
-use serde::{Deserialize, Serialize, Serializer, ser::SerializeStruct};
+use serde::ser::SerializeStruct;
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value as JsonValue;
 
-use crate::{PrivOwnedStr, events::message::TextContentBlock};
+use crate::PrivOwnedStr;
+use crate::events::message::TextContentBlock;
+use crate::macros::{EventContent, StringEnum};
 
 /// The content of an `m.bot.command_description` state event.
 ///
