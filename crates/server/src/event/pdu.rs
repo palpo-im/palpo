@@ -858,17 +858,31 @@ impl PduEvent {
     /// Hydrate device provenance, thread participation and the room version of a redaction
     /// from trusted local state.
     pub(crate) async fn load_client_metadata(&mut self) -> AppResult<()> {
-        self.redaction_room_version = None;
-        if self.event_ty == TimelineEventType::RoomRedaction {
+        let room_version = if self.event_ty == TimelineEventType::RoomRedaction {
             // Not `room::get_version`: it may load the create event, and so end up here again.
-            self.redaction_room_version = rooms::table
+            rooms::table
                 .find(&self.room_id)
                 .select(rooms::version)
                 .first::<String>(&mut connect())
                 .await
                 .optional()?
-                .and_then(|version| RoomVersionId::try_from(version.as_str()).ok());
-        }
+                .and_then(|version| RoomVersionId::try_from(version.as_str()).ok())
+        } else {
+            None
+        };
+        self.load_client_metadata_with_room_version(room_version)
+            .await
+    }
+
+    pub(crate) async fn load_client_metadata_with_room_version(
+        &mut self,
+        room_version: Option<RoomVersionId>,
+    ) -> AppResult<()> {
+        self.redaction_room_version = if self.event_ty == TimelineEventType::RoomRedaction {
+            room_version
+        } else {
+            None
+        };
         self.transaction_device = None;
         if let Some(txn_id) = self.unsigned.get("transaction_id")
             && let Ok(txn_id) = serde_json::from_str::<OwnedTransactionId>(txn_id.get())
@@ -1633,6 +1647,8 @@ impl PduBuilder {
 
         let temp_event_id =
             OwnedEventId::try_from(format!("$backfill_{}", Ulid::generate())).unwrap();
+        let redaction_room_version =
+            (event_type == TimelineEventType::RoomRedaction).then(|| room_version.clone());
 
         let mut pdu = PduEvent {
             event_id: temp_event_id.clone(),
@@ -1660,7 +1676,7 @@ impl PduBuilder {
             transaction_endpoint,
             thread_participants: Default::default(),
             thread_latest: None,
-            redaction_room_version: None,
+            redaction_room_version,
         };
 
         // MSC4354: the sticky object is top level, not inside `content`, so that it stays
