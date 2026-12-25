@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::ops::{Deref, DerefMut};
 
 use diesel::prelude::*;
-use horme::RunQueryDsl;
+use horme::{OptionalExtension as _, RunQueryDsl};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use serde_json::value::to_raw_value;
@@ -597,6 +597,10 @@ pub struct PduEvent {
     /// The reply stored with the event is the one that was sent, whoever reads the event.
     #[serde(skip)]
     pub(crate) thread_latest: Option<(OwnedUserId, JsonValue)>,
+    /// The version of the room, known for a redaction only: it decides which `redacts` field
+    /// holds the target.
+    #[serde(skip)]
+    pub(crate) redaction_room_version: Option<RoomVersionId>,
 }
 
 impl PduEvent {
@@ -688,6 +692,18 @@ impl PduEvent {
         }
     }
 
+    /// The event a redaction removes, for the top level of the formats clients are sent.
+    ///
+    /// Since room version 11 the signed event names it in `content.redacts` only. The
+    /// Client-Server API asks for a copy at the top level, and Element Web reads just that one.
+    /// The copy follows the room version, so it is always the target this server acts on.
+    fn client_redacts(&self) -> Option<OwnedEventId> {
+        match &self.redaction_room_version {
+            Some(room_version) => self.redacts_id(room_version),
+            None => self.redacts.clone(),
+        }
+    }
+
     /// Strip unsigned metadata which is only visible to the event sender.
     pub fn remove_sender_only_unsigned(&mut self) -> AppResult<()> {
         self.unsigned.remove("transaction_id");
@@ -750,6 +766,10 @@ impl PduEvent {
     }
 
     fn unsigned_without_transaction_id(&self) -> BTreeMap<String, Box<RawJsonValue>> {
+        self.filtered_unsigned(true)
+    }
+
+    fn filtered_unsigned(&self, for_client: bool) -> BTreeMap<String, Box<RawJsonValue>> {
         let mut unsigned = self.unsigned.clone();
         unsigned.remove("transaction_id");
         unsigned.remove(STORED_DELAY_ID_KEY);
@@ -761,6 +781,10 @@ impl PduEvent {
                 && let Ok(mut value) = serde_json::from_str::<JsonValue>(raw.get())
             {
                 strip_embedded_metadata(&mut value);
+                // As in `client_redacts`: this event is what the redaction inside it removed.
+                if for_client && key == "redacted_because" && value["type"] == "m.room.redaction" {
+                    value["redacts"] = json!(self.event_id);
+                }
                 // The summary of a thread holds its latest reply, which not everyone who is
                 // sent this event may see: `unsigned_for_recipient` adds it for a user it
                 // was checked for.
@@ -831,8 +855,20 @@ impl PduEvent {
         )
     }
 
-    /// Hydrate device provenance and thread participation from trusted local state.
+    /// Hydrate device provenance, thread participation and the room version of a redaction
+    /// from trusted local state.
     pub(crate) async fn load_client_metadata(&mut self) -> AppResult<()> {
+        self.redaction_room_version = None;
+        if self.event_ty == TimelineEventType::RoomRedaction {
+            // Not `room::get_version`: it may load the create event, and so end up here again.
+            self.redaction_room_version = rooms::table
+                .find(&self.room_id)
+                .select(rooms::version)
+                .first::<String>(&mut connect())
+                .await
+                .optional()?
+                .and_then(|version| RoomVersionId::try_from(version.as_str()).ok());
+        }
         self.transaction_device = None;
         if let Some(txn_id) = self.unsigned.get("transaction_id")
             && let Ok(txn_id) = serde_json::from_str::<OwnedTransactionId>(txn_id.get())
@@ -887,7 +923,7 @@ impl PduEvent {
         if let Some(state_key) = &self.state_key {
             json["state_key"] = json!(state_key);
         }
-        if let Some(redacts) = &self.redacts {
+        if let Some(redacts) = self.client_redacts() {
             json["redacts"] = json!(redacts);
         }
         if let Some(sticky) = self.sticky_object() {
@@ -937,7 +973,7 @@ impl PduEvent {
         if let Some(state_key) = &self.state_key {
             data["state_key"] = json!(state_key);
         }
-        if let Some(redacts) = &self.redacts {
+        if let Some(redacts) = self.client_redacts() {
             data["redacts"] = json!(redacts);
         }
         if let Some(sticky) = self.sticky_object() {
@@ -962,6 +998,7 @@ impl PduEvent {
     fn to_message_like_event_with_unsigned(
         &self,
         unsigned: &BTreeMap<String, Box<RawJsonValue>>,
+        redacts: Option<&EventId>,
     ) -> RawJson<AnyMessageLikeEvent> {
         let mut data = json!({
             "content": self.content,
@@ -978,7 +1015,7 @@ impl PduEvent {
         if let Some(state_key) = &self.state_key {
             data["state_key"] = json!(state_key);
         }
-        if let Some(redacts) = &self.redacts {
+        if let Some(redacts) = redacts {
             data["redacts"] = json!(redacts);
         }
         if let Some(sticky) = self.sticky_object() {
@@ -995,11 +1032,23 @@ impl PduEvent {
     ) -> RawJson<AnyMessageLikeEvent> {
         self.to_message_like_event_with_unsigned(
             self.unsigned_for_recipient(recipient, device_id).as_ref(),
+            self.client_redacts().as_deref(),
         )
     }
 
     pub fn to_message_like_event_without_transaction_id(&self) -> RawJson<AnyMessageLikeEvent> {
-        self.to_message_like_event_with_unsigned(&self.unsigned_without_transaction_id())
+        self.to_message_like_event_with_unsigned(
+            &self.unsigned_without_transaction_id(),
+            self.client_redacts().as_deref(),
+        )
+    }
+
+    /// Persist a shared reply without adding client-only redaction fields.
+    pub(crate) fn to_stored_thread_reply(&self) -> RawJson<AnyMessageLikeEvent> {
+        self.to_message_like_event_with_unsigned(
+            &self.filtered_unsigned(false),
+            self.redacts.as_deref(),
+        )
     }
 
     #[tracing::instrument]
@@ -1611,6 +1660,7 @@ impl PduBuilder {
             transaction_endpoint,
             thread_participants: Default::default(),
             thread_latest: None,
+            redaction_room_version: None,
         };
 
         // MSC4354: the sticky object is top level, not inside `content`, so that it stays
@@ -1859,6 +1909,7 @@ mod sender_only_unsigned_tests {
             transaction_endpoint: None,
             thread_participants: Default::default(),
             thread_latest: None,
+            redaction_room_version: None,
         }
     }
 
@@ -2245,6 +2296,7 @@ mod filter_tests {
             transaction_endpoint: None,
             thread_participants: Default::default(),
             thread_latest: None,
+            redaction_room_version: None,
         }
     }
 
@@ -2276,6 +2328,74 @@ mod filter_tests {
         };
         assert!(text.can_pass_filter(&without_url));
         assert!(!image.can_pass_filter(&without_url));
+    }
+
+    #[test]
+    fn client_formats_name_the_redacted_event_the_room_version_does() {
+        let in_content = json!({"redacts": "$content:example.org", "reason": "spam"});
+        let top_level = Some("$top:example.org".try_into().unwrap());
+        for (version, redacts, content, expected) in [
+            // The two fields as each room version signs them.
+            (
+                RoomVersionId::V11,
+                None,
+                in_content.clone(),
+                Some("$content:example.org"),
+            ),
+            (
+                RoomVersionId::V10,
+                top_level.clone(),
+                json!({"reason": "spam"}),
+                Some("$top:example.org"),
+            ),
+            // The field a room version does not use can name any event, and this server neither
+            // checks nor acts on it. Clients must not either.
+            (
+                RoomVersionId::V11,
+                top_level.clone(),
+                in_content.clone(),
+                Some("$content:example.org"),
+            ),
+            (RoomVersionId::V11, top_level.clone(), json!({}), None),
+            (
+                RoomVersionId::V10,
+                top_level.clone(),
+                in_content.clone(),
+                Some("$top:example.org"),
+            ),
+            (RoomVersionId::V10, None, in_content.clone(), None),
+        ] {
+            let loaded = PduEvent {
+                event_ty: TimelineEventType::RoomRedaction,
+                redacts,
+                ..message(content.clone())
+            };
+            let event = PduEvent {
+                redaction_room_version: Some(version.clone()),
+                ..loaded.clone()
+            };
+            for served in [
+                serde_json::to_value(event.to_sync_room_event_for(&event.sender, None)).unwrap(),
+                serde_json::to_value(event.to_room_event_for(&event.sender, None)).unwrap(),
+                serde_json::to_value(event.to_message_like_event_for(&event.sender, None)).unwrap(),
+            ] {
+                assert_eq!(
+                    served.get("redacts").and_then(JsonValue::as_str),
+                    expected,
+                    "v{version}: {served}"
+                );
+                assert_eq!(served["content"], content);
+            }
+            // The signed event does not change with what clients are shown.
+            assert_eq!(
+                serde_json::to_string(&event).unwrap(),
+                serde_json::to_string(&loaded).unwrap()
+            );
+            assert_eq!(
+                to_canonical_object(&event).unwrap(),
+                to_canonical_object(&loaded).unwrap()
+            );
+        }
     }
 
     #[test]

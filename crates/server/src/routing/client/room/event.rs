@@ -674,6 +674,10 @@ pub(super) async fn timestamp_to_event(
 mod context_filter_tests;
 
 #[cfg(test)]
+#[path = "redaction_format_tests.rs"]
+mod redaction_format_tests;
+
+#[cfg(test)]
 #[path = "redaction_review_tests.rs"]
 mod redaction_review_tests;
 
