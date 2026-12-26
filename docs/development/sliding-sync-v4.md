@@ -1,4 +1,4 @@
-# Pending-publication sliding sync v4
+# Sliding sync v4
 
 `palpo_core::client::sync_events::v4` contains independent request and response
 models behind `unstable-msc4186`, adapted from
@@ -21,14 +21,34 @@ data and receipts contracts. Existing optional profile, presence, sticky-event
 and subscription extensions remain feature-gated. Unknown extensions survive
 JSON round trips.
 
-These models are the prerequisite for [#651](https://github.com/palpo-im/palpo/issues/651).
-The server still serves the existing unstable endpoint with its original
-models. It must implement the new connection state, filtering, state deletion,
-retry and acknowledgement semantics before registering `/v4/sync` or advertising
-`org.matrix.simplified_msc3575.stable`. A route alias or a lossy conversion of the
-new request into the older request would silently omit client requirements.
+## Server behavior
 
-The server integration needs HTTP regressions for initial/incremental sync,
-invalid and expired positions, competing requests, subscription/range/filter
-changes, state exclusions, extension enable/disable, retries and long polling.
-Issue #651 remains open until those behaviors work through the new endpoint.
+Build `palpo` with `--features sync-v4` to register the authenticated
+`POST /_matrix/client/v4/sync` [handler](../../crates/server/src/routing/client/sync_v4.rs).
+The [discovery table](../protocol-capabilities.md#simplified-sliding-sync-v4)
+lists the flags and implemented extensions. The existing unstable route
+continues to use its own models and connection state. An extension that
+round-trips through the core model still needs a server handler to deliver data.
+
+Send the complete configuration each time. Return the last received `pos`
+in the next request body to acknowledge that snapshot. Requests sharing the
+same user, device and connection ID serialize on that connection. The server
+caps long polls at 30 seconds and timelines at 100 events per room.
+The process keeps up to 16 connections per device and 1,024 in total.
+Idle entries can expire after one hour or be evicted earlier under pressure.
+On `M_UNKNOWN_POS`, omit `pos` to start again.
+
+For to-device messages, return `extensions.to_device.next_batch` as
+`extensions.to_device.since` on the next enabled request. This acknowledgement
+is independent of the room position. The limit defaults to 100, is capped at
+100 and must be positive.
+
+## Regression coverage
+
+`sync_v4_flags_are_advertised_only_when_built_in` checks discovery. The
+[HTTP tests](../../crates/server/src/sync_v5/lazy_member_tests.rs)
+`database_v4_sync_windows_state_and_positions` and
+`database_v4_sync_extensions_and_threads` exercise window changes, state
+exclusions, position scope, retries and extension delivery. Thread assertions
+also require `unstable-msc4360`. Run each HTTP test on a fresh, dedicated
+PostgreSQL database with `PALPO_TEST_DATABASE_URL` set.

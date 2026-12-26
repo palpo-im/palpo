@@ -24,7 +24,7 @@ Before contributing, please:
 
 ### Prerequisites
 
-- **Rust 1.92+** - Install via [rustup](https://rustup.rs/)
+- **Rust 1.96+** - Install via [rustup](https://rustup.rs/)
 - **PostgreSQL 18+** - Required for the database backend
 - **System dependencies** (Linux):
   ```bash
