@@ -54,10 +54,34 @@ pub async fn ensure_event_sn(
     room_id: &RoomId,
     event_id: &EventId,
 ) -> AppResult<(Seqnum, Option<SeqnumQueueGuard>)> {
+    let mut conn = crate::data::db();
+    let (sn, guard) = reserve_event_sn(&mut conn, room_id, event_id).await?;
+    if guard.is_some() {
+        // Standalone callers may be attaching an identity to existing rows.
+        diesel::update(events::table.find(event_id))
+            .set(events::sn.eq(sn))
+            .execute(&mut conn)
+            .await?;
+
+        diesel::update(event_datas::table.find(event_id))
+            .set(event_datas::event_sn.eq(sn))
+            .execute(&mut conn)
+            .await?;
+    }
+    Ok((sn, guard))
+}
+
+// Local outlier creation upserts both sequence columns itself. Reserve the
+// identity on the same connection so all three rows commit together.
+async fn reserve_event_sn(
+    conn: &mut impl horme::GetConnection<Connection = diesel_async::AsyncPgConnection>,
+    room_id: &RoomId,
+    event_id: &EventId,
+) -> AppResult<(Seqnum, Option<SeqnumQueueGuard>)> {
     if let Some(sn) = event_points::table
         .find(event_id)
         .select(event_points::event_sn)
-        .first::<Seqnum>(&mut crate::data::db())
+        .first::<Seqnum>(conn)
         .await
         .optional()?
     {
@@ -69,28 +93,17 @@ pub async fn ensure_event_sn(
         ))
         .on_conflict_do_nothing()
         .returning(event_points::event_sn)
-        .get_result::<Seqnum>(&mut crate::data::db())
+        .get_result::<Seqnum>(conn)
         .await
         .optional()?
     {
         let guard = crate::queue_seqnum(sn);
-
-        diesel::update(events::table.find(event_id))
-            .set(events::sn.eq(sn))
-            .execute(&mut crate::data::db())
-            .await?;
-
-        diesel::update(event_datas::table.find(event_id))
-            .set(event_datas::event_sn.eq(sn))
-            .execute(&mut crate::data::db())
-            .await?;
-
         Ok((sn, Some(guard)))
     } else {
         let sn = event_points::table
             .find(event_id)
             .select(event_points::event_sn)
-            .first::<Seqnum>(&mut crate::data::db())
+            .first::<Seqnum>(conn)
             .await?;
         Ok((sn, None))
     }

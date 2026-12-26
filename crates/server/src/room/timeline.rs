@@ -418,9 +418,8 @@ async fn append_pdu_fenced(
         // Only add the incoming event as a forward extremity if it is not already in the DB
         leaves.insert(pdu.event_id.clone());
     }
-    state::set_forward_extremities(&pdu.room_id, leaves.iter().map(Borrow::borrow), state_lock)
+    state::set_append_extremities(pdu, leaves.iter().map(Borrow::borrow).collect(), state_lock)
         .await?;
-    state::update_backward_extremities(pdu).await?;
 
     #[derive(Deserialize, Clone, Debug)]
     struct ExtractEventId {
@@ -619,7 +618,7 @@ async fn append_pdu_fenced(
 
     // Prepare the exact after-state while the PDU is still an outlier. Its
     // publication cursor, immutable snapshot and live visibility commit below.
-    let frame_id = state::append_to_state(pdu).await?;
+    let frame_id = state::prepare_append_frame(pdu).await?;
     let event_data = DbEventData {
         event_id: pdu.event_id.clone(),
         event_sn: pdu.event_sn,
@@ -635,6 +634,9 @@ async fn append_pdu_fenced(
         .transaction::<_, AppError, _>(async |conn| {
             event_data.save_with_conn(conn).await?;
             crate::event::sticky::publish_live_frame_with_conn(conn, pdu, frame_id).await?;
+            if pdu.state_key.is_none() {
+                state::attach_message_frame(conn, &pdu.event_id, frame_id).await?;
+            }
             Ok(())
         })
         .await?;
@@ -709,10 +711,16 @@ async fn append_pdu_fenced(
     // Use the same bounded relation resolver as receipt validation, including
     // indirect references/reactions. Do this once before per-recipient actions.
     let thread_root = super::receipt::event_thread_root(pdu).await?;
-    diesel::update(event_points::table.find(&pdu.event_id))
-        .set(event_points::thread_id.eq(thread_root))
-        .execute(&mut crate::data::db())
-        .await?;
+    // Plain messages already have a NULL thread. Avoid rewriting the row,
+    // but still clear a stale thread when reprocessing an event.
+    diesel::update(
+        event_points::table
+            .find(&pdu.event_id)
+            .filter(event_points::thread_id.is_distinct_from(thread_root.as_deref())),
+    )
+    .set(event_points::thread_id.eq(thread_root.as_deref()))
+    .execute(&mut crate::data::db())
+    .await?;
     let mut recipients = super::get_our_real_users(&pdu.room_id).await?;
     let invite_target = crate::user::pusher::local_invite_target(pdu);
     // Invited users do not receive ordinary room events. Only the exact local
