@@ -143,14 +143,16 @@ fn database_sliding_sync_delivers_unread_counts_without_timeline() {
 }
 
 async fn unread_counts() {
+    const WRITER: &str = "sliding-counts-writer";
+    const READER: &str = "sliding-counts-reader";
     configure();
-    create_user("writer", OWNER).await;
-    let reader = create_user("reader", WATCHER).await;
+    create_user("counts-writer", WRITER).await;
+    let reader = create_user("counts-reader", READER).await;
     crate::user::get_push_rules(&reader).await.unwrap();
     let service = Service::new(crate::routing::root());
     let created = client_api(
         &service,
-        OWNER,
+        WRITER,
         "createRoom",
         json!({
             "room_version": "11", "preset": "public_chat"
@@ -158,7 +160,7 @@ async fn unread_counts() {
     )
     .await;
     let room = created["room_id"].as_str().unwrap();
-    client_api(&service, WATCHER, &format!("join/{room}"), json!({})).await;
+    client_api(&service, READER, &format!("join/{room}"), json!({})).await;
     for enabled in [false, true] {
         let request = json!({
             "conn_id": format!("counts-{enabled}"),
@@ -168,7 +170,7 @@ async fn unread_counts() {
         let poll = async |prev: &Value| {
             post(
                 &service,
-                WATCHER,
+                READER,
                 format!("{SYNC}?timeout=0&pos={}", pos(prev)),
                 request.clone(),
             )
@@ -176,7 +178,7 @@ async fn unread_counts() {
         };
         let mut last = post(
             &service,
-            WATCHER,
+            READER,
             format!("{SYNC}?timeout=0"),
             request.clone(),
         )
@@ -186,7 +188,7 @@ async fn unread_counts() {
                 TestClient::put(format!(
                     "http://localhost/_matrix/client/v3/rooms/{room}/send/m.room.message/{enabled}-{receipt}"
                 ))
-                .add_header("Authorization", format!("Bearer {OWNER}"), true)
+                .add_header("Authorization", format!("Bearer {WRITER}"), true)
                 .json(&json!({"msgtype": "m.text", "body": "hello"})),
                 &service,
             ).await;
@@ -196,7 +198,7 @@ async fn unread_counts() {
             assert_eq!(unread["rooms"][room]["notification_count"], 1, "{unread}");
             client_api(
                 &service,
-                WATCHER,
+                READER,
                 &format!("rooms/{room}/receipt/{receipt}/{id}"),
                 json!({}),
             )
