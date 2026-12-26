@@ -169,9 +169,9 @@ async fn selected_memberships() {
     let lookups: Vec<_> = queries
         .iter()
         .filter(|sql| {
-            sql.contains("room_users")
-                && sql.contains("state_data")
-                && sql.contains("ORDER BY")
+            // The invite snapshot also orders by ID but joins admission data.
+            sql.contains("FROM \"room_users\" WHERE")
+                && sql.contains("\"room_users\".\"state_data\"")
                 && sql.contains("\"room_users\".\"id\" DESC")
         })
         .collect();
