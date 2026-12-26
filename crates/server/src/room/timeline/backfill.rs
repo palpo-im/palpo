@@ -29,6 +29,8 @@ pub(crate) struct BackfillResultForTest {
 pub(crate) static BACKFILL_RESULT_FOR_TEST: std::sync::Mutex<Option<BackfillResultForTest>> =
     std::sync::Mutex::new(None);
 
+const MAX_PREDECESSORS: usize = 256;
+
 /// Rejected events and validated imported state stay outside the timeline, but
 /// are still part of the known DAG. Walk their predecessors to find actual gaps
 /// instead of fetching events whose data is already available locally.
@@ -36,7 +38,6 @@ pub(crate) async fn history_has_missing_predecessors(
     room_id: &RoomId,
     prev_events: &[OwnedEventId],
 ) -> AppResult<bool> {
-    const MAX_PREDECESSORS: usize = 256;
     if prev_events.len() > MAX_PREDECESSORS {
         return Ok(true);
     }
@@ -129,8 +130,17 @@ pub async fn backfill_if_required(
     // sits above them at the timeline messages we just paginated past.
     let mut sorted: Vec<&SnPduEvent> = pdus.values().collect();
     sorted.sort_by_key(|p| p.depth);
+    // The page already proves these predecessors are non-outliers in this
+    // room. Keep the original bounded DAG walk for every unresolved edge.
+    let known: HashSet<&EventId> = sorted
+        .iter()
+        .filter(|pdu| !pdu.is_outlier && pdu.room_id == room_id)
+        .map(|pdu| &*pdu.event_id)
+        .collect();
     for pdu in &sorted {
-        if pdu.prev_events.is_empty() {
+        if pdu.prev_events.len() <= MAX_PREDECESSORS
+            && pdu.prev_events.iter().all(|id| known.contains(&**id))
+        {
             continue;
         }
         if history_has_missing_predecessors(room_id, &pdu.prev_events).await? {
