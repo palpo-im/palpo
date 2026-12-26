@@ -298,6 +298,7 @@ async fn fanout() {
     let result = created.take_json::<JsonValue>().await.unwrap();
     let room: OwnedRoomId = result["room_id"].as_str().unwrap().try_into().unwrap();
     let old_frame = Box::pin(check_message_pages(&service, &room, &members[0])).await;
+    Box::pin(check_append_rollback(&service, &room)).await;
     for name in ["bob", "carol"] {
         let joined = TestClient::post(format!("http://localhost/_matrix/client/v3/join/{room}"))
             .add_header("Authorization", format!("Bearer {name}"), true)
@@ -421,6 +422,68 @@ async fn fanout() {
         crate::room::state::get_pdu_frame_id(&event).await.unwrap(),
         current
     );
+}
+
+async fn check_append_rollback(service: &salvo::Service, room: &crate::core::RoomId) {
+    use salvo::test::{ResponseExt, TestClient};
+
+    use crate::data::schema::event_points;
+    use crate::room::state;
+
+    let send = || {
+        TestClient::put(format!(
+            "http://localhost/_matrix/client/v3/rooms/{room}/send/m.room.message/retry"
+        ))
+        .add_header("Authorization", "Bearer alice", true)
+        .json(&json!({"msgtype":"m.text","body":"retry"}))
+    };
+    let identities = || {
+        event_points::table
+            .filter(event_points::room_id.eq(room))
+            .count()
+    };
+    let before: i64 = identities().get_result(&mut connect()).await.unwrap();
+    let leaves = state::get_forward_extremities(room).await.unwrap();
+    // Fail the last insert in each group without invalidating existing rows.
+    for table in ["event_datas", "event_backward_extremities"] {
+        diesel::sql_query(format!(
+            "ALTER TABLE {table} ADD CONSTRAINT fail_append CHECK (false) NOT VALID"
+        ))
+        .execute(&mut connect())
+        .await
+        .unwrap();
+        let response = send().send(service).await;
+        diesel::sql_query(format!("ALTER TABLE {table} DROP CONSTRAINT fail_append"))
+            .execute(&mut connect())
+            .await
+            .unwrap();
+        assert!(response.status_code.unwrap().is_server_error());
+        if table == "event_datas" {
+            assert_eq!(
+                identities()
+                    .get_result::<i64>(&mut connect())
+                    .await
+                    .unwrap(),
+                before
+            );
+        }
+        assert_eq!(state::get_forward_extremities(room).await.unwrap(), leaves);
+    }
+    let sent = send()
+        .send(service)
+        .await
+        .take_json::<JsonValue>()
+        .await
+        .unwrap();
+    let event: OwnedEventId = sent["event_id"].as_str().unwrap().try_into().unwrap();
+    assert_eq!(state::get_forward_extremities(room).await.unwrap(), [event]);
+    let retry = send()
+        .send(service)
+        .await
+        .take_json::<JsonValue>()
+        .await
+        .unwrap();
+    assert_eq!(sent["event_id"], retry["event_id"]);
 }
 
 async fn check_message_pages(
