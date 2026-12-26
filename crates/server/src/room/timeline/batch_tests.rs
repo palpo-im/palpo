@@ -478,12 +478,21 @@ async fn check_append_rollback(service: &salvo::Service, room: &crate::core::Roo
         .execute(&mut connect())
         .await
         .unwrap();
+        let before_error = super::metrics::snapshot();
         let response = send().send(service).await;
         diesel::sql_query(format!("ALTER TABLE {table} DROP CONSTRAINT fail_append"))
             .execute(&mut connect())
             .await
             .unwrap();
         assert!(response.status_code.unwrap().is_server_error(), "{table}");
+        let failed = super::metrics::snapshot();
+        for stage in ["client_room_hold", "local_append_hold"] {
+            assert_eq!(
+                failed[stage].samples,
+                before_error[stage].samples + 1,
+                "{stage}"
+            );
+        }
         if table == "event_datas" {
             assert_eq!(
                 identities()
@@ -508,6 +517,7 @@ async fn check_append_rollback(service: &salvo::Service, room: &crate::core::Roo
                 .is_empty()
         );
     }
+    let before_send = super::metrics::snapshot();
     let sent = send()
         .send(service)
         .await
@@ -519,6 +529,12 @@ async fn check_append_rollback(service: &salvo::Service, room: &crate::core::Roo
         state::get_forward_extremities(room).await.unwrap(),
         std::slice::from_ref(&event)
     );
+    let after_send = super::metrics::snapshot();
+    assert_eq!(after_send.len(), 7);
+    for (stage, timing) in &after_send {
+        assert_eq!(timing.samples, before_send[stage].samples + 1, "{stage}");
+        assert_eq!(timing.bucket_counts.iter().sum::<u64>(), timing.samples);
+    }
     let retry = send()
         .send(service)
         .await
@@ -526,6 +542,10 @@ async fn check_append_rollback(service: &salvo::Service, room: &crate::core::Roo
         .await
         .unwrap();
     assert_eq!(sent["event_id"], retry["event_id"]);
+    let retried = super::metrics::snapshot();
+    for stage in ["live_publication", "live_push"] {
+        assert_eq!(retried[stage].samples, after_send[stage].samples, "{stage}");
+    }
     assert_eq!(
         published().get_result::<i64>(&mut connect()).await.unwrap(),
         live_before + 1

@@ -17,6 +17,23 @@ import uuid
 from pathlib import Path
 
 
+def stage_deltas(before, after):
+    # Older baseline binaries have no stage counters.
+    if "timeline_stages" not in before or "timeline_stages" not in after:
+        return {}
+    if before["latency_bucket_upper_us"] != after["latency_bucket_upper_us"]:
+        raise RuntimeError("timeline latency buckets changed during the run")
+    result = {}
+    for stage, start in before["timeline_stages"].items():
+        end = after["timeline_stages"][stage]
+        counts = [b - a for a, b in zip(start["bucket_counts"], end["bucket_counts"], strict=True)]
+        row = {key: end[key] - start[key] for key in ("samples", "total_us")}
+        if min(*row.values(), *counts) < 0:
+            raise RuntimeError("timeline counters reset during the run")
+        result[stage] = dict(row, bucket_counts=counts)
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--origin", default="http://127.0.0.1:24686")
@@ -25,10 +42,14 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--prepare", action="store_true")
     parser.add_argument("--include-writes", action="store_true", help="Also send messages into a separate room")
+    parser.add_argument("--spread-rooms", type=int, default=0,
+                        help="Also distribute sends over this many additional fixture rooms")
     parser.add_argument("--password", help="Disposable owner account password, prepare only")
     parser.add_argument("--requests", type=int, default=64)
     parser.add_argument("--concurrency", type=int, nargs="+", default=[1, 8, 32])
     args = parser.parse_args()
+    if args.spread_rooms < 0 or (args.spread_rooms and not args.include_writes):
+        parser.error("--spread-rooms requires --include-writes and a nonnegative room count")
     origin = urllib.parse.urlsplit(args.origin)
     if (origin.scheme != "http" or origin.hostname != "127.0.0.1" or origin.path
             or origin.query or origin.fragment or origin.username):
@@ -80,10 +101,16 @@ def main():
         writer_room = request("v3/createRoom", token, {"preset": "private_chat",
                               "name": "Performance write fixture"}, "POST")["room_id"]
         fixture = {"access_token": token, "room_id": room, "writer_room_id": writer_room}
+        fixture["spread_room_ids"] = [
+            request("v3/createRoom", token, {"preset": "private_chat"}, "POST")["room_id"]
+            for _ in range(args.spread_rooms)
+        ]
         args.fixture.parent.mkdir(parents=True, exist_ok=True)
         args.fixture.write_text(json.dumps(fixture), encoding="utf-8")
         args.fixture.chmod(0o600)
     fixture = json.loads(args.fixture.read_text(encoding="utf-8"))
+    if args.spread_rooms > len(fixture.get("spread_room_ids", [])):
+        parser.error("prepare a fixture with enough --spread-rooms")
     token = fixture["access_token"]
     room_path = "v3/rooms/" + urllib.parse.quote(fixture["room_id"], safe="")
     sync_filter = json.dumps({"room": {"rooms": [fixture["room_id"]],
@@ -99,6 +126,10 @@ def main():
     if args.include_writes:
         writer_path = "v3/rooms/" + urllib.parse.quote(fixture["writer_room_id"], safe="")
         writes = [("send_message", writer_path + "/send/m.room.message/", None)]
+        if args.spread_rooms:
+            spread = ["v3/rooms/" + urllib.parse.quote(room, safe="") + "/send/m.room.message/"
+                      for room in fixture["spread_room_ids"][:args.spread_rooms]]
+            writes.append(("send_message_spread", spread, None))
         runs.extend((n, writes) for n in args.concurrency)
     report = {"binary_sha256": hashlib.sha256(args.binary.read_bytes()).hexdigest(),
               "probe_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
@@ -106,7 +137,11 @@ def main():
     def diagnostics():
         return request("/diagnostics", fresh=True)
 
-    report["database_pools"] = diagnostics()["readiness"]["database_pools"]
+    initial = diagnostics()
+    report["database_pools"] = initial["readiness"]["database_pools"]
+    report["spread_rooms"] = args.spread_rooms
+    if "timeline_stages" in initial:
+        report["latency_bucket_upper_us"] = initial["latency_bucket_upper_us"]
     def stable(value):
         if isinstance(value, dict):
             return {key: stable({k: v for k, v in item.items() if k != "age"}
@@ -124,11 +159,12 @@ def main():
     for concurrency, group in runs:
         for name, path, expected_count in group:
             with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
-                def sample(_):
+                def sample(index):
                     start = time.perf_counter()
                     try:
-                        if name == "send_message":
-                            body = request(path + uuid.uuid4().hex, token,
+                        if name in ("send_message", "send_message_spread"):
+                            prefix = path if name == "send_message" else path[index % len(path)]
+                            body = request(prefix + uuid.uuid4().hex, token,
                                            {"msgtype": "m.text", "body": "Load write"}, "PUT")
                             assert "event_id" in body
                         else:
@@ -150,11 +186,11 @@ def main():
                 warmup = list(pool.map(sample, range(concurrency)))
                 if any(error for _, error in warmup):
                     raise RuntimeError(f"{name} warmup failed: {[e for _, e in warmup if e]}")
-                before = diagnostics()["query_pool_wait"]
+                before = diagnostics()
                 start = time.perf_counter()
                 samples = list(pool.map(sample, range(args.requests)))
                 elapsed = time.perf_counter() - start
-                after = diagnostics()["query_pool_wait"]
+                after = diagnostics()
                 timings = sorted(ms for ms, error in samples if error is None)
                 errors = [error for _, error in samples if error is not None]
                 def percentile(p):
@@ -162,8 +198,10 @@ def main():
                 row = {"scenario": name, "concurrency": concurrency, "errors": len(errors),
                        "error_types": sorted(set(errors)), "successful_rps": round(len(timings) / elapsed, 3),
                        "p50_ms": percentile(.5), "p95_ms": percentile(.95), "p99_ms": percentile(.99)}
-                row["query_pool_delta"] = {key: after[key] - before[key]
+                row["query_pool_delta"] = {key: after["query_pool_wait"][key] - before["query_pool_wait"][key]
                                            for key in ("completed", "failed", "cancelled", "total_us")}
+                if stages := stage_deltas(before, after):
+                    row["timeline_stage_delta"] = stages
                 report["results"].append(row)
                 print(json.dumps(row), flush=True)
                 row["successful_latencies_ms"] = [round(ms, 3) for ms in timings]
