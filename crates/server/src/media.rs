@@ -152,10 +152,7 @@ pub async fn delete_media_by_ids(
 ) -> AppResult<(Vec<String>, i64)> {
     let mut deleted = Vec::new();
     for media_id in media_ids {
-        if data::media::get_metadata(server_name, media_id)
-            .await?
-            .is_some()
-        {
+        if data::media::has_deletion_target(server_name, media_id).await? {
             delete_media(server_name, media_id).await?;
             deleted.push(media_id.clone());
         }
@@ -395,6 +392,45 @@ enum Publication {
     Refused,
 }
 
+async fn claim_thumbnail(
+    origin: &ServerName,
+    media_id: &str,
+    require_original: bool,
+) -> AppResult<i64> {
+    coordination::with_lock(origin, media_id, async |conn| {
+        if !coordination::publication_allowed(conn, origin, media_id, require_original).await? {
+            return Err(coordination::deleted_error());
+        }
+        Ok(data::media::claim_thumbnail(conn, origin, media_id).await?)
+    })
+    .await
+}
+
+async fn commit_thumbnail(
+    record: &NewDbThumbnail,
+    id: i64,
+    require_original: bool,
+) -> AppResult<Publication> {
+    let origin = &record.origin_server;
+    let media_id = &record.media_id;
+    coordination::with_lock(origin, media_id, async |conn| {
+        if !data::media::take_thumbnail_claim(conn, origin, media_id, id).await?
+            || !coordination::publication_allowed(conn, origin, media_id, require_original).await?
+        {
+            return Ok(Publication::Refused);
+        }
+        let inserted = diesel::insert_into(media_thumbnails::table)
+            .values((media_thumbnails::id.eq(id), record))
+            .on_conflict_do_nothing()
+            .returning(media_thumbnails::id)
+            .get_result::<i64>(conn)
+            .await
+            .optional()?;
+        Ok(inserted.map_or(Publication::Conflict, Publication::Inserted))
+    })
+    .await
+}
+
 /// Write the object outside the media fence, then insert its row inside it. The
 /// fenced insert refuses once a deletion of the media has started or, for local
 /// media (`require_original`), once the original's metadata is gone. Remote-only
@@ -428,40 +464,13 @@ async fn publish_thumbnail_with_operator(
                 .execute(&mut crate::data::db())
                 .await?;
         }
-        // Do not spend a storage write on media that is already gone. The fenced
-        // check below is the authoritative one.
-        if require_original
-            && data::media::get_metadata(&record.origin_server, &record.media_id)
-                .await?
-                .is_none()
-        {
-            return Err(coordination::deleted_error());
-        }
-        // Reserve the ID without publishing metadata until the object exists.
-        let id = diesel::dsl::sql::<diesel::sql_types::BigInt>(
-            "SELECT nextval(pg_get_serial_sequence('media_thumbnails', 'id'))",
-        )
-        .get_result::<i64>(&mut crate::data::db())
-        .await?;
+        let id = claim_thumbnail(&origin, &media_id, require_original).await?;
         let key = storage::thumbnail_key(storage_origin, &record.media_id, id);
-        operator.write(&key, bytes.to_vec()).await?;
-        let row = &record;
-        let publication = coordination::with_lock(&origin, &media_id, async |connection| {
-            if !coordination::publication_allowed(connection, &origin, &media_id, require_original)
-                .await?
-            {
-                return Ok(Publication::Refused);
-            }
-            let inserted = diesel::insert_into(media_thumbnails::table)
-                .values((media_thumbnails::id.eq(id), row))
-                .on_conflict_do_nothing()
-                .returning(media_thumbnails::id)
-                .get_result::<i64>(connection)
-                .await
-                .optional()?;
-            Ok(inserted.map_or(Publication::Conflict, Publication::Inserted))
-        })
-        .await?;
+        if let Err(error) = operator.write(&key, bytes.to_vec()).await {
+            data::media::take_thumbnail_claim(&mut data::connect(), &origin, &media_id, id).await?;
+            return Err(error.into());
+        }
+        let publication = commit_thumbnail(&record, id, require_original).await?;
         // On an ambiguous SQL error the ? above keeps the possibly published file.
         match publication {
             Publication::Inserted(id) => return Ok(id),
@@ -648,6 +657,7 @@ mod thumbnail_publication_tests {
                     &delete_origin,
                     &delete_id,
                     UnixMillis::now(),
+                    "test-pending-delete",
                 )
                 .await?;
                 let _ = locked_tx.send(());
@@ -961,6 +971,54 @@ mod database_media_publication_tests {
         original
     }
 
+    #[tokio::test]
+    #[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL"]
+    async fn database_completed_deletion_revokes_remote_thumbnail_writes() {
+        crate::test_database::init();
+        let directory = tempfile::tempdir().unwrap();
+        let operator = fs_operator(&directory);
+        let origin = ServerName::parse("remote-publication.test").unwrap();
+        let media_id = format!("remote-{}", uuid::Uuid::new_v4());
+        let record = thumbnail_record(&origin, &media_id);
+        let id = claim_thumbnail(&origin, &media_id, false).await.unwrap();
+        let key = storage::thumbnail_key(origin.as_str(), &media_id, id);
+        operator.write(&key, b"png".to_vec()).await.unwrap();
+
+        // No original metadata exists here. The deletion starts AND finishes
+        // between the remote cache write and its database publication.
+        delete_media_with_operator(&operator, origin.as_str(), &origin, &media_id)
+            .await
+            .unwrap();
+        assert!(!operator.exists(&key).await.unwrap());
+        assert!(
+            !data::media::deletion_pending(&mut data::connect(), &origin, &media_id)
+                .await
+                .unwrap()
+        );
+        assert!(matches!(
+            commit_thumbnail(&record, id, false).await.unwrap(),
+            Publication::Refused
+        ));
+        assert!(
+            data::media::get_thumbnail_by_dimension(&origin, &media_id, 96, 96)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let fresh =
+            publish_thumbnail_with_operator(&operator, origin.as_str(), record, b"new", false)
+                .await
+                .unwrap();
+        assert_ne!(fresh, id);
+        assert!(
+            operator
+                .exists(&storage::thumbnail_key(origin.as_str(), &media_id, fresh))
+                .await
+                .unwrap()
+        );
+    }
+
     /// The hardest interleaving once object writes run outside the fence: the
     /// thumbnail object lands after the deletion's storage pass. The publisher
     /// must see the pending deletion, refuse, and remove its own object.
@@ -1052,6 +1110,9 @@ mod database_media_publication_tests {
         let media_id = format!("failed-delete-{}", uuid::Uuid::new_v4());
         let original = insert_original(&operator, origin, &media_id).await;
         operator.delete(&original).await.unwrap();
+        let older = coordination::begin_deletion(origin, &media_id)
+            .await
+            .unwrap();
         // A nonempty directory at the original file key deterministically fails DELETE.
         operator
             .write(&format!("{original}/blocker"), b"fail".to_vec())
@@ -1061,6 +1122,15 @@ mod database_media_publication_tests {
             delete_media_with_operator(&operator, "_", origin, &media_id)
                 .await
                 .is_err()
+        );
+        // The earlier storage pass cannot clear a newer retry's failed marker.
+        coordination::finish_deletion(origin, &media_id, &older)
+            .await
+            .unwrap();
+        assert!(
+            data::media::deletion_pending(&mut data::connect(), origin, &media_id)
+                .await
+                .unwrap()
         );
         assert!(
             data::media::get_metadata(origin, &media_id)

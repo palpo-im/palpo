@@ -10,11 +10,9 @@
 //! - Deletion first records a marker in `media_deletions` (fenced), then deletes the stored objects
 //!   (unfenced), then removes the thumbnail rows, metadata and marker in one fenced transaction. A
 //!   storage failure leaves metadata, rows and the marker in place, so the deletion can be retried.
-//! - Thumbnail publication writes its object under a fresh ID first (unfenced), then inserts the
-//!   row in a fenced transaction that refuses while a deletion is pending or, for local media, once
-//!   the original's metadata is gone. A refused or losing publisher deletes its own object. A row
-//!   is therefore never inserted after its media's deletion started, and an object written before
-//!   the marker is removed by the deletion's storage pass.
+//! - Thumbnail publication claims a fresh ID, writes the object outside the transaction, then
+//!   consumes the claim when inserting the row. Deletion revokes the claims before removing
+//!   objects. This also protects remote thumbnails with no original metadata on this server.
 //! - Upload publication claims the reservation (fenced), writes the object (unfenced) and publishes
 //!   the metadata only while the claim is still held (fenced). See `upload.rs`.
 //!
@@ -113,23 +111,35 @@ pub(super) async fn delete_media(
     server_name: &ServerName,
     media_id: &str,
 ) -> AppResult<()> {
-    begin_deletion(server_name, media_id).await?;
+    let attempt = begin_deletion(server_name, media_id).await?;
     delete_objects(operator, storage_origin, server_name, media_id).await?;
-    finish_deletion(server_name, media_id).await
+    finish_deletion(server_name, media_id, &attempt).await
 }
 
 /// From here on, publications of this media are refused.
-pub(super) async fn begin_deletion(server_name: &ServerName, media_id: &str) -> AppResult<()> {
+pub(super) async fn begin_deletion(server_name: &ServerName, media_id: &str) -> AppResult<String> {
+    let attempt = uuid::Uuid::new_v4().to_string();
     with_lock(server_name, media_id, async |connection| {
-        data::media::begin_deletion(connection, server_name, media_id, UnixMillis::now()).await?;
-        Ok(())
+        data::media::begin_deletion(
+            connection,
+            server_name,
+            media_id,
+            UnixMillis::now(),
+            &attempt,
+        )
+        .await?;
+        Ok(attempt)
     })
     .await
 }
 
-pub(super) async fn finish_deletion(server_name: &ServerName, media_id: &str) -> AppResult<()> {
+pub(super) async fn finish_deletion(
+    server_name: &ServerName,
+    media_id: &str,
+    attempt: &str,
+) -> AppResult<()> {
     with_lock(server_name, media_id, async |connection| {
-        data::media::finish_deletion(connection, server_name, media_id).await?;
+        data::media::finish_deletion(connection, server_name, media_id, attempt).await?;
         Ok(())
     })
     .await

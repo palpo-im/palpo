@@ -71,7 +71,7 @@ async fn publish_with_operator(
     started_at: UnixMillis,
 ) -> AppResult<()> {
     let key = storage::media_key(storage_origin, &metadata.media_id);
-    publish_with_write(operator, &key, metadata, started_at, async {
+    publish_with_write(operator, storage_origin, metadata, started_at, async {
         operator.write(&key, payload.to_vec()).await?;
         Ok(())
     })
@@ -80,7 +80,7 @@ async fn publish_with_operator(
 
 async fn publish_with_write(
     operator: &opendal::Operator,
-    key: &str,
+    storage_origin: &str,
     metadata: NewDbMetadata,
     started_at: UnixMillis,
     write: impl Future<Output = AppResult<()>>,
@@ -174,10 +174,10 @@ async fn publish_with_write(
     match outcome {
         Ok(Outcome::Published) => Ok(()),
         Ok(Outcome::Deleted) => {
-            // The deletion's storage pass may have run before this write. The
-            // object is ours alone while the claim is held.
-            let _ = operator.delete(key).await;
-            release_claim(&server, &media_id, &token).await;
+            // An earlier storage pass may have missed this write. Start a new
+            // durable pass so failure leaves an ID for an administrator to retry,
+            // even when the original pass already retired the reservation.
+            super::coordination::delete_media(operator, storage_origin, &server, &media_id).await?;
             Err(MatrixError::not_found("Media reservation not found").into())
         }
         // Leave the object: it may already be the next claim holder's.
@@ -335,7 +335,7 @@ mod tests {
             created_at: now,
         };
         let key = storage::media_key("_", &media_id);
-        let result = publish_with_write(&operator, &key, metadata, now, async {
+        let result = publish_with_write(&operator, "_", metadata.clone(), now, async {
             assert_eq!(granted_fence_locks(&server, &media_id).await, 0);
             tokio::time::timeout(
                 Duration::from_secs(2),
@@ -354,6 +354,63 @@ mod tests {
                 .await
                 .unwrap()
                 .is_none()
+        );
+
+        // A late write can also fail to clean up. Leave no reservation or
+        // metadata for the retry to rely on, just the durable deletion marker.
+        let media_id = format!("late-cleanup-{}", uuid::Uuid::new_v4().simple());
+        let key = storage::media_key("_", &media_id);
+        let blocker = format!("{key}/blocker");
+        data::media::reserve_upload(&server, &media_id, &owner, UnixMillis(now.0 + 60_000))
+            .await
+            .unwrap();
+        let metadata = NewDbMetadata {
+            media_id: media_id.clone(),
+            ..metadata
+        };
+        let result = publish_with_write(&operator, "_", metadata, now, async {
+            crate::media::coordination::delete_media(&operator, "_", &server, &media_id).await?;
+            // A nonempty directory at the key makes the filesystem DELETE fail.
+            operator.write(&blocker, b"block".to_vec()).await?;
+            Ok(())
+        })
+        .await;
+        assert!(!result.unwrap_err().is_not_found());
+        assert!(
+            data::media::upload_reservation(&mut data::connect(), &server, &media_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            data::media::deletion_pending(&mut data::connect(), &server, &media_id)
+                .await
+                .unwrap()
+        );
+        assert!(
+            data::media::has_deletion_target(&server, &media_id)
+                .await
+                .unwrap()
+        );
+        operator
+            .delete_with(&format!("{key}/"))
+            .recursive(true)
+            .await
+            .unwrap();
+        operator.write(&key, b"late".to_vec()).await.unwrap();
+        crate::media::coordination::delete_media(&operator, "_", &server, &media_id)
+            .await
+            .unwrap();
+        assert!(!operator.exists(&key).await.unwrap());
+        assert!(
+            !data::media::has_deletion_target(&server, &media_id)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !data::media::deletion_pending(&mut data::connect(), &server, &media_id)
+                .await
+                .unwrap()
         );
     }
 }
