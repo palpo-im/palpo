@@ -169,12 +169,12 @@ pub async fn delete_media(
         return Err(MatrixError::invalid_param("Can only delete local media").into());
     }
 
-    let _ = data::media::get_metadata(&server_name, &media_id)
-        .await?
-        .ok_or_else(|| MatrixError::not_found("Unknown media"))?;
-
+    // A failed late-upload cleanup can have a deletion marker but no metadata.
     let (deleted_media, total) =
         crate::media::delete_media_by_ids(&server_name, &[media_id]).await?;
+    if total == 0 {
+        return Err(MatrixError::not_found("Unknown media").into());
+    }
 
     json_ok(DeleteMediaResponse {
         deleted_media,
