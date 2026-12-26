@@ -132,6 +132,9 @@ async fn selected_memberships() {
     )
     .await;
     assert_eq!(start["rooms"].as_object().unwrap().len(), rooms.len());
+    // Advance the stream without changing any room. An immediate idle poll can
+    // bypass room selection and leave the list's initial cursor at zero.
+    data::next_sn().await.unwrap();
     let settled = post(
         &service,
         TOKEN,
