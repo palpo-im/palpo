@@ -1764,6 +1764,7 @@ async fn load_left_room(
             transaction_endpoint: None,
             thread_participants: Default::default(),
             thread_latest: None,
+            redaction_room_version: None,
         };
         return Ok(LeftRoom {
             account_data: RoomAccountData::default(),

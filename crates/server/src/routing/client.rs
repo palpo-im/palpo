@@ -828,7 +828,6 @@ async fn get_notifications(
             if !pdu.user_can_see(user_id).await.unwrap_or(false) {
                 continue;
             }
-            let _ = pdu.load_client_metadata().await;
             pdu.load_thread_summary_for(user_id).await;
             let event = pdu.to_sync_room_event_for(user_id, device_id);
 

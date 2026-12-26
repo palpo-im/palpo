@@ -40,23 +40,38 @@ async fn review_timeline_batch_preserves_events_and_bounds_storage_queries() {
     let mut ids = Vec::new();
     for i in 0..260_i64 {
         let id: OwnedEventId = format!("$batch-{i}:timeline-perf.test").try_into().unwrap();
+        let is_redaction = i > 0 && i % 13 == 0;
+        let ty = if is_redaction {
+            "m.room.redaction"
+        } else {
+            "m.room.message"
+        };
+        let content = if is_redaction {
+            json!({
+                "redacts": format!("$batch-{}:timeline-perf.test", i - 1),
+                "reason": "cleanup"
+            })
+        } else {
+            json!({"msgtype": "m.text", "body": format!("message {i}")})
+        };
         let body = json!({
-            "sender": "@owner:timeline-perf.test", "type": "m.room.message",
+            "sender": "@owner:timeline-perf.test", "type": ty,
             "origin_server_ts": 1_700_000_000_000_u64, "depth": i + 1,
             "prev_events": [], "auth_events": [],
-            "content": {"msgtype": "m.text", "body": format!("message {i}")},
+            "content": content,
             "hashes": {"sha256": "fixture"}, "signatures": {},
             "unsigned": if i == 0 { json!({"transaction_id": "perf-txn"}) } else { json!({}) }
         });
         diesel::sql_query("WITH stored AS (
             INSERT INTO events (id,sn,ty,room_id,sender_id,depth,topological_ordering,
                 stream_ordering,origin_server_ts,contains_url,is_outlier,soft_failed,rejection_reason)
-            VALUES ($1,$2,'m.room.message',$3,'@owner:timeline-perf.test',1,$2,
+            VALUES ($1,$2,$5,$3,'@owner:timeline-perf.test',1,$2,
                 CASE WHEN $2 % 3 = 0 THEN -$2 ELSE $2 END,1700000000000,false,$2 % 5 = 0,
                 $2 % 7 = 0,CASE WHEN $2 % 11 = 0 THEN 'fixture rejection' END)
             ) INSERT INTO event_datas(event_id,event_sn,room_id,json_data) VALUES ($1,$2,$3,$4)")
             .bind::<Text,_>(id.as_str()).bind::<BigInt,_>(i + 1)
             .bind::<Text,_>(room.as_str()).bind::<Json,_>(body)
+            .bind::<Text,_>(ty)
             .execute(&mut connect()).await.unwrap();
         ids.push(id);
     }
@@ -83,14 +98,22 @@ async fn review_timeline_batch_preserves_events_and_bounds_storage_queries() {
             })
             .count()
     };
+    let room_version_reads = || {
+        spy.snapshot()
+            .iter()
+            .filter(|sql| sql.contains("FROM \"rooms\""))
+            .count()
+    };
     let single_reads = storage_reads();
     assert_eq!(single_reads, 20);
+    assert_eq!(room_version_reads(), 0);
     spy.reset();
     let page = topolo::load_pdus_backward(None, &room, None, None, None, 20)
         .await
         .unwrap();
     let batch_reads = storage_reads();
     assert_eq!(batch_reads, 1);
+    assert_eq!(room_version_reads(), 0);
     let expected_page = ids
         .iter()
         .enumerate()
@@ -99,6 +122,16 @@ async fn review_timeline_batch_preserves_events_and_bounds_storage_queries() {
         .take(20)
         .map(|(_, id)| id);
     assert!(page.values().map(|pdu| &pdu.event_id).eq(expected_page));
+    let mut saw_page_redaction = false;
+    for pdu in page.values() {
+        if pdu.event_ty.to_string() == "m.room.redaction" {
+            saw_page_redaction = true;
+            let client: JsonValue =
+                serde_json::from_str(pdu.to_room_event_for(&pdu.sender, None).as_str()).unwrap();
+            assert_eq!(client["redacts"], client["content"]["redacts"]);
+        }
+    }
+    assert!(saw_page_redaction);
     println!("timeline page storage reads: single={single_reads}, batch={batch_reads}");
     ids.reverse();
     spy.reset();
@@ -126,6 +159,16 @@ async fn review_timeline_batch_preserves_events_and_bounds_storage_queries() {
         assert_eq!(actual.rejection_reason, expected.rejection_reason);
         assert_eq!(actual.transaction_device, expected.transaction_device);
         assert_eq!(actual.thread_participants, expected.thread_participants);
+        assert_eq!(
+            actual.redaction_room_version,
+            expected.redaction_room_version
+        );
+        if actual.event_ty.to_string() == "m.room.redaction" {
+            let client: JsonValue =
+                serde_json::from_str(actual.to_room_event_for(&actual.sender, None).as_str())
+                    .unwrap();
+            assert_eq!(client["redacts"], client["content"]["redacts"]);
+        }
         if id == ids.last().unwrap() {
             assert_eq!(
                 actual.transaction_device.as_deref().map(|id| id.as_str()),
@@ -145,6 +188,7 @@ async fn review_timeline_batch_preserves_events_and_bounds_storage_queries() {
             }
         }
     }
+    assert_eq!(room_version_reads(), 0);
     ids.reverse();
     #[cfg(feature = "unstable-msc1763")]
     {

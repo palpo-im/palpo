@@ -203,7 +203,7 @@ pub async fn add_to_thread(thread_id: &EventId, pdu: &SnPduEvent) -> AppResult<(
         {
             // Thread already existed
             relations.count += 1;
-            relations.latest_event = pdu.to_message_like_event_without_transaction_id();
+            relations.latest_event = pdu.to_stored_thread_reply();
 
             let content = serde_json::to_value(relations).expect("to_value always works");
 
@@ -216,7 +216,7 @@ pub async fn add_to_thread(thread_id: &EventId, pdu: &SnPduEvent) -> AppResult<(
         } else {
             // New thread
             let relations = BundledThread {
-                latest_event: pdu.to_message_like_event_without_transaction_id(),
+                latest_event: pdu.to_stored_thread_reply(),
                 count: 1,
                 // This shared bundle is recipient-neutral. Serialization fills
                 // the authenticated user's participation from trusted relations.
@@ -296,11 +296,8 @@ pub(crate) async fn prepare_scrubbed_thread_roots(
         return Ok(Vec::new());
     }
 
-    let scrubbed_latest: serde_json::Value = serde_json::from_str(
-        redacted_pdu
-            .to_message_like_event_without_transaction_id()
-            .as_str(),
-    )?;
+    let scrubbed_latest: serde_json::Value =
+        serde_json::from_str(redacted_pdu.to_stored_thread_reply().as_str())?;
     let mut updates = Vec::new();
     for root_id in candidate_roots {
         let Some((room_id, mut root_json)) = event_datas::table
@@ -526,7 +523,7 @@ pub(crate) async fn refresh_thread_roots_after_expiry_with_conn(
                 )
                 .map_err(|_| AppError::internal("invalid surviving thread reply pdu in db"))?;
                 let bundled = BundledThread {
-                    latest_event: latest_pdu.to_message_like_event_without_transaction_id(),
+                    latest_event: latest_pdu.to_stored_thread_reply(),
                     count: surviving.len() as u64,
                     current_user_participated: false,
                 };
