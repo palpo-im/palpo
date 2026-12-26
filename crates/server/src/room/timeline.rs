@@ -33,6 +33,7 @@ mod backfill;
 mod batch;
 #[cfg(test)]
 mod batch_tests;
+pub(crate) mod metrics;
 pub(crate) mod publication;
 pub mod stream;
 pub mod topolo;
@@ -640,6 +641,7 @@ async fn append_pdu_fenced(
 
     // Prepare the exact after-state while the PDU is still an outlier. Its
     // publication cursor, immutable snapshot and live visibility commit below.
+    let publication = metrics::measure(&metrics::PUBLICATION);
     let frame_id = state::prepare_append_frame(pdu).await?;
     let event_data = DbEventData {
         event_id: pdu.event_id.clone(),
@@ -671,6 +673,7 @@ async fn append_pdu_fenced(
         })
         .await?;
 
+    drop(publication);
     crate::watcher::notify_scope(pdu.room_id.as_str());
 
     // Update Relationships
@@ -728,6 +731,7 @@ async fn append_pdu_fenced(
     // the worker validates its target, and the PDU must already be readable.
     // Use the same bounded relation resolver as receipt validation, including
     // indirect references/reactions. Do this once before per-recipient actions.
+    let push = metrics::measure(&metrics::PUSH);
     let thread_root = super::receipt::event_thread_root(pdu).await?;
     // Plain messages already have a NULL thread. Avoid rewriting the row,
     // but still clear a stale thread when reprocessing an event.
@@ -845,6 +849,7 @@ async fn append_pdu_fenced(
         enqueue_outbound_pushes_batch(&pdu.event_id, outbound_pushes).await?;
     }
 
+    drop(push);
     let all_appservices = crate::appservice::all().await?;
     let service_room = super::AppserviceRoom::new(&pdu.room_id);
     for appservice in all_appservices.values() {
@@ -1272,15 +1277,10 @@ pub(crate) async fn build_and_append_pdu_with_transaction(
     for _ in 0..MAX_REMOTE_POLICY_APPEND_ATTEMPTS {
         let candidate_builder = clone_pdu_builder(&pdu_builder);
         let mut fence = coordination_connect();
+        let mut held = None;
         let phase = fence
             .transaction::<_, AppError, _>(async |conn| {
-                crate::data::room::timeline::lock_event_append(conn, room_id)
-                    .await
-                    .map_err(|e| {
-                        AppError::internal(format!(
-                            "failed to acquire the event append lock for room {room_id}: {e}"
-                        ))
-                    })?;
+                held = Some(metrics::lock_append(conn, room_id).await?);
                 if let Some(existing) = lookup_existing_transaction_pdu(
                     &candidate_builder,
                     sender,
@@ -1363,6 +1363,7 @@ pub(crate) async fn build_and_append_pdu_with_transaction(
                 )))
             })
             .await?;
+        drop(held);
 
         let mut pending = match phase {
             AppendPhase::Done(done) => {
@@ -1381,15 +1382,10 @@ pub(crate) async fn build_and_append_pdu_with_transaction(
         .await?;
 
         let mut fence = coordination_connect();
+        let mut held = None;
         let committed = fence
             .transaction::<_, AppError, _>(async |conn| {
-                crate::data::room::timeline::lock_event_append(conn, room_id)
-                    .await
-                    .map_err(|e| {
-                        AppError::internal(format!(
-                            "failed to acquire the event append lock for room {room_id}: {e}"
-                        ))
-                    })?;
+                held = Some(metrics::lock_append(conn, room_id).await?);
                 if let Some(existing) = lookup_existing_transaction_pdu(
                     &pdu_builder,
                     sender,
@@ -1414,6 +1410,7 @@ pub(crate) async fn build_and_append_pdu_with_transaction(
                 Ok(Some((AppendOutcome::Event(Box::new(pdu)), true)))
             })
             .await?;
+        drop(held);
 
         if let Some(done) = committed {
             resolved = Some(done);
@@ -1433,6 +1430,7 @@ pub(crate) async fn build_and_append_pdu_with_transaction(
     // A completed client receipt can survive a failed federation enqueue.
     // Retry delivery of the same PDU; federation deduplicates its event ID.
     if deliver {
+        let _enqueue = metrics::measure(&metrics::FEDERATION);
         let event_id = match &outcome {
             AppendOutcome::Event(pdu) => &pdu.event_id,
             AppendOutcome::Receipt(id) => id,

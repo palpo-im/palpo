@@ -11,6 +11,7 @@ use serde::Serialize;
 use tokio::sync::{AcquireError, Semaphore, SemaphorePermit};
 
 use crate::data::telemetry::{WaitMetrics, WaitSnapshot, WaitTimer};
+pub use crate::room::timeline::metrics::StageSnapshot;
 use crate::{AppError, data};
 
 const QUEUE_CACHE_TTL: Duration = Duration::from_secs(30);
@@ -381,6 +382,7 @@ pub struct Diagnostics {
     pub worker: WorkerSnapshot,
     pub supervised_workers: Vec<crate::supervisor::SupervisedWorkerSnapshot>,
     pub queue: QueueReport,
+    pub timeline_stages: std::collections::BTreeMap<&'static str, StageSnapshot>,
     pub query_pool_wait: WaitSnapshot,
     pub coordination_pool_wait: WaitSnapshot,
     pub outbound_permit_wait: WaitSnapshot,
@@ -400,6 +402,7 @@ pub async fn check() -> Diagnostics {
         worker: worker_snapshot(),
         supervised_workers: crate::supervisor::snapshots(),
         queue,
+        timeline_stages: crate::room::timeline::metrics::snapshot(),
         query_pool_wait: data::telemetry::QUERY_POOL_WAIT.snapshot(),
         coordination_pool_wait: data::telemetry::COORDINATION_POOL_WAIT.snapshot(),
         outbound_permit_wait: PERMIT_WAIT.snapshot(),

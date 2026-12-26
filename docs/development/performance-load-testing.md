@@ -21,6 +21,25 @@ nearest-rank p50/p95/p99, individual successful latency samples, errors, pool
 capacities and query-pool telemetry deltas. Pool counters include background
 activity and occasional diagnostics queue refreshes; they are not SQL counts.
 
+For a contention comparison, pass `--include-writes --spread-rooms 32` both
+when preparing and when reusing a fixture. This adds 32 more private rooms.
+The probe measures the single writer room first at each concurrency, then
+round-robins unique transactions across the extra rooms. Allow for room
+creation rate limits and use a multiple of 32 measured requests.
+
+On builds with `/diagnostics` timeline counters, `timeline_stage_delta` gives
+sample counts, total microseconds and disjoint bucket counts per scenario.
+The last bucket exceeds the largest `latency_bucket_upper_us` limit. Compare
+deltas on an otherwise idle instance. These are process-wide elapsed times
+including failed or cancelled work, and overlapping stages must not be added.
+
+| Stages | Scope |
+| --- | --- |
+| `client_room_wait`, `client_room_hold` | PUT and POST message handlers, from waiting for the local state mutex through handler return |
+| `local_append_wait`, `local_append_hold` | Local builder advisory lock query and subsequent transaction through commit or rollback. Remote policy calls separate two lock samples. Pool checkout is excluded. |
+| `live_publication`, `live_push` | Live timeline appends including inbound events. Frame preparation through publication commit, then separately thread resolution through push enqueue. |
+| `local_federation_enqueue` | Participating server lookup and enqueue after local append, including delivery retries |
+
 Build using the workspace's ordinary Cargo configuration. Discover the artifact
 directory with `cargo metadata --no-deps --format-version 1`; do not redirect
 Cargo home, target or temporary directories. Keep frozen copies of each tested
