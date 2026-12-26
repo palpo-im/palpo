@@ -1115,10 +1115,22 @@ pub struct NewDbEventEdge {
 
 impl NewDbEventEdge {
     pub async fn save(&self) -> DataResult<()> {
+        Self::save_batch_with_conn(&mut crate::db(), std::slice::from_ref(self)).await
+    }
+
+    /// Store one PDU's predecessors in the transaction that promotes it.
+    pub async fn save_batch_with_conn(
+        conn: &mut impl horme::GetConnection<Connection = AsyncPgConnection>,
+        edges: &[Self],
+    ) -> DataResult<()> {
+        if edges.is_empty() {
+            return Ok(());
+        }
         diesel::insert_into(event_edges::table)
-            .values(self)
-            .on_conflict_do_nothing()
-            .execute(&mut crate::db())
+            .values(edges)
+            .on_conflict((event_edges::event_id, event_edges::prev_id))
+            .do_nothing()
+            .execute(conn)
             .await?;
         Ok(())
     }

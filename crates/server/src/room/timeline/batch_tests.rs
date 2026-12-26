@@ -427,7 +427,7 @@ async fn fanout() {
 async fn check_append_rollback(service: &salvo::Service, room: &crate::core::RoomId) {
     use salvo::test::{ResponseExt, TestClient};
 
-    use crate::data::schema::event_points;
+    use crate::data::schema::{event_edges, event_idempotents, event_points};
     use crate::room::state;
 
     let send = || {
@@ -443,9 +443,35 @@ async fn check_append_rollback(service: &salvo::Service, room: &crate::core::Roo
             .count()
     };
     let before: i64 = identities().get_result(&mut connect()).await.unwrap();
-    let leaves = state::get_forward_extremities(room).await.unwrap();
-    // Fail the last insert in each group without invalidating existing rows.
-    for table in ["event_datas", "event_backward_extremities"] {
+    let mut leaves = state::get_forward_extremities(room).await.unwrap();
+    assert_eq!(leaves.len(), 1);
+    // Seed a second known tip so a partial predecessor set cannot pass.
+    let head = super::get_pdu(&leaves[0]).await.unwrap();
+    leaves.push(head.prev_events[0].clone());
+    leaves.sort();
+    state::set_forward_extremities(
+        room,
+        leaves.iter().map(|id| &**id),
+        &crate::room::lock_state(room).await,
+    )
+    .await
+    .unwrap();
+    let published = || {
+        event_points::table
+            .filter(event_points::room_id.eq(room))
+            .filter(event_points::live_published_sn.is_not_null())
+            .count()
+    };
+    let receipts = || {
+        event_idempotents::table
+            .filter(event_idempotents::room_id.eq(room))
+            .filter(event_idempotents::txn_id.eq("retry"))
+            .select(event_idempotents::event_id)
+    };
+    let live_before: i64 = published().get_result(&mut connect()).await.unwrap();
+    // Fail each write without invalidating existing rows. An outlier may
+    // survive a failed promotion, but a published event or receipt may not.
+    for table in ["event_datas", "event_backward_extremities", "event_edges"] {
         diesel::sql_query(format!(
             "ALTER TABLE {table} ADD CONSTRAINT fail_append CHECK (false) NOT VALID"
         ))
@@ -457,7 +483,7 @@ async fn check_append_rollback(service: &salvo::Service, room: &crate::core::Roo
             .execute(&mut connect())
             .await
             .unwrap();
-        assert!(response.status_code.unwrap().is_server_error());
+        assert!(response.status_code.unwrap().is_server_error(), "{table}");
         if table == "event_datas" {
             assert_eq!(
                 identities()
@@ -467,7 +493,20 @@ async fn check_append_rollback(service: &salvo::Service, room: &crate::core::Roo
                 before
             );
         }
-        assert_eq!(state::get_forward_extremities(room).await.unwrap(), leaves);
+        let mut current = state::get_forward_extremities(room).await.unwrap();
+        current.sort();
+        assert_eq!(current, leaves);
+        assert_eq!(
+            published().get_result::<i64>(&mut connect()).await.unwrap(),
+            live_before
+        );
+        assert!(
+            receipts()
+                .load::<Option<OwnedEventId>>(&mut connect())
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
     let sent = send()
         .send(service)
@@ -476,7 +515,10 @@ async fn check_append_rollback(service: &salvo::Service, room: &crate::core::Roo
         .await
         .unwrap();
     let event: OwnedEventId = sent["event_id"].as_str().unwrap().try_into().unwrap();
-    assert_eq!(state::get_forward_extremities(room).await.unwrap(), [event]);
+    assert_eq!(
+        state::get_forward_extremities(room).await.unwrap(),
+        [event.clone()]
+    );
     let retry = send()
         .send(service)
         .await
@@ -484,6 +526,29 @@ async fn check_append_rollback(service: &salvo::Service, room: &crate::core::Roo
         .await
         .unwrap();
     assert_eq!(sent["event_id"], retry["event_id"]);
+    assert_eq!(
+        published().get_result::<i64>(&mut connect()).await.unwrap(),
+        live_before + 1
+    );
+    assert_eq!(
+        receipts()
+            .load::<Option<OwnedEventId>>(&mut connect())
+            .await
+            .unwrap(),
+        [Some(event.clone())]
+    );
+    let mut declared = super::get_pdu(&event).await.unwrap().prev_events.clone();
+    declared.sort();
+    assert_eq!(declared, leaves);
+    let mut stored = event_edges::table
+        .filter(event_edges::room_id.eq(room))
+        .filter(event_edges::event_id.eq(&event))
+        .select(event_edges::prev_id)
+        .load::<OwnedEventId>(&mut connect())
+        .await
+        .unwrap();
+    stored.sort();
+    assert_eq!(stored, declared);
 }
 
 async fn check_message_pages(

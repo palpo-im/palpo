@@ -342,6 +342,25 @@ pub async fn append_pdu(
         .await
 }
 
+async fn save_predecessors(
+    conn: &mut diesel_async::AsyncPgConnection,
+    pdu: &SnPduEvent,
+) -> AppResult<()> {
+    let edges: Vec<_> = pdu
+        .prev_events
+        .iter()
+        .map(|prev_id| NewDbEventEdge {
+            room_id: pdu.room_id.clone(),
+            event_depth: pdu.depth as i64,
+            event_id: pdu.event_id.clone(),
+            event_sn: pdu.event_sn,
+            prev_id: prev_id.clone(),
+        })
+        .collect();
+    NewDbEventEdge::save_batch_with_conn(conn, &edges).await?;
+    Ok(())
+}
+
 async fn append_pdu_fenced(
     pdu: &SnPduEvent,
     mut pdu_json: CanonicalJsonObject,
@@ -418,8 +437,11 @@ async fn append_pdu_fenced(
         // Only add the incoming event as a forward extremity if it is not already in the DB
         leaves.insert(pdu.event_id.clone());
     }
-    state::set_append_extremities(pdu, leaves.iter().map(Borrow::borrow).collect(), state_lock)
-        .await?;
+    // Gap discovery can traverse history and needs separate query connections.
+    // Local outliers only need a marker, written with the forward set below.
+    if !pdu.is_outlier {
+        state::update_backward_extremities(pdu).await?;
+    }
 
     #[derive(Deserialize, Clone, Debug)]
     struct ExtractEventId {
@@ -627,12 +649,20 @@ async fn append_pdu_fenced(
         json_data: serde_json::to_value(&pdu_json)?,
         format_version: None,
     };
-    // Event JSON is the timeline's visibility gate. Keep it in the same transaction as
-    // promotion so feature branches can add derived visibility indexes here without
-    // exposing a partially published event to another server process.
+    // An idempotent retry can return the published event without appending it
+    // again. Commit the graph with visibility, before notifying any readers.
     connect()
         .transaction::<_, AppError, _>(async |conn| {
             event_data.save_with_conn(conn).await?;
+            state::replace_extremities(
+                conn,
+                &pdu.room_id,
+                leaves.iter().map(Borrow::borrow).collect(),
+                pdu.is_outlier.then_some(&*pdu.event_id),
+                state_lock,
+            )
+            .await?;
+            save_predecessors(conn, pdu).await?;
             crate::event::sticky::publish_live_frame_with_conn(conn, pdu, frame_id).await?;
             if pdu.state_key.is_none() {
                 state::attach_message_frame(conn, &pdu.event_id, frame_id).await?;
@@ -642,18 +672,6 @@ async fn append_pdu_fenced(
         .await?;
 
     crate::watcher::notify_scope(pdu.room_id.as_str());
-    for prev_id in &pdu.prev_events {
-        let new_edge = NewDbEventEdge {
-            room_id: pdu.room_id.clone(),
-            event_depth: pdu.depth as i64,
-            event_id: pdu.event_id.clone(),
-            event_sn: pdu.event_sn,
-            prev_id: prev_id.clone(),
-        };
-        if let Err(e) = new_edge.save().await {
-            error!("failed to save event edge: {}", e);
-        }
-    }
 
     // Update Relationships
     #[derive(Deserialize, Clone, Debug)]
