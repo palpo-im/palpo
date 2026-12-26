@@ -138,6 +138,84 @@ const GUEST: &str = "sliding-lazy-guest";
 
 #[test]
 #[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL"]
+fn database_sliding_sync_delivers_unread_counts_without_timeline() {
+    run_database_test("sliding-unread", unread_counts);
+}
+
+async fn unread_counts() {
+    configure();
+    create_user("writer", OWNER).await;
+    let reader = create_user("reader", WATCHER).await;
+    crate::user::get_push_rules(&reader).await.unwrap();
+    let service = Service::new(crate::routing::root());
+    let created = client_api(
+        &service,
+        OWNER,
+        "createRoom",
+        json!({
+            "room_version": "11", "preset": "public_chat"
+        }),
+    )
+    .await;
+    let room = created["room_id"].as_str().unwrap();
+    client_api(&service, WATCHER, &format!("join/{room}"), json!({})).await;
+    for enabled in [false, true] {
+        let request = json!({
+            "conn_id": format!("counts-{enabled}"),
+            "room_subscriptions": {(room): {"timeline_limit": 0}},
+            "extensions": {"receipts": {"enabled": enabled}}
+        });
+        let poll = async |prev: &Value| {
+            post(
+                &service,
+                WATCHER,
+                format!("{SYNC}?timeout=0&pos={}", pos(prev)),
+                request.clone(),
+            )
+            .await
+        };
+        let mut last = post(
+            &service,
+            WATCHER,
+            format!("{SYNC}?timeout=0"),
+            request.clone(),
+        )
+        .await;
+        for receipt in ["m.read", "m.read.private"] {
+            let mut sent = send(
+                TestClient::put(format!(
+                    "http://localhost/_matrix/client/v3/rooms/{room}/send/m.room.message/{enabled}-{receipt}"
+                ))
+                .add_header("Authorization", format!("Bearer {OWNER}"), true)
+                .json(&json!({"msgtype": "m.text", "body": "hello"})),
+                &service,
+            ).await;
+            let event = sent.take_json::<Value>().await.unwrap();
+            let id = event["event_id"].as_str().unwrap();
+            let unread = poll(&last).await;
+            assert_eq!(unread["rooms"][room]["notification_count"], 1, "{unread}");
+            client_api(
+                &service,
+                WATCHER,
+                &format!("rooms/{room}/receipt/{receipt}/{id}"),
+                json!({}),
+            )
+            .await;
+            let read = poll(&unread).await;
+            assert_eq!(read["rooms"][room]["notification_count"], 0, "{read}");
+            assert_eq!(
+                read["extensions"]["receipts"]["rooms"].get(room).is_some(),
+                enabled,
+                "{read}"
+            );
+            last = poll(&read).await;
+            assert!(last["rooms"].get(room).is_none(), "{last}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL"]
 fn database_sliding_sync_sends_the_targets_of_membership_changes_as_lazy_members() {
     run_database_test("sliding-sync-lazy-members", membership_change_targets);
 }
