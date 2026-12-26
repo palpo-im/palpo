@@ -198,3 +198,35 @@ pub async fn delete(key: &str) -> AppResult<()> {
     operator().delete(key).await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn s3_presigns_media_reads_with_configured_credentials() {
+        let storage = PreparedStorage::prepare(&StorageConfig::S3 {
+            bucket: "test-bucket".into(),
+            region: "us-east-1".into(),
+            endpoint: Some("https://s3.example.invalid".into()),
+            access_key_id: Some("test-access-key".into()),
+            secret_access_key: Some("test-secret-key".into()),
+            prefix: String::new(),
+            path_style: false,
+            redirect: true,
+            presign_expiry: 300,
+        })
+        .unwrap();
+        let request = storage
+            .operator
+            .presign_read(
+                "media/example.org/foo",
+                storage.redirect.unwrap().presign_expiry,
+            )
+            .await
+            .unwrap();
+        let query = request.uri().query().unwrap();
+        assert!(query.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256"));
+        assert!(query.contains("X-Amz-Signature="));
+    }
+}
