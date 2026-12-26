@@ -6,6 +6,61 @@ designated as latest. Before the first stable release or to track main, set
 For production, pin the manifest digest from the release notes. See the
 [image guide](container-images.md) · [中文](container-images.zh-CN.md).
 
+## Media publication and deletion (2026-12-26)
+
+**Drain all old media writers before starting writers that use
+[`2026-12-26-000001_media_fence_markers`](../crates/data/migrations/2026-12-26-000001_media_fence_markers/up.sql).**
+This includes nodes sharing PostgreSQL and object storage even when they
+only serve downloads. A thumbnail cache miss can write an object.
+
+The new deletion path records a marker, releases the per-media lock while
+deleting objects, then reacquires the lock to finish. An older node can
+acquire the lock between those steps and write a thumbnail after the storage
+cleanup pass. It does not check the marker. The new node can then remove
+the thumbnail row and leave the object behind. Applying the schema alone
+does not make mixed writers safe.
+
+1. Pause media traffic, cache fills and administrative cleanup. Drain
+   in-flight operations and stop old writers. If these cannot be isolated,
+   stop the old server processes. Take a consistent backup of the database
+   and media store.
+2. Start one upgraded instance without admitting traffic. Startup applies
+   pending migrations. Confirm that the checks below run successfully before
+   bringing up the remaining upgraded instances.
+3. On the upgraded pool, upload a disposable image, generate a thumbnail,
+   delete the image, and verify that both the original and thumbnail are
+   gone from storage and no deletion marker remains for that MXC. Resume
+   traffic only on upgraded instances.
+
+### Check outstanding work and plan rollback
+
+Run these read-only queries against the upgraded database after draining
+writers. Zero counts are expected immediately after the first migration.
+
+```sql
+SELECT count(*) AS pending_deletions,
+       to_timestamp(min(started_at) / 1000.0) AS oldest_deletion
+FROM media_deletions;
+SELECT count(*) AS thumbnail_claims FROM media_thumbnail_publications;
+SELECT count(*) AS upload_claims,
+       to_timestamp(min(publishing_since) / 1000.0) AS oldest_claim
+FROM media_upload_reservations WHERE publishing_token IS NOT NULL;
+SELECT origin_server, media_id, to_timestamp(started_at / 1000.0) AS started
+FROM media_deletions ORDER BY started_at, origin_server, media_id LIMIT 50;
+```
+
+If storage failed, restore access and retry the outstanding deletions by
+MXC on an upgraded node. A pending deletion deliberately blocks publication.
+For reserved uploads the write timeout is 10 minutes and a claim becomes
+eligible for takeover after 30 minutes. Elapsed time alone does not clear
+the row. Check unresolved claims against the corresponding stored objects.
+
+Before reverting binaries, stop all upgraded writers and reconcile pending
+work with the upgraded code. Do not clear markers by hand or run the down
+migration to discard claims. Keep the additive schema in place. If work
+cannot be reconciled, keep media writes paused and roll forward or restore
+the database and object store together from the same backup.
+
 ## Audit fixes for push delivery and sync state
 
 Local OIDC login now requires an explicitly trusted Matrix client callback in
