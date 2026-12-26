@@ -533,6 +533,79 @@ async fn v4_room_sync() {
 #[cfg(feature = "sync-v4")]
 #[test]
 #[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL"]
+fn database_v4_sync_batches_tag_filters() {
+    run_database_test("v4-tags", v4_tags);
+}
+
+#[cfg(feature = "sync-v4")]
+async fn v4_tags() {
+    configure();
+    let owner = create_user("v4-tags", "v4-tags").await;
+    let other = create_user("v4-tags-other", "v4-tags-other").await;
+    let service = Service::new(crate::routing::root());
+    let path = "http://localhost/_matrix/client/v4/sync";
+    let create = async || {
+        let room = client_api(
+            &service,
+            "v4-tags",
+            "createRoom",
+            json!({"room_version":"11"}),
+        )
+        .await;
+        OwnedRoomId::try_from(room["room_id"].as_str().unwrap()).unwrap()
+    };
+    let first = create().await;
+    let second = create().await;
+    for (user, room) in [(&owner, &first), (&other, &second)] {
+        data::user::set_data(
+            user,
+            Some(room.clone()),
+            "m.tag",
+            json!({"tags":{"m.favourite":{}}}),
+        )
+        .await
+        .unwrap();
+    }
+
+    let list = |filters: Value| json!({"filters":filters,"required_state":{},"timeline_limit":0,"range":[0,0]});
+    let mut body = json!({"conn_id":"tags","lists":{
+        "included":list(json!({"tags":["m.favourite"]})),
+        "excluded":list(json!({"not_tags":["m.favourite"]})),
+        "conflict":list(json!({"tags":["m.favourite"],"not_tags":["m.favourite"]}))
+    }});
+    let spy = crate::test_database::sql_spy::SqlSpy::install().await;
+    let initial = post(&service, "v4-tags", path.into(), body.clone()).await;
+    let queries = spy.snapshot();
+    spy.uninstall().await;
+    assert_eq!(initial["lists"]["included"]["count"], 1, "{initial}");
+    assert_eq!(initial["lists"]["excluded"]["count"], 1, "{initial}");
+    assert_eq!(initial["lists"]["conflict"]["count"], 0, "{initial}");
+    assert_eq!(
+        initial["rooms"][first.as_str()]["lists"],
+        json!(["included"])
+    );
+    assert_eq!(
+        initial["rooms"][second.as_str()]["lists"],
+        json!(["excluded"])
+    );
+    assert_eq!(
+        queries.iter().filter(|sql| sql.contains("m.tag")).count(),
+        1,
+        "all rooms and lists should share one tag read"
+    );
+
+    data::user::delete_room_data(&owner, &first, "m.tag")
+        .await
+        .unwrap();
+    body["pos"] = initial["pos"].clone();
+    let updated = post(&service, "v4-tags", path.into(), body).await;
+    assert_eq!(updated["lists"]["included"]["count"], 0, "{updated}");
+    assert_eq!(updated["lists"]["excluded"]["count"], 2, "{updated}");
+}
+
+#[cfg(feature = "sync-v4")]
+#[test]
+#[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL"]
 fn database_v4_sync_extensions_and_threads() {
     run_database_test("v4-sync-extensions", v4_sync_extensions);
 }

@@ -15,6 +15,7 @@ use uuid::Uuid;
 use crate::core::client::filter::RoomEventFilter;
 use crate::core::client::sync_events::v4::{self, request, response};
 use crate::core::events::receipt::combine_receipt_event_contents;
+use crate::core::events::tag::TagEventContent;
 use crate::core::events::{AnyRawAccountDataEvent, StateEventType, TimelineEventType};
 use crate::core::serde::RawJson;
 use crate::core::{
@@ -233,6 +234,8 @@ struct MemberRoom {
     event_sn: i64,
     #[diesel(sql_type=Nullable<Json>)]
     state_data: Option<serde_json::Value>,
+    #[diesel(sql_type=Nullable<Json>)]
+    tag_data: Option<serde_json::Value>,
     #[diesel(sql_type=Bool)]
     joined_before: bool,
     #[diesel(sql_type=Bool)]
@@ -243,18 +246,22 @@ struct MemberRoom {
     activity: Option<i64>,
 }
 
-async fn inventory(user: &UserId, until: i64) -> AppResult<Vec<MemberRoom>> {
+async fn inventory(user: &UserId, until: i64, with_tags: bool) -> AppResult<Vec<MemberRoom>> {
+    // user_datas is unique on (user_id, room_id, data_type) for non-null rooms.
+    // Keep tombstones out of the join without dropping the room from the list.
     Ok(diesel::sql_query("WITH latest AS (
       SELECT DISTINCT ON (room_id) * FROM room_users WHERE user_id=$1 ORDER BY room_id,id DESC
-    ) SELECT m.room_id,m.event_id,m.membership,m.event_sn,m.state_data,
+    ) SELECT m.room_id,m.event_id,m.membership,m.event_sn,m.state_data,t.json_data AS tag_data,
       EXISTS (SELECT 1 FROM room_users i WHERE i.user_id=$1 AND i.room_id=m.room_id AND i.membership IN ('invite','knock')) AS invited_before,
       EXISTS (SELECT 1 FROM room_users j WHERE j.user_id=$1 AND j.room_id=m.room_id AND j.membership='join') AS joined_before,
       m.sender_id <> $1 AS removed, p.live_published_frame_id AS frame_id, p.live_published_sn AS activity
-      FROM latest m LEFT JOIN event_points membership_event ON membership_event.event_id=m.event_id AND membership_event.room_id=m.room_id LEFT JOIN LATERAL (SELECT live_published_frame_id,live_published_sn FROM event_points
+      FROM latest m
+      LEFT JOIN user_datas t ON $3 AND t.user_id=$1 AND t.room_id=m.room_id AND t.data_type='m.tag' AND NOT t.is_deleted
+      LEFT JOIN event_points membership_event ON membership_event.event_id=m.event_id AND membership_event.room_id=m.room_id LEFT JOIN LATERAL (SELECT live_published_frame_id,live_published_sn FROM event_points
         WHERE room_id=m.room_id AND live_published_sn < $2 AND (m.membership='join' OR event_id=m.event_id)
         ORDER BY live_published_sn DESC LIMIT 1) p ON TRUE
       WHERE NOT m.forgotten AND (membership_event.live_published_sn IS NULL OR membership_event.live_published_sn < $2) ORDER BY COALESCE(p.live_published_sn,m.event_sn) DESC,m.room_id")
-        .bind::<Text,_>(user).bind::<BigInt,_>(until).load(&mut data::db()).await?)
+        .bind::<Text,_>(user).bind::<BigInt,_>(until).bind::<Bool,_>(with_tags).load(&mut data::db()).await?)
 }
 
 #[derive(Default)]
@@ -285,12 +292,13 @@ impl<'a> Selection<'a> {
     }
 }
 
-async fn passes(
+async fn passes<'a>(
     f: &request::ListFilters,
-    m: &MemberRoom,
+    m: &'a MemberRoom,
     dm: bool,
     user: &UserId,
     stripped: &[crate::core::serde::RawJson<crate::core::events::AnyStrippedStateEvent>],
+    tag_cache: &mut BTreeMap<&'a RoomId, TagEventContent>,
 ) -> AppResult<bool> {
     let mode = |f: request::FilterMode, v| Option::<bool>::from(f).is_none_or(|want| want == v);
     if !mode(f.is_dm, dm) || !mode(f.is_invited, m.membership == "invite") {
@@ -356,11 +364,14 @@ async fn passes(
         }
     }
     if !f.tags.is_empty() || !f.not_tags.is_empty() {
-        let tags = data::user::get_room_data::<crate::core::events::tag::TagEventContent>(
-            user, &m.room_id, "m.tag",
-        )
-        .await?;
-        let has = |t: &_| tags.as_ref().is_some_and(|tags| tags.tags.contains_key(t));
+        // Decode only after the other filters pass, once across all lists.
+        if let Some(value) = &m.tag_data
+            && let std::collections::btree_map::Entry::Vacant(slot) = tag_cache.entry(&m.room_id)
+        {
+            slot.insert(serde::Deserialize::deserialize(value)?);
+        }
+        let tags = tag_cache.get::<RoomId>(&m.room_id);
+        let has = |t: &_| tags.is_some_and(|tags| tags.tags.contains_key(t));
         if f.not_tags.iter().any(has) || (!f.tags.is_empty() && !f.tags.iter().any(has)) {
             return Ok(false);
         }
@@ -393,7 +404,12 @@ async fn compute(
         .flatten()
         .filter_map(|v| v.as_str())
         .collect();
-    let rooms = inventory(user, until).await?;
+    let with_tags = body
+        .lists
+        .values()
+        .any(|list| !list.filters.tags.is_empty() || !list.filters.not_tags.is_empty());
+    let rooms = inventory(user, until, with_tags).await?;
+    let mut tag_cache = BTreeMap::new();
     let retained: BTreeSet<_> = rooms.iter().map(|m| &m.room_id).collect();
     next.rooms.retain(|id, _| retained.contains(id));
     next.account_data_rooms_until
@@ -429,6 +445,7 @@ async fn compute(
                 dm.contains(m.room_id.as_str()),
                 user,
                 &stripped,
+                &mut tag_cache,
             )
             .await?
             {
