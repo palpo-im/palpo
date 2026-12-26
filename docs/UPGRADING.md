@@ -49,8 +49,19 @@ SELECT origin_server, media_id, to_timestamp(started_at / 1000.0) AS started
 FROM media_deletions ORDER BY started_at, origin_server, media_id LIMIT 50;
 ```
 
-If storage failed, restore access and retry the outstanding deletions by
-MXC on an upgraded node. A pending deletion deliberately blocks publication.
+The [recovery migration](../crates/data/migrations/2026-12-26-000002_media_deletion_recovery/up.sql)
+adds retry leases to existing markers. Drain writers before upgrading. Each
+server checks at startup and one minute after each pass, claiming up to 16
+deletions one at a time. Markers become eligible after 30 minutes. A storage
+pass times out after 10 minutes. Failed or interrupted retries become eligible
+again 30 minutes after the claim. A pending deletion blocks publication.
+
+If storage failed, restore access. Check `palpo_media_deletions_pending` and
+`palpo_media_deletion_oldest_age_ms` in the cached metrics sample. The age is
+absent when there are no pending deletions. Automatic retries preserve the
+original start time. An administrator can also retry by MXC after a failure.
+While a worker holds a live lease, wait for it to finish before retrying.
+
 For reserved uploads the write timeout is 10 minutes and a claim becomes
 eligible for takeover after 30 minutes. Elapsed time alone does not clear
 the row. Check unresolved claims against the corresponding stored objects.

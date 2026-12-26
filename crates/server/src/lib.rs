@@ -808,6 +808,7 @@ impl MatrixServer {
         }
 
         sending_guard.start();
+        crate::media::start_deletion_recovery();
         {
             let clamped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let ticks = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
