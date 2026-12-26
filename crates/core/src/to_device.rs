@@ -44,6 +44,14 @@ impl TryFrom<&str> for DeviceIdOrAllDevices {
     type Error = &'static str;
 
     fn try_from(device_id_or_all_devices: &str) -> Result<Self, Self::Error> {
+        device_id_or_all_devices.parse()
+    }
+}
+
+impl std::str::FromStr for DeviceIdOrAllDevices {
+    type Err = &'static str;
+
+    fn from_str(device_id_or_all_devices: &str) -> Result<Self, Self::Err> {
         if device_id_or_all_devices.is_empty() {
             Err("Device identifier cannot be empty")
         } else if "*" == device_id_or_all_devices {
@@ -138,3 +146,24 @@ pub struct SendEventToDeviceReqBody {
 /// Represented as a map of `{ user-ids => { device-ids => message-content } }`.
 pub type Messages =
     BTreeMap<OwnedUserId, BTreeMap<DeviceIdOrAllDevices, RawJson<AnyToDeviceEventContent>>>;
+
+#[cfg(test)]
+mod tests {
+    use super::DeviceIdOrAllDevices;
+
+    #[test]
+    fn parse_device_target_preserves_existing_conversions() {
+        use DeviceIdOrAllDevices::{AllDevices, DeviceId};
+
+        for (input, expected) in [
+            ("*", Ok(AllDevices)),
+            ("MYDEVICE", Ok(DeviceId("MYDEVICE".into()))),
+            ("", Err("Device identifier cannot be empty")),
+        ] {
+            assert_eq!(input.parse::<DeviceIdOrAllDevices>(), expected);
+            assert_eq!(DeviceIdOrAllDevices::try_from(input), expected);
+            let decoded = serde_json::from_value::<DeviceIdOrAllDevices>(serde_json::json!(input));
+            assert_eq!(decoded.ok(), expected.ok());
+        }
+    }
+}
