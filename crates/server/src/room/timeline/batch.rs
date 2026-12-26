@@ -91,6 +91,32 @@ pub(super) async fn load_one(event_id: &EventId) -> AppResult<SnPduEvent> {
     row.into_pdu().await
 }
 
+/// Resolve a possibly incomplete set of predecessors or auth events. Apply
+/// the room boundary in SQL before decoding or running retention checks.
+pub(super) async fn load_room_chunk(
+    room_id: &RoomId,
+    ids: &[OwnedEventId],
+) -> AppResult<Vec<SnPduEvent>> {
+    debug_assert!(ids.len() <= CHUNK_SIZE);
+    let rows = events::table
+        .inner_join(event_datas::table.on(event_datas::event_id.eq(events::id)))
+        .left_join(rooms::table.on(rooms::id.eq(event_datas::room_id)))
+        .filter(events::room_id.eq(room_id))
+        .filter(event_datas::room_id.eq(room_id))
+        .filter(events::id.eq_any(ids))
+        .select(StoredPdu::as_select())
+        .load::<StoredPdu>(&mut data::connect())
+        .await?;
+    let mut found = Vec::with_capacity(rows.len());
+    for row in rows {
+        // A malformed or unavailable body stays in the caller's missing set.
+        if let Ok(pdu) = row.into_pdu().await {
+            found.push(pdu);
+        }
+    }
+    Ok(found)
+}
+
 pub(super) struct PduBatch(HashMap<OwnedEventId, StoredPdu>);
 
 impl PduBatch {
