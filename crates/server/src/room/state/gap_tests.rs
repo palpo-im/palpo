@@ -5,7 +5,7 @@ use salvo::test::{RequestBuilder, ResponseExt, TestClient};
 use serde_json::{Value, json};
 
 use crate::core::{OwnedDeviceId, OwnedRoomId, RoomId, RoomVersionId, UnixMillis, UserId};
-use crate::data::schema::{event_backward_extremities, events, timeline_gaps};
+use crate::data::schema::{event_backward_extremities, event_edges, events, timeline_gaps};
 use crate::data::{self};
 use crate::event::SnPduEvent;
 use crate::room::{self, timeline};
@@ -200,6 +200,26 @@ async fn recovery() {
     )
     .await
     .unwrap();
+    // The outlier must remain eligible for promotion if storing its edge fails.
+    assert_eq!(backfill.prev_events.len(), 1);
+    let edges = || event_edges::table.filter(event_edges::event_id.eq(&old.event_id));
+    diesel::delete(edges())
+        .execute(&mut data::db())
+        .await
+        .unwrap();
+    diesel::sql_query(
+        "ALTER TABLE event_edges ADD CONSTRAINT fail_backfill CHECK (false) NOT VALID",
+    )
+    .execute(&mut data::db())
+    .await
+    .unwrap();
+    let failed = timeline::append_backfilled_pdu(&backfill, json.clone()).await;
+    diesel::sql_query("ALTER TABLE event_edges DROP CONSTRAINT fail_backfill")
+        .execute(&mut data::db())
+        .await
+        .unwrap();
+    assert!(failed.is_err());
+    assert!(timeline::get_pdu(&old.event_id).await.unwrap().is_outlier);
     let (one, two, three) = tokio::join!(
         timeline::append_backfilled_pdu(&backfill, json.clone()),
         timeline::append_backfilled_pdu(&backfill, json.clone()),
@@ -209,6 +229,14 @@ async fn recovery() {
         result.unwrap();
     }
     assert!(!timeline::get_pdu(&old.event_id).await.unwrap().is_outlier);
+    assert_eq!(
+        edges()
+            .select(event_edges::prev_id)
+            .load::<crate::core::OwnedEventId>(&mut data::db())
+            .await
+            .unwrap(),
+        backfill.prev_events
+    );
     super::update_backward_extremities(&latest).await.unwrap();
     assert_eq!(gap_count(&latest).await, 0);
     assert_eq!(
