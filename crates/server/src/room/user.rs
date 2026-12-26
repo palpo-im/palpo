@@ -625,6 +625,41 @@ pub async fn current_membership(
     )
 }
 
+/// Match current_membership's latest row by ID, including stripped invite/knock
+/// state. Rooms without a membership row are absent from the result.
+pub(crate) async fn current_memberships(
+    user_id: &UserId,
+    rooms: &[&RoomId],
+) -> AppResult<HashMap<OwnedRoomId, CurrentMembership>> {
+    let mut memberships = HashMap::with_capacity(rooms.len());
+    for chunk in rooms.chunks(512) {
+        let rows = room_users::table
+            .filter(room_users::user_id.eq(user_id))
+            .filter(room_users::room_id.eq_any(chunk))
+            .distinct_on(room_users::room_id)
+            .order_by((room_users::room_id, room_users::id.desc()))
+            .select((
+                room_users::room_id,
+                room_users::membership,
+                room_users::event_sn,
+                room_users::state_data,
+            ))
+            .load::<(OwnedRoomId, String, Seqnum, Option<JsonValue>)>(&mut crate::data::db())
+            .await?;
+        for (room, membership, event_sn, stripped_state) in rows {
+            memberships.insert(
+                room,
+                CurrentMembership {
+                    membership: membership.into(),
+                    event_sn,
+                    stripped_state,
+                },
+            );
+        }
+    }
+    Ok(memberships)
+}
+
 /// Returns an iterator over all rooms a user left.
 #[tracing::instrument]
 pub async fn left_rooms(
