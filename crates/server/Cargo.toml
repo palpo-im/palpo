@@ -77,6 +77,7 @@ indexmap = { workspace = true }
 opendal = { workspace = true, features = [
     "http-transport-reqwest",
     "layers-logging",
+    "reqsign-rustcrypto",
     "services-fs",
     "services-s3",
 ] }
