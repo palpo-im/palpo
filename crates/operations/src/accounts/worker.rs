@@ -609,13 +609,20 @@ async fn run(app: &App, c: &Configuration) -> Result<()> {
         decide(app, c, room_id, event).await?;
     }
     app.store.lock().await.transaction(|s| {
+        // Persist progress with the cursor. Readiness still requires a
+        // successful pass in the current process, using the monotonic clock.
+        let now = now_ms();
+        let access = &mut s["accountAccess"];
         if let Some(end) = batch["end"]
             .as_str()
             .filter(|s| !s.is_empty() && s.len() <= 4096)
+            && access["cursor"].as_str() != Some(end)
         {
-            s["accountAccess"]["cursor"] = json!(end);
+            access["cursor"] = json!(end);
+            access["lastCursorChangeAtMs"] = json!(now);
         }
-        s["accountAccess"]["lastError"] = Value::Null;
+        access["lastSuccessfulPassAtMs"] = json!(now);
+        access["lastError"] = Value::Null;
         Ok(())
     })
 }

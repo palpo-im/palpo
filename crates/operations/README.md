@@ -83,6 +83,18 @@ Only these services remain:
 - `palpo.session.open`, `palpo.session.disconnect`
 - `palpo.accounts.list`, `palpo.accounts.open`
 
+With approvals enabled, each administrator-only `palpo.accounts.list` page
+includes a `worker` summary of the entire working set. `activeRequests` counts
+occupied slots, including `awaitingDecision` requests. `pendingResults` counts
+completed decisions awaiting notification separately. `oldestActiveAgeMs`
+uses the earliest known active submission time and is null if none is known.
+
+`lastSuccessfulPassAtMs` and `lastCursorChangeAtMs` are Unix milliseconds,
+null until observed. Idle polls can complete without changing the history
+cursor. A failed pass preserves both timestamps. They survive a restart,
+while readiness requires a fresh successful pass. The cursor itself stays
+private and the public account endpoints omit this summary.
+
 Account lists are ordered by request ID. Pass `{}` for the first 200 entries,
 then `{"after":"<next>"}` using the previous response's `next` field until the
 response omits it. Start a new scan to include newly added IDs before the cursor.

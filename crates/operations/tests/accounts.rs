@@ -637,6 +637,10 @@ async fn history_is_paginated_and_only_active_requests_count_against_capacity() 
     let session = f.session("admin-secret", vec!["palpo.accounts.list"]).await;
     let (_, first) = f.call(&session, "palpo.accounts.list", json!({})).await;
     assert_eq!(first["requests"].as_array().unwrap().len(), 200);
+    // The first two pages contain only archived receipts.
+    assert_eq!(first["worker"]["activeRequests"], 200);
+    assert_eq!(first["worker"]["awaitingDecision"], 199);
+    assert_eq!(first["worker"]["pendingResults"], 0);
     assert_eq!(first["next"], format!("{:032x}", 199));
     let (_, second) = f
         .call(
@@ -646,6 +650,86 @@ async fn history_is_paginated_and_only_active_requests_count_against_capacity() 
         )
         .await;
     assert_eq!(second["requests"][0]["id"], format!("{:032x}", 200));
+    assert_eq!(second["worker"]["activeRequests"], 200);
+}
+
+#[tokio::test]
+async fn worker_progress_distinguishes_idle_history_outages_and_pending_results() {
+    let mut f = Fixture::prepared().await;
+    let session = f.session("admin-secret", vec!["palpo.accounts.list"]).await;
+    let (_, empty) = f.call(&session, "palpo.accounts.list", json!({})).await;
+    assert!(empty["worker"]["lastSuccessfulPassAtMs"].is_u64());
+    assert!(empty["worker"]["oldestActiveAgeMs"].is_null());
+    let row = f.pending("alice").await;
+    f.app
+        .store
+        .lock()
+        .await
+        .transaction(|s| {
+            let access = &mut s["accountAccess"];
+            access["lastCursorChangeAtMs"] = json!(1);
+            access["lastSuccessfulPassAtMs"] = json!(1);
+            access["requests"][row["id"].as_str().unwrap()]["createdAt"] = json!(1);
+            Ok(())
+        })
+        .unwrap();
+    accounts::tick(&f.app).await.unwrap();
+    let (_, idle) = f.call(&session, "palpo.accounts.list", json!({})).await;
+    let worker = &idle["worker"];
+    assert_eq!(worker["activeRequests"], 1);
+    assert_eq!(worker["awaitingDecision"], 1);
+    assert!(worker["oldestActiveAgeMs"].as_u64().unwrap() > 0);
+    assert_eq!(worker["lastCursorChangeAtMs"], 1);
+    assert!(worker["lastSuccessfulPassAtMs"].as_u64().unwrap() > 1);
+    assert!(worker.get("cursor").is_none());
+    f.server.lock().unwrap().state(
+        "m.room.member",
+        "@intruder:example.test",
+        json!({"membership":"join"}),
+    );
+    assert!(accounts::tick(&f.app).await.is_err());
+    f.restart().await;
+    let session = f.session("admin-secret", vec!["palpo.accounts.list"]).await;
+    let (_, failed) = f.call(&session, "palpo.accounts.list", json!({})).await;
+    assert_eq!(failed["ready"], false);
+    assert_eq!(
+        failed["worker"]["lastSuccessfulPassAtMs"],
+        worker["lastSuccessfulPassAtMs"]
+    );
+    assert_eq!(failed["worker"]["lastCursorChangeAtMs"], 1);
+    f.server.lock().unwrap().state(
+        "m.room.member",
+        "@intruder:example.test",
+        json!({"membership":"leave"}),
+    );
+    f.server
+        .lock()
+        .unwrap()
+        .event(f.decision(&row, "deny"), "@admin:example.test");
+    accounts::tick(&f.app).await.unwrap();
+    let (_, recovered) = f.call(&session, "palpo.accounts.list", json!({})).await;
+    assert_eq!(recovered["ready"], true);
+    assert_eq!(recovered["worker"]["activeRequests"], 0);
+    assert_eq!(recovered["worker"]["pendingResults"], 1);
+    assert!(recovered["worker"]["oldestActiveAgeMs"].is_null());
+    assert!(
+        recovered["worker"]["lastCursorChangeAtMs"]
+            .as_u64()
+            .unwrap()
+            > 1
+    );
+    accounts::tick(&f.app).await.unwrap();
+    let (_, drained) = f.call(&session, "palpo.accounts.list", json!({})).await;
+    assert_eq!(drained["worker"]["pendingResults"], 0);
+    let public: Value = TestClient::get("https://operations.test/api/account-access")
+        .add_header("host", "operations.test", true)
+        .send(&f.service)
+        .await
+        .take_json()
+        .await
+        .unwrap();
+    assert_eq!(public["ready"], true);
+    assert!(public.get("worker").is_none());
 }
 
 #[tokio::test]
