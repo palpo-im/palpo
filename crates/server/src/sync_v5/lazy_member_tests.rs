@@ -872,3 +872,84 @@ async fn v4_sync_extensions() {
         "{third}"
     );
 }
+
+#[cfg(feature = "sync-v4")]
+#[test]
+#[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL"]
+fn database_v4_sync_reuses_joined_space_children_across_lists() {
+    run_database_test("v4-spaces", v4_spaces);
+}
+
+#[cfg(feature = "sync-v4")]
+async fn v4_spaces() {
+    configure();
+    let token = "v4-spaces";
+    create_user(token, token).await;
+    let service = Service::new(crate::routing::root());
+    let create = async |content: Value| {
+        client_api(
+            &service,
+            token,
+            "createRoom",
+            json!({
+                "room_version":"11", "creation_content":content
+            }),
+        )
+        .await["room_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let first = create(json!({})).await;
+    let second = create(json!({})).await;
+    let space = create(json!({"type":"m.space"})).await;
+    let link = async |child: &str, content: Value| {
+        let response = send(
+            TestClient::put(format!(
+                "http://localhost/_matrix/client/v3/rooms/{space}/state/m.space.child/{child}"
+            ))
+            .add_header("Authorization", format!("Bearer {token}"), true)
+            .json(&content),
+            &service,
+        )
+        .await;
+        assert_eq!(response.status_code, Some(StatusCode::OK));
+    };
+    for child in [&first, &second] {
+        link(child, json!({"via":[crate::config::server_name()]})).await;
+    }
+    let path = "http://localhost/_matrix/client/v4/sync";
+    let mut body = json!({"conn_id":"spaces","lists":{}});
+    for i in 0..10 {
+        body["lists"][format!("window{i}")] = json!({
+            "filters":{"spaces":[space,space]}, "required_state":{}, "timeline_limit":0, "range":[0,0]
+        });
+    }
+    let spy = crate::test_database::sql_spy::SqlSpy::install().await;
+    let initial = post(&service, token, path.into(), body.clone()).await;
+    let queries = spy.snapshot();
+    spy.uninstall().await;
+    assert_eq!(
+        queries
+            .iter()
+            .filter(|q| q.contains("space_memberships"))
+            .count(),
+        1
+    );
+    assert_eq!(initial["lists"]["window0"]["count"], 2, "{initial}");
+    assert_eq!(
+        initial["rooms"][&second]["lists"].as_array().unwrap().len(),
+        10
+    );
+    assert!(initial["rooms"].get(&first).is_none());
+
+    link(&second, json!({})).await;
+    body["pos"] = initial["pos"].clone();
+    let updated = post(&service, token, path.into(), body.clone()).await;
+    assert_eq!(updated["lists"]["window0"]["count"], 1, "{updated}");
+    assert_eq!(updated["rooms"][&first]["initial"], true, "{updated}");
+    client_api(&service, token, &format!("rooms/{space}/leave"), json!({})).await;
+    body["pos"] = updated["pos"].clone();
+    let left = post(&service, token, path.into(), body).await;
+    assert_eq!(left["lists"]["window0"]["count"], 0, "{left}");
+}
