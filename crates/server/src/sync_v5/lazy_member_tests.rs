@@ -196,6 +196,10 @@ async fn unread_counts() {
             let id = event["event_id"].as_str().unwrap();
             let unread = poll(&last).await;
             assert_eq!(unread["rooms"][room]["notification_count"], 1, "{unread}");
+            // Settle the subscription past the message. Only the read cursor
+            // should make the next response include this room.
+            data::next_sn().await.unwrap();
+            let settled = poll(&unread).await;
             client_api(
                 &service,
                 READER,
@@ -203,7 +207,7 @@ async fn unread_counts() {
                 json!({}),
             )
             .await;
-            let read = poll(&unread).await;
+            let read = poll(&settled).await;
             assert_eq!(read["rooms"][room]["notification_count"], 0, "{read}");
             assert_eq!(
                 read["extensions"]["receipts"]["rooms"].get(room).is_some(),
