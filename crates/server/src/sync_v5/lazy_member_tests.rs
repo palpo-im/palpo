@@ -96,6 +96,99 @@ async fn client_api(service: &Service, token: &str, path: &str, body: Value) -> 
     .await
 }
 
+#[test]
+#[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL"]
+fn database_sliding_sync_batches_selected_memberships() {
+    run_database_test("sliding-memberships", selected_memberships);
+}
+
+async fn selected_memberships() {
+    configure();
+    create_user("owner", OWNER).await;
+    let service = Service::new(crate::routing::root());
+    let mut rooms = Vec::new();
+    for name in ["subscribed", "active", "idle", "also idle"] {
+        let created = client_api(
+            &service,
+            OWNER,
+            "createRoom",
+            json!({
+                "room_version": "11", "name": name,
+            }),
+        )
+        .await;
+        rooms.push(created["room_id"].as_str().unwrap().to_owned());
+    }
+    let mut request = json!({
+        "conn_id": "batch-members",
+        "lists": {"all": {"ranges": [[0, 9]], "timeline_limit": 1, "required_state": []}}
+    });
+    let start = post(
+        &service,
+        OWNER,
+        format!("{SYNC}?timeout=0"),
+        request.clone(),
+    )
+    .await;
+    assert_eq!(start["rooms"].as_object().unwrap().len(), rooms.len());
+    let settled = post(
+        &service,
+        OWNER,
+        format!("{SYNC}?timeout=0&pos={}", pos(&start)),
+        request.clone(),
+    )
+    .await;
+    let sent = send(
+        TestClient::put(format!(
+            "http://localhost/_matrix/client/v3/rooms/{}/send/m.room.message/batch",
+            rooms[1]
+        ))
+        .add_header("Authorization", format!("Bearer {OWNER}"), true)
+        .json(&json!({"msgtype": "m.text", "body": "active"})),
+        &service,
+    )
+    .await;
+    assert_eq!(sent.status_code, Some(StatusCode::OK));
+    request["room_subscriptions"] = json!({(&rooms[0]): {
+        "timeline_limit": 0, "required_state": [["m.room.name", ""]]
+    }});
+    let spy = crate::test_database::sql_spy::SqlSpy::install().await;
+    let next = post(
+        &service,
+        OWNER,
+        format!("{SYNC}?timeout=0&pos={}", pos(&settled)),
+        request,
+    )
+    .await;
+    let queries = spy.snapshot();
+    spy.uninstall().await;
+    let lookups: Vec<_> = queries
+        .iter()
+        .filter(|sql| {
+            sql.contains("room_users")
+                && sql.contains("state_data")
+                && sql.contains("ORDER BY")
+                && sql.contains("\"room_users\".\"id\" DESC")
+        })
+        .collect();
+    assert_eq!(
+        lookups.len(),
+        2,
+        "one subscription batch and one room batch: {lookups:?}"
+    );
+    assert_eq!(
+        next["rooms"][&rooms[0]]["required_state"][0]["content"]["name"], "subscribed",
+        "{next}"
+    );
+    assert_eq!(
+        next["rooms"][&rooms[1]]["timeline"][0]["content"]["body"], "active",
+        "{next}"
+    );
+    for room in &rooms[2..] {
+        assert!(next["rooms"].get(room).is_none(), "{next}");
+    }
+}
+
 /// One request of a client's connection for the room's timeline, with lazy members.
 async fn sync(service: &Service, token: &str, pos: Option<&str>) -> Value {
     let url = match pos {

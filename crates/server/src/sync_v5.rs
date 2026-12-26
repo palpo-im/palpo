@@ -1942,8 +1942,14 @@ async fn fetch_subscriptions(
     known_rooms: &KnownRooms,
 ) -> AppResult<BTreeSet<OwnedRoomId>> {
     let mut known_subscription_rooms = BTreeSet::new();
+    let ids: Vec<&RoomId> = req_body
+        .room_subscriptions
+        .keys()
+        .map(AsRef::as_ref)
+        .collect();
+    let memberships = room::user::current_memberships(sender_id, &ids).await?;
     for (room_id, room) in &req_body.room_subscriptions {
-        match room::user::current_membership(sender_id, room_id).await? {
+        match memberships.get(room_id) {
             // A user subscribes to a room they have a part in: a room's ID alone opens
             // nothing of the room.
             None => continue,
@@ -2161,6 +2167,9 @@ async fn process_rooms(
         }
     }
 
+    // Refresh after selection: list and subscription membership can change
+    // while the request is being assembled.
+    let mut memberships = room::user::current_memberships(sender_id, &all_todo_ids).await?;
     for (
         room_id,
         TodoRoom {
@@ -2180,7 +2189,7 @@ async fn process_rooms(
             membership,
             event_sn: membership_sn,
             stripped_state,
-        }) = room::user::current_membership(sender_id, room_id).await?
+        }) = memberships.remove(room_id)
         else {
             // The user has no part in the room.
             continue;
