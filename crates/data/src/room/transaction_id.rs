@@ -107,6 +107,30 @@ pub async fn get_scoped_event_id(
         .map_err(Into::into)
 }
 
+/// Only trust server-side transaction provenance matching this sender and transaction.
+pub fn transaction_device(
+    metadata: Option<&serde_json::Value>,
+    user_id: &UserId,
+    txn_id: &TransactionId,
+) -> Option<OwnedDeviceId> {
+    if let Some(metadata) = metadata
+        && metadata
+            .get("transaction_user")
+            .and_then(serde_json::Value::as_str)
+            == Some(user_id.as_str())
+        && metadata
+            .get("transaction_id")
+            .and_then(serde_json::Value::as_str)
+            == Some(txn_id.as_str())
+        && let Some(device) = metadata
+            .get("transaction_device")
+            .and_then(serde_json::Value::as_str)
+    {
+        return Some(device.into());
+    }
+    None
+}
+
 /// Recover the originating device using the complete, locally recorded event identity.
 pub async fn get_event_device(
     txn_id: &TransactionId,
@@ -124,20 +148,8 @@ pub async fn get_event_device(
         .await
         .optional()?
         .flatten();
-    if let Some(metadata) = metadata
-        && metadata
-            .get("transaction_user")
-            .and_then(serde_json::Value::as_str)
-            == Some(user_id.as_str())
-        && metadata
-            .get("transaction_id")
-            .and_then(serde_json::Value::as_str)
-            == Some(txn_id.as_str())
-        && let Some(device) = metadata
-            .get("transaction_device")
-            .and_then(serde_json::Value::as_str)
-    {
-        return Ok(Some(device.into()));
+    if let Some(device) = transaction_device(metadata.as_ref(), user_id, txn_id) {
+        return Ok(Some(device));
     }
     // Existing events predate the provenance field.
     event_idempotents::table

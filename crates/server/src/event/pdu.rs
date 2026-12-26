@@ -199,8 +199,98 @@ async fn joined_at_event(
     Ok(joined)
 }
 
+/// One viewer, one room and one bounded timeline chunk. A join is reusable
+/// only for the exact immutable frame that established it. Never cache an
+/// event's visibility decision (sticky, rejection and expiry are per-event).
+pub(crate) struct TimelineViewer<'a> {
+    user: &'a UserId,
+    room: &'a RoomId,
+    frames: std::collections::HashMap<OwnedEventId, (Seqnum, Option<i64>, Option<i64>)>,
+    joined: Option<i64>,
+    membership: Option<(i64, MembershipState)>,
+}
+
+impl<'a> TimelineViewer<'a> {
+    pub(crate) async fn load(user: &'a UserId, room: &'a RoomId, ids: Vec<&EventId>) -> Self {
+        // Optional prefetch. A failed batch must leave the original per-event
+        // error handling intact, including publication-window failures.
+        let rows = event_points::table
+            .filter(event_points::room_id.eq(room))
+            .filter(event_points::event_id.eq_any(ids))
+            .select((
+                event_points::event_id,
+                event_points::event_sn,
+                event_points::before_frame_id,
+                event_points::frame_id,
+            ))
+            .load::<(OwnedEventId, Seqnum, Option<i64>, Option<i64>)>(&mut crate::data::db())
+            .await
+            .unwrap_or_default();
+        Self {
+            user,
+            room,
+            joined: None,
+            membership: None,
+            frames: rows
+                .into_iter()
+                .map(|(id, sn, before, after)| (id, (sn, before, after)))
+                .collect(),
+        }
+    }
+
+    pub(crate) fn user(&self) -> &UserId {
+        self.user
+    }
+
+    fn frames_for(&self, pdu: &SnPduEvent) -> Option<(Option<i64>, Option<i64>)> {
+        if pdu.state_key.is_some() || pdu.room_id != self.room {
+            return None;
+        }
+        let &(sn, before, after) = self.frames.get(&pdu.event_id)?;
+        (sn == pdu.event_sn).then_some((before, after))
+    }
+
+    pub(crate) async fn allows(&mut self, pdu: &SnPduEvent) -> AppResult<bool> {
+        pdu.fanout_visibility(&[])
+            .allows_inner(self.user, Some(self))
+            .await
+    }
+
+    pub(crate) async fn add_membership(&mut self, pdu: &mut SnPduEvent) -> AppResult<()> {
+        let Some((_, Some(frame))) = self.frames_for(pdu) else {
+            return pdu.add_unsigned_membership(self.user).await;
+        };
+        let membership = if self.joined == Some(frame) {
+            MembershipState::Join
+        } else if let Some((id, value)) = &self.membership
+            && *id == frame
+        {
+            value.clone()
+        } else {
+            let Ok(value) = state::user_membership(frame, self.user).await else {
+                return pdu.add_unsigned_membership(self.user).await;
+            };
+            self.membership = Some((frame, value.clone()));
+            value
+        };
+        pdu.unsigned.insert(
+            "membership".to_owned(),
+            to_raw_value(&membership.to_string())?,
+        );
+        Ok(())
+    }
+}
+
 impl FanoutVisibility<'_> {
     pub(crate) async fn allows(&self, user_id: &UserId) -> AppResult<bool> {
+        self.allows_inner(user_id, None).await
+    }
+
+    async fn allows_inner(
+        &self,
+        user_id: &UserId,
+        viewer: Option<&mut TimelineViewer<'_>>,
+    ) -> AppResult<bool> {
         #[cfg(feature = "unstable-msc1763")]
         if crate::retention::is_expired(
             &self.event.event_id,
@@ -231,6 +321,12 @@ impl FanoutVisibility<'_> {
             return Ok(true);
         }
 
+        if let Some(viewer) = viewer.as_ref()
+            && let Some((Some(before), _)) = viewer.frames_for(self.event)
+            && viewer.joined == Some(before)
+        {
+            return Ok(true);
+        }
         let visibility = self
             .cache
             .get_or_try_init(|| self.event.visibility())
@@ -282,6 +378,13 @@ impl FanoutVisibility<'_> {
         // visibility rule. Avoid the considerably more expensive ancestry lookup on
         // this overwhelmingly common path.
         if membership.as_ref() == Some(&MembershipState::Join) {
+            if let Some(viewer) = viewer
+                && viewer
+                    .frames_for(self.event)
+                    .is_some_and(|(before, _)| before == Some(frame_id))
+            {
+                viewer.joined = Some(frame_id);
+            }
             return Ok(true);
         }
         let joined_after = uses_shared_visibility
@@ -870,13 +973,14 @@ impl PduEvent {
         } else {
             None
         };
-        self.load_client_metadata_with_room_version(room_version)
+        self.load_client_metadata_with_room_version(room_version, None)
             .await
     }
 
     pub(crate) async fn load_client_metadata_with_room_version(
         &mut self,
         room_version: Option<RoomVersionId>,
+        metadata: Option<&JsonValue>,
     ) -> AppResult<()> {
         self.redaction_room_version = if self.event_ty == TimelineEventType::RoomRedaction {
             room_version
@@ -887,13 +991,18 @@ impl PduEvent {
         if let Some(txn_id) = self.unsigned.get("transaction_id")
             && let Ok(txn_id) = serde_json::from_str::<OwnedTransactionId>(txn_id.get())
         {
-            self.transaction_device = crate::data::room::transaction_id::get_event_device(
-                &txn_id,
-                &self.sender,
-                &self.room_id,
-                &self.event_id,
-            )
-            .await?;
+            use crate::data::room::transaction_id;
+            self.transaction_device =
+                transaction_id::transaction_device(metadata, &self.sender, &txn_id);
+            if self.transaction_device.is_none() {
+                self.transaction_device = transaction_id::get_event_device(
+                    &txn_id,
+                    &self.sender,
+                    &self.room_id,
+                    &self.event_id,
+                )
+                .await?;
+            }
         }
         self.thread_participants.clear();
         if self

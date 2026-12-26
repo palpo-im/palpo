@@ -262,7 +262,8 @@ async fn fanout() {
     crate::config::CONFIG
         .set(
             serde_json::from_value(json!({
-                "server_name": "fanout.test", "db":{"url":"unused"}, "auto_join_rooms":[]
+                "server_name": "fanout.test", "db":{"url":"unused"}, "auto_join_rooms":[],
+                "rc_message":{"per_second":1000.0,"burst":1000}
             }))
             .unwrap(),
         )
@@ -296,6 +297,7 @@ async fn fanout() {
         .await;
     let result = created.take_json::<JsonValue>().await.unwrap();
     let room: OwnedRoomId = result["room_id"].as_str().unwrap().try_into().unwrap();
+    let old_frame = Box::pin(check_message_pages(&service, &room, &members[0])).await;
     for name in ["bob", "carol"] {
         let joined = TestClient::post(format!("http://localhost/_matrix/client/v3/join/{room}"))
             .add_header("Authorization", format!("Bearer {name}"), true)
@@ -369,4 +371,128 @@ async fn fanout() {
             "{queries:?}"
         );
     }
+    spy.uninstall().await;
+    // Inbound events may already have a resolved before-frame distinct
+    // from the current state. Publishing must preserve that distinction.
+    let current = crate::room::state::get_room_frame_id(&room, None)
+        .await
+        .unwrap();
+    assert_ne!(old_frame, current);
+    crate::event::update_before_frame_id(&event, old_frame)
+        .await
+        .unwrap();
+    assert_eq!(
+        crate::room::state::append_to_state(&pdu).await.unwrap(),
+        current
+    );
+    assert_eq!(
+        crate::room::state::get_pdu_before_frame_id(&event)
+            .await
+            .unwrap(),
+        old_frame
+    );
+    assert_eq!(
+        crate::room::state::get_pdu_frame_id(&event).await.unwrap(),
+        current
+    );
+}
+
+async fn check_message_pages(
+    service: &salvo::Service,
+    room: &crate::core::RoomId,
+    user: &crate::core::UserId,
+) -> i64 {
+    use salvo::test::{ResponseExt, TestClient};
+
+    use crate::room::state;
+    let frame = state::get_room_frame_id(room, None).await.unwrap();
+    let spy = SqlSpy::install().await;
+    let mut sent = Vec::new();
+    for i in 0..100 {
+        let mut response = TestClient::put(format!(
+            "http://localhost/_matrix/client/v3/rooms/{room}/send/m.room.message/page-{i}"
+        ))
+        .add_header("Authorization", "Bearer alice", true)
+        .json(&json!({"msgtype":"m.text","body":format!("page {i}")}))
+        .send(service)
+        .await;
+        let body = response.take_json::<JsonValue>().await.unwrap();
+        sent.push(OwnedEventId::try_from(body["event_id"].as_str().unwrap()).unwrap());
+    }
+    let writes = spy.snapshot();
+    assert!(
+        !writes
+            .iter()
+            .any(|sql| sql.contains("UPDATE \"rooms\" SET \"state_frame_id\""))
+    );
+    assert_eq!(state::get_room_frame_id(room, None).await.unwrap(), frame);
+    assert_eq!(
+        state::get_pdu_before_frame_id(&sent[0]).await.unwrap(),
+        frame
+    );
+    assert_eq!(state::get_pdu_frame_id(&sent[0]).await.unwrap(), frame);
+
+    for n in [20, 100] {
+        spy.reset();
+        let mut response = TestClient::get(format!(
+            "http://localhost/_matrix/client/v3/rooms/{room}/messages?dir=b&limit={n}"
+        ))
+        .add_header("Authorization", "Bearer alice", true)
+        .send(service)
+        .await;
+        let result = response.take_json::<JsonValue>().await.unwrap();
+        let page = result["chunk"].as_array().unwrap();
+        assert_eq!(page.len(), n);
+        for (i, entry) in page.iter().enumerate() {
+            assert_eq!(entry["event_id"], sent[99 - i].as_str());
+            assert_eq!(
+                entry["unsigned"]["transaction_id"],
+                format!("page-{}", 99 - i)
+            );
+            assert_eq!(entry["unsigned"]["membership"], "join");
+        }
+        let queries = spy.snapshot();
+        println!("authenticated page {n}: {} queries", queries.len());
+        // Retention can perform additional per-event expiry checks, even
+        // when metadata and membership lookups are fully batched.
+        let budget = if cfg!(feature = "unstable-msc1763") {
+            50 + n * 4
+        } else {
+            50
+        };
+        assert!(
+            queries.len() <= budget,
+            "page {n}: {} queries",
+            queries.len()
+        );
+        assert!(
+            !queries
+                .iter()
+                .any(|q| q.starts_with("SELECT \"event_datas\".\"internal_metadata\""))
+        );
+    }
+    let page = super::stream::load_pdus_backward(Some(user), room, None, None, None, 20)
+        .await
+        .unwrap();
+    assert_eq!(page.len(), 20);
+    for event in page.values() {
+        assert!(event.user_can_see(user).await.unwrap());
+        let mut single = super::get_pdu(&event.event_id).await.unwrap();
+        single.add_unsigned_membership(user).await.unwrap();
+        assert_eq!(
+            event.unsigned["membership"].get(),
+            single.unsigned["membership"].get()
+        );
+    }
+
+    // A warmed frame cannot override per-event rejection.
+    let mut viewer =
+        crate::event::TimelineViewer::load(user, room, sent.iter().map(|id| &**id).collect()).await;
+    let first = super::get_pdu(&sent[0]).await.unwrap();
+    assert!(viewer.allows(&first).await.unwrap());
+    let mut next = super::get_pdu(&sent[1]).await.unwrap();
+    next.rejection_reason = Some("refused".into());
+    assert!(!viewer.allows(&next).await.unwrap());
+    spy.uninstall().await;
+    frame
 }
