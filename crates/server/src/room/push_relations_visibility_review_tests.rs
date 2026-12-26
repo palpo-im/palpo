@@ -148,11 +148,11 @@ fn review_push_batch_redaction_retention_relations_and_visibility() {
     run_isolated(run_review);
 }
 
-fn run_isolated<F: Future<Output = ()>>(test: fn() -> F) {
+fn run_isolated<F: Future<Output = ()> + 'static>(test: fn() -> F) {
     std::thread::Builder::new()
         .name("review-push-relations-visibility".into())
         .stack_size(16 * 1024 * 1024)
-        .spawn(|| {
+        .spawn(move || {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
