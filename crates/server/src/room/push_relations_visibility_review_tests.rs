@@ -145,6 +145,10 @@ async fn max_key_change_sn(user: &UserId) -> i64 {
 #[test]
 #[ignore = "run alone with an empty dedicated PALPO_TEST_DATABASE_URL"]
 fn review_push_batch_redaction_retention_relations_and_visibility() {
+    run_isolated(run_review);
+}
+
+fn run_isolated<F: Future<Output = ()>>(test: fn() -> F) {
     std::thread::Builder::new()
         .name("review-push-relations-visibility".into())
         .stack_size(16 * 1024 * 1024)
@@ -153,11 +157,95 @@ fn review_push_batch_redaction_retention_relations_and_visibility() {
                 .enable_all()
                 .build()
                 .unwrap()
-                .block_on(run_review());
+                .block_on(test());
         })
         .unwrap()
         .join()
         .unwrap();
+}
+
+/// Run on an idle, dedicated PostgreSQL 15+ cluster with pg_walinspect installed
+/// in the empty test database. WAL is cluster-wide. Unlike xact_commit, these
+/// counts exclude read-only transactions that do not wait for replication.
+#[test]
+#[ignore = "requires a dedicated PALPO_TEST_DATABASE_URL with pg_walinspect"]
+fn message_send_wal_commits() {
+    run_isolated(measure_message_sends);
+}
+
+async fn measure_message_sends() {
+    crate::test_database::init();
+    let (tx, _rx) = tokio::sync::mpsc::channel(1024);
+    crate::sending::MPSC_SENDER.set(tx).unwrap();
+    config::CONFIG
+        .set(
+            serde_json::from_value(json!({
+                "server_name": SERVER,
+                "db": { "url": "unused-test-config" },
+                "auto_join_rooms": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    provision_user("alice", "tok-alice", false, "Alice").await;
+    provision_user("bob", "tok-bob", false, "Bob").await;
+    let service = Service::new(crate::routing::root());
+    let created = ok_req(
+        &service,
+        "tok-alice",
+        TestClient::post("http://localhost/_matrix/client/v3/createRoom")
+            .json(&json!({"room_version":"11", "preset":"public_chat"})),
+    )
+    .await;
+    let room: OwnedRoomId = created["room_id"].as_str().unwrap().try_into().unwrap();
+    ok_req(
+        &service,
+        "tok-bob",
+        TestClient::post(room_v3(&room, "join")).json(&json!({})),
+    )
+    .await;
+
+    #[derive(QueryableByName)]
+    struct Position {
+        #[diesel(sql_type = diesel::sql_types::Text)]
+        lsn: String,
+    }
+    #[derive(QueryableByName)]
+    struct Count {
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        commits: i64,
+    }
+    let content = json!({"msgtype":"m.text", "body":"hello"});
+    send_message(&service, "tok-alice", &room, "warmup", content.clone()).await;
+    let start: Position = diesel::sql_query("SELECT pg_current_wal_insert_lsn()::text AS lsn")
+        .get_result(&mut data::db())
+        .await
+        .unwrap();
+    const SENDS: i64 = 20;
+    let now = std::time::Instant::now();
+    for i in 0..SENDS {
+        send_message(
+            &service,
+            "tok-alice",
+            &room,
+            &format!("msg-{i}"),
+            content.clone(),
+        )
+        .await;
+    }
+    let elapsed = now.elapsed();
+    let count: Count = diesel::sql_query(
+        "SELECT count(*) AS commits FROM pg_get_wal_records_info($1::pg_lsn, pg_current_wal_flush_lsn())
+         WHERE resource_manager = 'Transaction' AND record_type = 'COMMIT'",
+    )
+    .bind::<diesel::sql_types::Text, _>(start.lsn)
+    .get_result(&mut data::db()).await.unwrap();
+    assert!(count.commits >= SENDS);
+    eprintln!(
+        "{SENDS} sends in {elapsed:?}, {} WAL commits ({:.2}/send)",
+        count.commits,
+        count.commits as f64 / SENDS as f64
+    );
 }
 
 async fn run_review() {
