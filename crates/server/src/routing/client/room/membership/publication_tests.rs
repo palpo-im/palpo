@@ -747,6 +747,24 @@ async fn partial_join_period() {
     let fresh_before = room::state::get_pdu_before_frame_id(&fresh.event_id)
         .await
         .unwrap();
+    // An imported frame ID can be known before its delta has arrived.
+    let missing = room::state::ensure_frame(
+        &room,
+        crate::utils::hash_keys(std::iter::once(b"missing-delta")),
+    )
+    .await
+    .unwrap();
+    crate::event::update_before_frame_id(&fresh.event_id, missing)
+        .await
+        .unwrap();
+    assert_eq!(
+        room::user::join_sn_for_event(&alice, fresh.event_id.clone(), fresh.event_sn)
+            .await
+            .unwrap(),
+        fresh.event_sn,
+    );
+    // The following cycle must still be detected for the same event: the
+    // fallback above must not have populated the join-period cache.
     let mut cycle = room::state::CompressedState::new();
     cycle.insert(room::state::CompressedEvent::new(own_field, fresh.event_sn));
     let cycle = join_period_frame(&room, cycle).await;

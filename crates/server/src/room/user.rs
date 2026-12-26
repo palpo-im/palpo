@@ -292,7 +292,13 @@ pub(crate) async fn join_sn_for_event(
         };
         // Only this member's before-state proves the joined period. Other
         // imported state fields can legitimately have unavailable history.
-        let layers = super::state::load_frame_info(frame_id).await?;
+        let layers = match super::state::load_frame_info(frame_id).await {
+            Ok(layers) => layers,
+            // An imported frame can predate its delta. As with a missing
+            // before-frame ID, don't cache this provisional start.
+            Err(error) if error.is_not_found() => return Ok(event_sn),
+            Err(error) => return Err(error),
+        };
         let before = layers
             .last()
             .ok_or_else(|| AppError::internal("membership before-state has no layers"))?;
