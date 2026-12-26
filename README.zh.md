@@ -2,7 +2,7 @@
 
 [![许可证](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](许可证)
 
-[![Rust](https://img.shields.io/badge/rust-1.89%2B-orange.svg)](https://www.rust-lang.org)
+[![Rust](https://img.shields.io/badge/rust-1.96%2B-orange.svg)](https://www.rust-lang.org)
 
 Palpo 是一个用 Rust 编写的下一代 Matrix 主服务器实现，旨在实现高性能、可扩展性和强大的联邦功能。Palpo 基于 Salvo Web 框架和 PostgreSQL 数据库构建，在保持最低运维开销的同时，提供企业级实时消息传递和协作功能。
 
@@ -105,7 +105,7 @@ Palpo 负责 Matrix homeserver 及其管理 API。可选的
 
 ### 前提条件
 
-- Rust 1.89 或更高版本
+- Rust 1.96 或更高版本
 
 - PostgreSQL 16 或更高版本
 

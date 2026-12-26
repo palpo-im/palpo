@@ -31,13 +31,28 @@ enabled flag and actions between the corresponding default rules. [MSC4563](http
 
 ## Simplified sliding sync v4
 
-Building the server with `sync-v4` enables authenticated `POST /_matrix/client/v4/sync`.
-This implements the core list, subscription, state and timeline request. Each request
-supplies its complete configuration. Connection positions are scoped to the device
-and connection ID; expiry, restart or a request sent to a different server process
-can yield `M_UNKNOWN_POS`. The client can start a new connection in that case.
-This route currently rejects enabled extensions. The stable discovery flag remains
-pending the extension contracts tracked in [#651](https://github.com/palpo-im/palpo/issues/651).
+Check `org.matrix.simplified_msc3575.stable` in the `unstable_features` map
+returned by `GET /_matrix/client/versions` before using the authenticated
+`POST /_matrix/client/v4/sync` route. The legacy flag without the `.stable`
+suffix is present in all builds and does not establish v4 support.
+
+| Server build | v4 route and six discovery flags | v4 extension handlers |
+| --- | --- | --- |
+| Default | Absent | None |
+| `sync-v4` | Present | Typing, to-device, E2EE, account data and receipts |
+| `sync-v4,unstable-msc4360` | Present | The same five plus `io.element.msc4360.threads` |
+
+The other five flags are `org.matrix.msc4508.stable` (typing),
+`org.matrix.msc4538.stable` (to-device), `org.matrix.msc4543.stable` (E2EE),
+`org.matrix.msc4548.stable` (account data) and `org.matrix.msc4551.stable`
+(receipts). These are compile-time declarations. Clients must enable the
+extensions they want on each request.
+
+Each request supplies the complete list, subscription, state and timeline
+configuration. Positions are scoped to the user, device and connection ID
+on one server process. After eviction, restart or a change of instance,
+recover from `M_UNKNOWN_POS` by starting a new connection without `pos`.
+See [v4 connection and extension behavior](development/sliding-sync-v4.md).
 
 ## Identity and third-party contracts
 
@@ -71,7 +86,7 @@ provider-specific field semantics still need separate coverage.
 | `m.set_displayname`, `m.set_avatar_url` | v1.12; default enabled values retained for older clients. | Profile HTTP suites cover selected ownership/opaque avatar cases. |
 | `m.profile_fields` | [v1.16 capability](https://spec.matrix.org/v1.16/client-server-api/#mprofile_fields-capability), explicitly emitted by older-baseline servers; enabled. | Core wire tests and selected profile HTTP tests; no v1.16-wide compatibility claim. |
 | `m.account_moderation` | Existing implementation extension; per-user administrator policy; default values may be omitted. | `oauth_admin_tests` exercises selected admin discovery and authorization cases. |
-| `org.continuwuity.msc4540.admin` | MSC4540 draft; compiled only with `unstable-msc4540`; allowed scopes depend on provisioned administrator policy. | `oauth_admin_tests`; see [OAuth administration](oauth-admin-scopes.md). It adds no `/versions` flag. |
+| `org.continuwuity.msc4540.admin` | MSC4540 draft; compiled only with `unstable-msc4540`; allowed scopes depend on provisioned administrator policy. | `oauth_admin_tests`; see [OAuth administration](development/oauth-admin-scopes.md). It adds no `/versions` flag. |
 | `m.delayed_events`, `org.matrix.msc4140.delayed_events` | When enabled, both names report the configured maximum delay and pending event count per user. | Delayed-event HTTP and disabled capability tests. |
 | `m.forget_forced_upon_leave` | Core default is omitted by serialization. | No new discovery/forgetting contract is asserted here. |
 
