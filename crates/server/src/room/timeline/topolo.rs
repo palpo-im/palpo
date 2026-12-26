@@ -373,6 +373,7 @@ async fn load_pdus_selected(
             let mut batch = PduBatch::load(chunk.iter().map(|(id, ..)| id.as_ref()))
                 .await
                 .ok();
+            let mut viewer = super::batch::viewer_for_chunk(user_id, room_id, chunk).await;
             for (event_id, event_sn, _) in chunk {
                 let loaded = match &mut batch {
                     Some(batch) => batch.take(event_id).await,
@@ -385,8 +386,8 @@ async fn load_pdus_selected(
                     result => result,
                 };
                 if let Ok(mut pdu) = loaded {
-                    if let Some(user_id) = user_id {
-                        if !pdu.user_can_see(user_id).await? {
+                    if let Some(viewer) = &mut viewer {
+                        if !viewer.allows(&pdu).await? {
                             continue;
                         }
                         if let Some(ignored_users) = &ignored_users
@@ -394,11 +395,11 @@ async fn load_pdus_selected(
                         {
                             continue;
                         }
-                        if pdu.sender != user_id {
+                        if pdu.sender != viewer.user() {
                             pdu.remove_sender_only_unsigned()?;
                         }
-                        pdu.add_unsigned_membership(user_id).await?;
-                        pdu.load_thread_summary_for(user_id).await;
+                        viewer.add_membership(&mut pdu).await?;
+                        pdu.load_thread_summary_for(viewer.user()).await;
                     }
                     pdu.add_age()?;
                     list.insert(*event_sn, pdu);

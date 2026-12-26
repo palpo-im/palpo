@@ -286,6 +286,20 @@ pub async fn set_event_state_before(
 #[tracing::instrument(skip(new_pdu))]
 pub async fn append_to_state(new_pdu: &SnPduEvent) -> AppResult<i64> {
     let prev_frame_id = frame_if_present(get_room_frame_id(&new_pdu.room_id, None).await)?;
+    let Some(state_key) = &new_pdu.state_key else {
+        // A message leaves current state unchanged. Reuse the immutable frame
+        // directly, retaining any separately resolved inbound before-state.
+        let frame_id = prev_frame_id
+            .ok_or_else(|| MatrixError::invalid_param("Room previous point must exists."))?;
+        diesel::sql_query(
+            "UPDATE event_points SET frame_id = $1, before_frame_id = COALESCE(before_frame_id, $1) WHERE event_id = $2",
+        )
+        .bind::<diesel::sql_types::BigInt, _>(frame_id)
+        .bind::<diesel::sql_types::Text, _>(&new_pdu.event_id)
+        .execute(&mut crate::data::db())
+        .await?;
+        return Ok(frame_id);
+    };
     let states_parents = if let Some(prev_frame_id) = prev_frame_id {
         load_frame_info(prev_frame_id).await?
     } else {
@@ -303,55 +317,47 @@ pub async fn append_to_state(new_pdu: &SnPduEvent) -> AppResult<i64> {
         set_event_state_before(&new_pdu.event_id, &new_pdu.room_id, state_before).await?;
     }
 
-    if let Some(state_key) = &new_pdu.state_key {
-        let field_id = ensure_field(&new_pdu.event_ty.to_string().into(), state_key)
-            .await?
-            .id;
+    let field_id = ensure_field(&new_pdu.event_ty.to_string().into(), state_key)
+        .await?
+        .id;
 
-        let new_compressed_event = CompressedEvent::new(field_id, new_pdu.event_sn);
+    let new_compressed_event = CompressedEvent::new(field_id, new_pdu.event_sn);
 
-        let replaces = states_parents
-            .last()
-            .and_then(|info| find_compressed_event(&info.full_state, field_id));
+    let replaces = states_parents
+        .last()
+        .and_then(|info| find_compressed_event(&info.full_state, field_id));
 
-        if Some(new_compressed_event) == replaces {
-            let frame_id = prev_frame_id
-                .ok_or_else(|| MatrixError::invalid_param("Room previous point must exists."))?;
-            // Federation may have already resolved this event into current
-            // state. Its own publication still needs the accurate after-frame.
-            update_frame_id(&new_pdu.event_id, frame_id).await?;
-            return Ok(frame_id);
-        }
-
-        // TODO: state_hash with deterministic inputs
-        let mut appended = CompressedState::new();
-        appended.insert(new_compressed_event);
-
-        let mut disposed = CompressedState::new();
-        if let Some(replaces) = replaces {
-            disposed.insert(replaces);
-        }
-
-        let hash_data = utils::hash_keys([new_compressed_event.as_bytes()].into_iter());
-        let frame_id = ensure_frame(&new_pdu.room_id, hash_data).await?;
-        update_frame_id(&new_pdu.event_id, frame_id).await?;
-        calc_and_save_state_delta(
-            &new_pdu.room_id,
-            frame_id,
-            Arc::new(appended),
-            Arc::new(disposed),
-            2,
-            states_parents,
-        )
-        .await?;
-        Ok(frame_id)
-    } else {
+    if Some(new_compressed_event) == replaces {
         let frame_id = prev_frame_id
             .ok_or_else(|| MatrixError::invalid_param("Room previous point must exists."))?;
-
+        // Federation may have already resolved this event into current
+        // state. Its own publication still needs the accurate after-frame.
         update_frame_id(&new_pdu.event_id, frame_id).await?;
-        Ok(frame_id)
+        return Ok(frame_id);
     }
+
+    // TODO: state_hash with deterministic inputs
+    let mut appended = CompressedState::new();
+    appended.insert(new_compressed_event);
+
+    let mut disposed = CompressedState::new();
+    if let Some(replaces) = replaces {
+        disposed.insert(replaces);
+    }
+
+    let hash_data = utils::hash_keys([new_compressed_event.as_bytes()].into_iter());
+    let frame_id = ensure_frame(&new_pdu.room_id, hash_data).await?;
+    update_frame_id(&new_pdu.event_id, frame_id).await?;
+    calc_and_save_state_delta(
+        &new_pdu.room_id,
+        frame_id,
+        Arc::new(appended),
+        Arc::new(disposed),
+        2,
+        states_parents,
+    )
+    .await?;
+    Ok(frame_id)
 }
 
 pub async fn summary_stripped(event: &PduEvent) -> AppResult<Vec<RawJson<AnyStrippedStateEvent>>> {

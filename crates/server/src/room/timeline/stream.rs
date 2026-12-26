@@ -301,6 +301,7 @@ async fn load_pdus_with_publication_bound(
             let mut batch = PduBatch::load(chunk.iter().map(|(id, ..)| id.as_ref()))
                 .await
                 .ok();
+            let mut viewer = super::batch::viewer_for_chunk(user_id, room_id, chunk).await;
             for (event_id, event_sn, _) in chunk {
                 let loaded = match &mut batch {
                     Some(batch) => batch.take(event_id).await,
@@ -319,8 +320,8 @@ async fn load_pdus_with_publication_bound(
                         {
                             continue;
                         }
-                        if let Some(user_id) = user_id {
-                            let visible = pdu.user_can_see(user_id).await;
+                        if let Some(viewer) = &mut viewer {
+                            let visible = viewer.allows(&pdu).await;
                             let visible = if publication_window.is_some() {
                                 visible?
                             } else {
@@ -335,15 +336,15 @@ async fn load_pdus_with_publication_bound(
                         {
                             continue;
                         }
-                        if let Some(user_id) = user_id {
-                            if pdu.sender != user_id {
+                        if let Some(viewer) = &mut viewer {
+                            if pdu.sender != viewer.user() {
                                 pdu.remove_sender_only_unsigned()?;
                             }
-                            let membership = pdu.add_unsigned_membership(user_id).await;
+                            let membership = viewer.add_membership(&mut pdu).await;
                             if publication_window.is_some() {
                                 membership?;
                             }
-                            pdu.load_thread_summary_for(user_id).await;
+                            pdu.load_thread_summary_for(viewer.user()).await;
                         }
                         let _ = pdu.add_age();
                         list.insert(*event_sn, pdu);

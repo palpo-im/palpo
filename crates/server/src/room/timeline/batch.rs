@@ -5,11 +5,21 @@ use horme::RunQueryDsl;
 
 use crate::core::events::TimelineEventType;
 use crate::core::serde::JsonValue;
-use crate::core::{EventId, OwnedEventId, OwnedRoomId, RoomVersionId, Seqnum};
+use crate::core::{EventId, OwnedEventId, OwnedRoomId, RoomId, RoomVersionId, Seqnum, UserId};
 use crate::data::schema::{event_datas, events, rooms};
 use crate::{AppError, AppResult, PduEvent, SnPduEvent, data};
 
 pub(super) const CHUNK_SIZE: usize = 256;
+
+pub(super) async fn viewer_for_chunk<'a>(
+    user: Option<&'a UserId>,
+    room: &'a RoomId,
+    chunk: &[(OwnedEventId, Seqnum, i64)],
+) -> Option<crate::event::TimelineViewer<'a>> {
+    let user = user?;
+    let ids = chunk.iter().map(|(id, ..)| &**id).collect();
+    Some(crate::event::TimelineViewer::load(user, room, ids).await)
+}
 
 #[derive(Queryable, Selectable)]
 #[diesel(table_name = event_datas)]
@@ -18,6 +28,7 @@ struct StoredPdu {
     event_sn: Seqnum,
     room_id: OwnedRoomId,
     json_data: JsonValue,
+    internal_metadata: Option<JsonValue>,
     #[diesel(select_expression = events::is_outlier)]
     is_outlier: bool,
     #[diesel(select_expression = events::soft_failed)]
@@ -39,6 +50,7 @@ impl StoredPdu {
             event_sn,
             room_id,
             json_data,
+            internal_metadata,
             is_outlier,
             soft_failed,
             stream_ordering,
@@ -56,7 +68,7 @@ impl StoredPdu {
             .then_some(room_version)
             .flatten()
             .and_then(|version| RoomVersionId::try_from(version.as_str()).ok());
-        pdu.load_client_metadata_with_room_version(room_version)
+        pdu.load_client_metadata_with_room_version(room_version, internal_metadata.as_ref())
             .await?;
         Ok(SnPduEvent {
             pdu,

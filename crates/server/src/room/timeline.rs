@@ -664,7 +664,11 @@ async fn append_pdu_fenced(
 
     // We set the room state after inserting the pdu, so that we never have a moment in time
     // where events in the current room state do not exist
-    state::set_room_state(&pdu.room_id, frame_id).await?;
+    // Non-state events already reference the current room frame. Avoid a
+    // separate invitation-lock transaction and a redundant room row update.
+    if pdu.state_key.is_some() {
+        state::set_room_state(&pdu.room_id, frame_id).await?;
+    }
 
     #[cfg(feature = "unstable-msc4495")]
     {
@@ -709,12 +713,6 @@ async fn append_pdu_fenced(
         .set(event_points::thread_id.eq(thread_root))
         .execute(&mut crate::data::db())
         .await?;
-    let sync_pdu = pdu.to_sync_room_event_without_transaction_id();
-
-    // Fetch power levels and the member count once for the room, outside the per-user loop
-    let power_levels = crate::room::get_power_levels(pdu.room_id()).await.ok();
-    let member_count = crate::room::joined_member_count(pdu.room_id()).await?;
-
     let mut recipients = super::get_our_real_users(&pdu.room_id).await?;
     let invite_target = crate::user::pusher::local_invite_target(pdu);
     // Invited users do not receive ordinary room events. Only the exact local
@@ -731,6 +729,12 @@ async fn append_pdu_fenced(
         .collect();
 
     if !candidate_recipients.is_empty() {
+        let sync_pdu = pdu.to_sync_room_event_without_transaction_id();
+
+        // Fetch power levels and the member count once for the room, outside the per-user loop
+        let power_levels = crate::room::get_power_levels(pdu.room_id()).await.ok();
+        let member_count = crate::room::joined_member_count(pdu.room_id()).await?;
+
         let mut push_inputs = data::user::pusher::load_recipient_push_inputs(
             &pdu.room_id,
             &candidate_recipients,

@@ -5,6 +5,8 @@ loopback HTTP, using persistent connections and a closed-loop thread pool. It
 covers `/versions`, history pages of 20 and 100 events, initial sync and idle
 incremental sync at configurable concurrency. Setup sends 120 messages through
 the real client API into a private room. Setup and warmup are outside timings.
+Size both `rc_read` and `rc_message` for the disposable fixture. Consecutive
+GET scenarios share the same read bucket and can exhaust it during warmup.
 `--include-writes` additionally sends unique transactions into a separate room,
 so it leaves the read fixture's history unchanged. Keep the test server's
 `rc_message` rate and burst high enough for the selected load and fixture setup;
@@ -66,3 +68,47 @@ empty input, missing event bodies and lazily decoded malformed JSON.
 Single-event reads join event metadata and JSON in one query. Timeline readers
 fetch up to 256 event bodies at a time using the same projection. They apply
 retention, client metadata hydration and visibility checks in timeline order.
+
+The isolated `room::timeline::batch_tests::fanout_reuses_before_frame_and_bridge_inputs`
+test also sends 100 messages through an authenticated device and checks the
+complete HTTP query budget for 20- and 100-event pages. It exercises the
+single-sender case before other users join. The default budget is 50 queries
+per page. The retention feature has a separate allowance for expiry checks.
+
+## Timeline comparison against 3b826927a
+
+[Paired HTTP results](timeline-load-comparison.csv) include 128 requests per
+scenario and concurrency level on Windows with PostgreSQL 18, query pool 8,
+coordination pool 2, and both rate limits set to 1,000/s with a burst of 5,000.
+Federation and update checks were disabled. Both binaries used the default
+features and unoptimized dev profile. MSVC rejected the oversized Rust library
+archive. For both binaries we stripped debug sections from the compiled server
+objects and linked a supplemental archive of those objects with Cargo.
+
+Round 1 ran baseline then candidate at concurrency 1, 8 and 32, reusing the
+fixture and growing the separate writer room. Round 2 reversed binary order
+at 32 then 8, starting each process from its own clone of the same database
+snapshot. All 7,680 timed requests succeeded. The normalized history hashes
+matched in all four runs. The CSV reports query pool checkout counts and
+cumulative checkout time per request, including background activity.
+
+| Concurrency 32 | Round 1 baseline → candidate, requests/s | Round 2 baseline → candidate, requests/s | Round 2 p95, ms |
+| --- | ---: | ---: | ---: |
+| History 20 | 99.4 → 639.8 | 136.2 → 753.5 | 244.5 → 45.1 |
+| History 100 | 20.9 → 303.2 | 28.1 → 361.9 | 1240.3 → 92.2 |
+| Initial sync | 65.5 → 180.0 | 101.8 → 234.3 | 318.0 → 140.5 |
+| Idle sync | 343.9 → 447.2 | 578.8 → 546.8 | 56.6 → 60.0 |
+| Same-room send | 23.6 → 24.9 | 24.2 → 27.3 | 1428.5 → 1283.1 |
+
+Outside timing, PostgreSQL statement logs for individual 100-event reads
+fell from 715–719 executions to 17–21. The 20-event reads fell from 151 to
+17–21. A fresh send fell from 73 to 59–63. A retry returned the original
+event ID on both builds. These short log windows can include background
+statements. The isolated SQL recorder measured 18 and 16 queries respectively
+for the candidate's 20- and 100-event HTTP pages.
+
+The main read gain applies to contiguous messages sharing membership state.
+State changes, outlier ancestry, retention and thread hydration can add work.
+Writes remain serialized per room. Send p95 fell by 4–10% at 32 clients,
+below the proposed 20% improvement. Idle sync varied in both directions.
+These short, single-device runs do not establish production capacity.
