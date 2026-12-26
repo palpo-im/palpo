@@ -2,7 +2,7 @@
 
 Build with `--features unstable-msc4480` to opt in to MSC4480 on the existing
 `POST /_matrix/client/unstable/org.matrix.simplified_msc3575/sync` endpoint.
-This does not add the separate stable `/v4/sync` contract tracked in #651.
+The [v4 endpoint](sliding-sync-v4.md) has a separate build flag and handler.
 
 ```json
 {"conn_id":"rtc","extensions":{"org.matrix.msc4354.sticky_events":{
