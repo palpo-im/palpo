@@ -306,6 +306,23 @@ async fn fanout() {
             .await;
         assert_eq!(joined.status_code, Some(StatusCode::OK));
     }
+    for (id, url) in [("inbound", None), ("blank", Some("  "))] {
+        crate::appservice::register_appservice(
+            serde_json::from_value(json!({
+                "id": id, "url": url, "as_token": format!("as-{id}"),
+                "hs_token": format!("hs-{id}"), "sender_localpart": id,
+                "namespaces": {"rooms": [{"exclusive": false, "regex": ".*"}]}
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            crate::appservice::all().await.unwrap()[id]
+                .rooms
+                .is_match(room.as_str())
+        );
+    }
     let mut response = TestClient::put(format!(
         "http://localhost/_matrix/client/v3/rooms/{room}/send/m.room.message/fanout"
     ))
@@ -315,6 +332,15 @@ async fn fanout() {
     .await;
     let result = response.take_json::<JsonValue>().await.unwrap();
     let event: OwnedEventId = result["event_id"].as_str().unwrap().try_into().unwrap();
+    use crate::data::schema::outgoing_requests;
+    let callbacks = outgoing_requests::table
+        .filter(outgoing_requests::pdu_id.eq(event.as_str()))
+        .filter(outgoing_requests::appservice_id.is_not_null())
+        .count()
+        .get_result::<i64>(&mut crate::data::db())
+        .await
+        .unwrap();
+    assert_eq!(callbacks, 0);
     let pdu = super::get_pdu(&event).await.unwrap();
     let spy = SqlSpy::install().await;
     let view = pdu.fanout_visibility(&members);
