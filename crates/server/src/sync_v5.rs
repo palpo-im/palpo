@@ -2072,14 +2072,14 @@ async fn process_rooms(
         }
     }
 
-    let mut incremental_ids: Vec<&RoomId> = Vec::new();
+    let mut incremental_ids = Vec::new();
     let mut min_incremental_since: Option<Seqnum> = None;
     for (room_id, todo) in todo_rooms {
         let is_new = !known_rooms
             .values()
             .any(|known| known.contains_key(room_id));
         if !is_new && todo.room_since_sn > 0 && todo.room_since_sn < next_batch {
-            incremental_ids.push(room_id.as_ref());
+            incremental_ids.push(room_id.clone());
             min_incremental_since = Some(match min_incremental_since {
                 Some(cur) => cur.min(todo.room_since_sn),
                 None => todo.room_since_sn,
@@ -2087,6 +2087,8 @@ async fn process_rooms(
         }
     }
 
+    // Notification counts are room fields even when the client opts out of receipts.
+    let read_cursors = room::user::last_read_notifications(sender_id, &incremental_ids).await?;
     let mut timeline_max_pub: std::collections::HashMap<OwnedRoomId, Seqnum> =
         std::collections::HashMap::new();
     let mut timeline_gap_rooms: HashSet<OwnedRoomId> = HashSet::new();
@@ -2544,7 +2546,12 @@ async fn process_rooms(
                 required_state.push(pdu.to_sync_state_event_for(sender_id, Some(device_id)));
             }
         }
+        let counts_changed = can_use_incremental_batches
+            && (read_cursors.get(room_id).is_some_and(|sn| (*room_since_sn..next_batch).contains(sn))
+                // A zero-limit timeline still probes for a visible publication.
+                || (*timeline_limit == 0 && timeline.limited));
         if !is_initial
+            && !counts_changed
             && timeline.events.is_empty()
             && invite_state.is_none()
             && receipt_size == 0
