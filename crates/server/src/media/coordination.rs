@@ -37,6 +37,8 @@ const RETRY_MAX: Duration = Duration::from_millis(200);
 /// stopped while holding the lock in an open transaction; report it instead of
 /// waiting for ever.
 const WAIT_LIMIT: Duration = Duration::from_secs(300);
+const DELETE_LIMIT: Duration = Duration::from_secs(10 * 60);
+pub(super) const RETRY_LEASE: Duration = Duration::from_secs(30 * 60);
 
 static LOCAL_FENCES: LazyLock<MutexMap<String, ()>> = LazyLock::new(MutexMap::new);
 
@@ -112,8 +114,65 @@ pub(super) async fn delete_media(
     media_id: &str,
 ) -> AppResult<()> {
     let attempt = begin_deletion(server_name, media_id).await?;
-    delete_objects(operator, storage_origin, server_name, media_id).await?;
-    finish_deletion(server_name, media_id, &attempt).await
+    complete_deletion(operator, storage_origin, server_name, media_id, &attempt).await
+}
+
+async fn complete_deletion(
+    operator: &opendal::Operator,
+    storage_origin: &str,
+    server_name: &ServerName,
+    media_id: &str,
+    attempt: &str,
+) -> AppResult<()> {
+    // Bound both foreground and recovery storage passes well below takeover.
+    tokio::time::timeout(
+        DELETE_LIMIT,
+        delete_objects(operator, storage_origin, server_name, media_id),
+    )
+    .await
+    .map_err(|_| AppError::internal("media deletion storage pass timed out"))??;
+    finish_deletion(server_name, media_id, attempt).await
+}
+
+/// Claim one marker at a time so leases never run down while waiting for
+/// earlier items. The marker already blocks new publications and the original
+/// deletion revoked thumbnail claims. Never recreate a completed marker here.
+pub(super) async fn recover_deletions(
+    operator: &opendal::Operator,
+    local: &ServerName,
+    limit: usize,
+) -> AppResult<usize> {
+    let mut completed = 0;
+    let mut failure = None;
+    for _ in 0..limit {
+        let attempt = uuid::Uuid::new_v4().to_string();
+        let Some(retry) =
+            data::media::claim_deletion_retry(RETRY_LEASE.as_millis() as i64, &attempt).await?
+        else {
+            break;
+        };
+        let server = &retry.origin_server;
+        let origin = if server.as_str() == local.as_str() {
+            "_"
+        } else {
+            server.as_str()
+        };
+        // Recovery reads durable IDs rather than a validated request path.
+        let result = if matches!(retry.media_id.as_str(), "" | "." | "..")
+            || retry.media_id.contains(['/', '\\', '\0'])
+        {
+            Err(AppError::internal("invalid stored media ID"))
+        } else {
+            complete_deletion(operator, origin, server, &retry.media_id, &attempt).await
+        };
+        if let Err(error) = result {
+            data::media::release_deletion_retry(&retry, &attempt).await?;
+            failure = Some(error);
+        } else {
+            completed += 1;
+        }
+    }
+    failure.map_or(Ok(completed), Err)
 }
 
 /// From here on, publications of this media are refused.
