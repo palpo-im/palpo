@@ -28,6 +28,8 @@ type Key = (OwnedUserId, OwnedDeviceId, String);
 type Slot = Arc<tokio::sync::Mutex<Connection>>;
 type StateKey = (StateEventType, String);
 
+mod spaces;
+
 #[derive(Clone, Default)]
 struct Snapshot {
     until: Option<i64>,
@@ -289,6 +291,7 @@ async fn passes(
     f: &request::ListFilters,
     m: &MemberRoom,
     dm: bool,
+    spaces: &spaces::SpaceFilter<'_>,
     user: &UserId,
     stripped: &[crate::core::serde::RawJson<crate::core::events::AnyStrippedStateEvent>],
 ) -> AppResult<bool> {
@@ -336,24 +339,8 @@ async fn passes(
             return Ok(false);
         }
     }
-    if !f.spaces.is_empty() {
-        let mut found = false;
-        for space in &f.spaces {
-            if room::user::is_joined(user, space).await?
-                && let Ok(child) =
-                    room::get_state(space, &StateEventType::SpaceChild, m.room_id.as_str(), None)
-                        .await
-                && child.get_content::<serde_json::Value>()?["via"]
-                    .as_array()
-                    .is_some_and(|a| !a.is_empty())
-            {
-                found = true;
-                break;
-            }
-        }
-        if !found {
-            return Ok(false);
-        }
+    if !f.spaces.is_empty() && !spaces.matches(user, &f.spaces, &m.room_id).await? {
+        return Ok(false);
     }
     if !f.tags.is_empty() || !f.not_tags.is_empty() {
         let tags = data::user::get_room_data::<crate::core::events::tag::TagEventContent>(
@@ -401,6 +388,7 @@ async fn compute(
     next.receipts_rooms_until
         .retain(|id, _| retained.contains(id));
     next.typing_delivered.clear();
+    let spaces = spaces::SpaceFilter::new(body, &rooms);
     let mut selected: BTreeMap<&RoomId, Selection<'_>> = BTreeMap::new();
     let mut list_rooms: BTreeMap<String, BTreeSet<OwnedRoomId>> = BTreeMap::new();
     next.counts.clear();
@@ -427,6 +415,7 @@ async fn compute(
                 &list.filters,
                 m,
                 dm.contains(m.room_id.as_str()),
+                &spaces,
                 user,
                 &stripped,
             )
