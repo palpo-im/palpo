@@ -85,6 +85,63 @@ fn unit_branding_and_backoff_contracts() {
     );
 }
 
+#[test]
+fn unit_worker_errors_preserve_the_last_success_until_recovery() {
+    let mut state = WorkerState::new();
+    state.record_completion(Err(()));
+    assert_eq!(state.snapshot("cleanup").last_success_age_ms, None);
+    state.record_completion(Ok(()));
+    assert_eq!(state.consecutive_errors, 0);
+
+    let previous = Instant::now() - Duration::from_secs(60);
+    state.last_success = Some(previous);
+    for _ in 0..3 {
+        state.record_completion(Err(()));
+    }
+    let failed = state.snapshot("cleanup");
+    assert_eq!(failed.consecutive_errors, 3);
+    assert_eq!(failed.panic_count, 0);
+    assert_eq!(failed.restart_count, 0);
+    assert!(failed.last_success_age_ms.unwrap() >= 60_000);
+    assert!(state.last_heartbeat > state.last_success);
+    assert!(state.is_healthy(false));
+    state.record_panic(&SupervisionPolicy::default());
+    assert_eq!(state.last_success, Some(previous));
+    assert_eq!(state.consecutive_errors, 3);
+
+    state.record_completion(Ok(()));
+    let recovered = state.snapshot("cleanup");
+    assert_eq!(recovered.consecutive_errors, 0);
+    assert_eq!(recovered.consecutive_panics, 0);
+    assert_eq!(recovered.panic_count, 1);
+    assert_eq!(state.last_success, state.last_heartbeat);
+}
+
+#[tokio::test]
+async fn unit_returned_error_is_visible_without_a_restart() {
+    let sup = Supervisor::new_isolated();
+    sup.spawn_fallible_periodic(
+        "cleanup",
+        Duration::from_secs(60),
+        true,
+        SupervisionPolicy::default(),
+        || async { Err(()) },
+    );
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while sup.snapshots()[0].consecutive_errors == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let failed = &sup.snapshots()[0];
+    assert_eq!(failed.consecutive_errors, 1);
+    assert!(failed.last_success_age_ms.is_none());
+    assert_eq!(failed.restart_count, 0);
+    assert!(sup.all_healthy());
+    assert!(sup.shutdown_and_drain(Duration::from_secs(2)).await);
+}
+
 #[tokio::test]
 async fn unit_isolated_supervisor_recovers_panics_and_drains_on_shutdown() {
     let sup = Supervisor::new_isolated();
@@ -134,6 +191,7 @@ async fn unit_isolated_supervisor_recovers_panics_and_drains_on_shutdown() {
     assert!(degraded_snap[0].degraded);
     assert!(degraded_snap[0].panic_count >= 2);
     assert!(degraded_snap[0].restart_count >= 2);
+    assert!(degraded_snap[0].last_success_age_ms.is_none());
 
     should_panic.store(false, Ordering::Release);
     tokio::time::timeout(Duration::from_secs(3), async {
@@ -147,6 +205,7 @@ async fn unit_isolated_supervisor_recovers_panics_and_drains_on_shutdown() {
     let healthy_snap = sup.snapshots();
     assert!(!healthy_snap[0].degraded);
     assert_eq!(healthy_snap[0].consecutive_panics, 0);
+    assert!(healthy_snap[0].last_success_age_ms.is_some());
 
     assert!(sup.shutdown_and_drain(Duration::from_secs(2)).await);
     assert!(!sup.snapshots()[0].running);
@@ -859,6 +918,8 @@ fn review_multi_instance_keypair_coherent_caches_supervision_and_ops_security() 
             .find(|w| w["name"] == "review_crash_probe")
             .expect("diagnostics must list supervised worker snapshot");
         assert_eq!(probe_entry["degraded"], false);
+        assert_eq!(probe_entry["consecutive_errors"], 0);
+        assert!(probe_entry["last_success_age_ms"].is_u64());
         assert!(probe_entry["panic_count"].as_u64().unwrap() >= 3);
         assert!(probe_entry["restart_count"].as_u64().unwrap() >= 3);
         assert!(!diag_json.to_string().contains("redacted-secret-password"));
@@ -877,6 +938,12 @@ fn review_multi_instance_keypair_coherent_caches_supervision_and_ops_security() 
         let metrics_text = metrics_res.take_string().await.unwrap();
         assert!(metrics_text.contains("palpo_ready 1"));
         assert!(metrics_text.contains("palpo_supervised_workers_healthy 1"));
+        assert!(metrics_text.contains(
+            "palpo_supervised_worker_consecutive_errors{worker=\"review_crash_probe\"} 0"
+        ));
+        assert!(metrics_text.contains(
+            "palpo_supervised_worker_last_success_age_seconds{worker=\"review_crash_probe\"}"
+        ));
         assert!(metrics_text.contains("palpo_db_pool_connections{pool=\"query\",state=\"max\"}"));
         assert!(metrics_text.contains("palpo_outbound_queue_rows{state=\"total\"}"));
         assert!(

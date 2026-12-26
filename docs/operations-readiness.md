@@ -12,8 +12,9 @@ Standalone Palpo exposes two different operational checks:
   application is alive. They do not query PostgreSQL or depend on federation.
 - `GET /ready` returns HTTP 200 when startup completed, PostgreSQL answers the
   bounded query-pool probe, the outbound scheduler recovered its durable queue,
-  and shutdown has not been requested. Otherwise it returns HTTP 503. The JSON
-  status is always sent with `Cache-Control: no-store`.
+  supervised workers are healthy, and shutdown has not been requested.
+  Otherwise it returns HTTP 503. The JSON status is always sent with
+  `Cache-Control: no-store`.
 
 Use the liveness check for process restart decisions and readiness for admitting
 traffic. A database outage should remove the instance from service without
@@ -33,12 +34,28 @@ counts. Monitor sustained unready responses, worker restart increases and pool
 waiting/saturation. Limit public access to operational endpoints at the ingress
 when these details should be restricted.
 
-Worker readiness is cleared on task cancellation, panic, fatal startup failure
+Outbound worker readiness is cleared on task cancellation, panic, fatal startup failure
 and failure to scan queued destinations. After the database recovers, the
 supervisor restores failed startup work automatically; a failed periodic scan
 clears on a subsequent successful scan (normally within the 30-second sweep
 interval). This is a scheduler lifecycle check, not a proof that every queued
 destination is delivering successfully or a watchdog for every optional task.
+
+An unexpected supervised worker exit or a panic loop also makes
+`supervised_workers_healthy` false and triggers HTTP 503. The default policy
+degrades after three panics within 60 seconds without a normal return. A
+returned task error keeps the normal schedule and clears the panic streak.
+
+Check `/diagnostics` for each worker's `heartbeat_age_ms` and
+`last_success_age_ms`. A heartbeat starts at registration and advances on
+each normal return, including errors. Last success stays null until a step
+succeeds. Typing expiry, pending erasure, message retention, sticky event
+cleanup and presence timeout workers report returned errors. For these workers,
+consider alerting on `palpo_supervised_worker_consecutive_errors >= 3`.
+Panics are counted separately. A successful step clears the error streak
+and resets `palpo_supervised_worker_last_success_age_seconds`, which is absent
+before the first success. Workers returning only `()` report every normal
+return as successful.
 
 Readiness intentionally avoids scanning the entire outgoing queue on every
 probe. Use [`GET /diagnostics`](development/outbound-diagnostics.md) for cached
