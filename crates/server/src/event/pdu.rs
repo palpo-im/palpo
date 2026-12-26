@@ -1623,46 +1623,46 @@ impl PduBuilder {
                 crate::core::signatures::MAX_PDU_BYTES
             ))
         })?;
-        let (event_sn, event_guard) = crate::event::ensure_event_sn(room_id, &pdu.event_id).await?;
         let received_at = UnixMillis::now();
         let content_value: JsonValue = serde_json::from_str(pdu.content.get())?;
-        let db_event = NewDbEvent {
-            id: pdu.event_id.to_owned(),
-            sn: event_sn,
-            ty: pdu.event_ty.to_string(),
-            room_id: pdu.room_id.to_owned(),
-            unrecognized_keys: None,
-            depth: pdu.depth as i64,
-            topological_ordering: pdu.depth as i64,
-            stream_ordering: event_sn,
-            origin_server_ts: pdu.origin_server_ts,
-            received_at: Some(received_at.0 as i64),
-            sender_id: Some(sender_id.to_owned()),
-            contains_url: content_value.get("url").is_some(),
-            worker_id: None,
-            state_key: pdu.state_key.clone(),
-            is_outlier: true,
-            soft_failed: false,
-            is_rejected: false,
-            rejection_reason: None,
-        };
-        let event_data = DbEventData {
-            event_id: pdu.event_id.clone(),
-            event_sn,
-            room_id: pdu.room_id.to_owned(),
-            internal_metadata: pdu.transaction_metadata(),
-            json_data: serde_json::to_value(&pdu_json)?,
-            format_version: None,
-        };
-        // Store the event metadata and JSON as one unit. Feature-specific indexes which
-        // make an outlier intentionally observable can join this transaction rather than
-        // racing a separately committed event row.
-        connect()
+        let json_data = serde_json::to_value(&pdu_json)?;
+        let internal_metadata = pdu.transaction_metadata();
+        let (event_sn, event_guard) = connect()
             .transaction::<_, AppError, _>(async |conn| {
+                let (event_sn, guard) =
+                    super::reserve_event_sn(conn, room_id, &pdu.event_id).await?;
+                let db_event = NewDbEvent {
+                    id: pdu.event_id.to_owned(),
+                    sn: event_sn,
+                    ty: pdu.event_ty.to_string(),
+                    room_id: pdu.room_id.to_owned(),
+                    unrecognized_keys: None,
+                    depth: pdu.depth as i64,
+                    topological_ordering: pdu.depth as i64,
+                    stream_ordering: event_sn,
+                    origin_server_ts: pdu.origin_server_ts,
+                    received_at: Some(received_at.0 as i64),
+                    sender_id: Some(sender_id.to_owned()),
+                    contains_url: content_value.get("url").is_some(),
+                    worker_id: None,
+                    state_key: pdu.state_key.clone(),
+                    is_outlier: true,
+                    soft_failed: false,
+                    is_rejected: false,
+                    rejection_reason: None,
+                };
+                let event_data = DbEventData {
+                    event_id: pdu.event_id.clone(),
+                    event_sn,
+                    room_id: pdu.room_id.to_owned(),
+                    internal_metadata,
+                    json_data,
+                    format_version: None,
+                };
                 db_event.save_with_conn(conn).await?;
                 event_data.save_with_conn(conn).await?;
                 crate::event::sticky::record_with_conn(conn, &pdu, event_sn, received_at).await?;
-                Ok(())
+                Ok((event_sn, guard))
             })
             .await?;
 

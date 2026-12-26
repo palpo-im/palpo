@@ -280,25 +280,39 @@ pub async fn set_event_state_before(
     }
 }
 
-/// Generates a new StateHash and associates it with the incoming event.
-///
-/// This adds all current state events (not including the incoming event).
-#[tracing::instrument(skip(new_pdu))]
+/// Associate a PDU with its state outside live publication.
 pub async fn append_to_state(new_pdu: &SnPduEvent) -> AppResult<i64> {
+    let frame_id = prepare_append_frame(new_pdu).await?;
+    if new_pdu.state_key.is_none() {
+        attach_message_frame(&mut crate::data::db(), &new_pdu.event_id, frame_id).await?;
+    }
+    Ok(frame_id)
+}
+
+/// Preserve a separately resolved inbound before-frame. Live sends do this
+/// on the publication connection so the frame and visibility commit together.
+pub(super) async fn attach_message_frame(
+    conn: &mut impl horme::GetConnection<Connection = AsyncPgConnection>,
+    event_id: &EventId,
+    frame_id: i64,
+) -> AppResult<()> {
+    diesel::sql_query(
+        "UPDATE event_points SET frame_id = $1, before_frame_id = COALESCE(before_frame_id, $1) \
+         WHERE event_id = $2",
+    )
+    .bind::<diesel::sql_types::BigInt, _>(frame_id)
+    .bind::<diesel::sql_types::Text, _>(event_id)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+#[tracing::instrument(skip(new_pdu))]
+pub(super) async fn prepare_append_frame(new_pdu: &SnPduEvent) -> AppResult<i64> {
     let prev_frame_id = frame_if_present(get_room_frame_id(&new_pdu.room_id, None).await)?;
     let Some(state_key) = &new_pdu.state_key else {
-        // A message leaves current state unchanged. Reuse the immutable frame
-        // directly, retaining any separately resolved inbound before-state.
-        let frame_id = prev_frame_id
-            .ok_or_else(|| MatrixError::invalid_param("Room previous point must exists."))?;
-        diesel::sql_query(
-            "UPDATE event_points SET frame_id = $1, before_frame_id = COALESCE(before_frame_id, $1) WHERE event_id = $2",
-        )
-        .bind::<diesel::sql_types::BigInt, _>(frame_id)
-        .bind::<diesel::sql_types::Text, _>(&new_pdu.event_id)
-        .execute(&mut crate::data::db())
-        .await?;
-        return Ok(frame_id);
+        return prev_frame_id
+            .ok_or_else(|| MatrixError::invalid_param("Room previous point must exists.").into());
     };
     let states_parents = if let Some(prev_frame_id) = prev_frame_id {
         load_frame_info(prev_frame_id).await?
@@ -526,7 +540,30 @@ pub async fn set_forward_extremities<'a, I>(
 where
     I: Iterator<Item = &'a EventId> + Send + 'a,
 {
-    let event_ids = event_ids.collect::<Vec<_>>();
+    replace_extremities(room_id, event_ids.collect(), None).await
+}
+
+/// Local appends arrive as outliers. Their backward marker is a single
+/// insert, so it can commit with the new forward set. Gap recovery for
+/// promoted events requires separate history lookups outside the transaction.
+pub(super) async fn set_append_extremities(
+    pdu: &SnPduEvent,
+    event_ids: Vec<&EventId>,
+    _lock: &RoomMutexGuard,
+) -> AppResult<()> {
+    let marker = pdu.is_outlier.then_some(&*pdu.event_id);
+    replace_extremities(&pdu.room_id, event_ids, marker).await?;
+    if !pdu.is_outlier {
+        update_backward_extremities(pdu).await?;
+    }
+    Ok(())
+}
+
+async fn replace_extremities(
+    room_id: &RoomId,
+    event_ids: Vec<&EventId>,
+    backward_marker: Option<&EventId>,
+) -> AppResult<()> {
     // The caller holds the cross-process append fence. Publish the complete set
     // atomically so readers never observe a delete/insert gap.
     connect()
@@ -548,6 +585,9 @@ where
                     .execute(conn)
                     .await?;
             }
+            if let Some(event_id) = backward_marker {
+                insert_backward_marker(conn, room_id, event_id).await?;
+            }
             Ok(())
         })
         .await?;
@@ -566,16 +606,25 @@ pub async fn get_backward_extremities(room_id: &RoomId) -> AppResult<Vec<OwnedEv
     Ok(event_ids)
 }
 
+async fn insert_backward_marker(
+    conn: &mut impl horme::GetConnection<Connection = AsyncPgConnection>,
+    room_id: &RoomId,
+    event_id: &EventId,
+) -> AppResult<()> {
+    diesel::insert_into(event_backward_extremities::table)
+        .values((
+            event_backward_extremities::room_id.eq(room_id),
+            event_backward_extremities::event_id.eq(event_id),
+        ))
+        .on_conflict_do_nothing()
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 pub async fn update_backward_extremities(pdu: &SnPduEvent) -> AppResult<()> {
     if pdu.is_outlier {
-        diesel::insert_into(event_backward_extremities::table)
-            .values((
-                event_backward_extremities::room_id.eq(&pdu.room_id),
-                event_backward_extremities::event_id.eq(&pdu.event_id),
-            ))
-            .on_conflict_do_nothing()
-            .execute(&mut crate::data::db())
-            .await?;
+        insert_backward_marker(&mut crate::data::db(), &pdu.room_id, &pdu.event_id).await?;
     } else {
         let existing_ids = events::table
             .filter(events::room_id.eq(&pdu.room_id))
