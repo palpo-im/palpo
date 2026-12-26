@@ -1685,6 +1685,20 @@ impl PduBuilder {
         room_id: &RoomId,
         room_version: &RoomVersionId,
     ) -> AppResult<(PduEvent, CanonicalJsonObject)> {
+        let (pdu, json, _) = self
+            .hash_sign_with_tips(sender_id, room_id, room_version)
+            .await?;
+        Ok((pdu, json))
+    }
+
+    /// Return the full forward set used for signing so a caller releasing
+    /// the append fence for policy approval can revalidate even unselected tips.
+    pub(crate) async fn hash_sign_with_tips(
+        self,
+        sender_id: &UserId,
+        room_id: &RoomId,
+        room_version: &RoomVersionId,
+    ) -> AppResult<(PduEvent, CanonicalJsonObject, Vec<OwnedEventId>)> {
         let PduBuilder {
             event_type,
             content,
@@ -1698,11 +1712,8 @@ impl PduBuilder {
             ..
         } = self;
 
-        let prev_events: Vec<_> = state::get_forward_extremities(room_id)
-            .await?
-            .into_iter()
-            .take(MAX_PREV_EVENTS)
-            .collect();
+        let tips = state::get_forward_extremities(room_id).await?;
+        let prev_events: Vec<_> = tips.iter().take(MAX_PREV_EVENTS).cloned().collect();
 
         let conf = crate::config::get();
         // If there was no create event yet, assume we are creating a room with the default
@@ -1900,7 +1911,7 @@ impl PduBuilder {
             return Err(MatrixError::bad_json(e.to_string()).into());
         }
 
-        Ok((pdu, pdu_json))
+        Ok((pdu, pdu_json, tips))
     }
 }
 
