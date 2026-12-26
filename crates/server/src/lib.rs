@@ -811,7 +811,7 @@ impl MatrixServer {
         {
             let clamped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let ticks = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
-            crate::supervisor::spawn_periodic(
+            crate::supervisor::spawn_fallible_periodic(
                 "typing_expiry_sweeper",
                 Duration::from_secs(1),
                 true,
@@ -819,13 +819,16 @@ impl MatrixServer {
                     let clamped = std::sync::Arc::clone(&clamped);
                     let ticks = std::sync::Arc::clone(&ticks);
                     async move {
+                        let mut result = Ok(());
                         if !clamped.swap(true, std::sync::atomic::Ordering::AcqRel)
                             && let Err(e) = crate::room::typing::clamp_stale_typings().await
                         {
                             tracing::warn!(error = ?e, "failed to clamp stale typing deadlines");
+                            result = Err(());
                         }
                         if let Err(e) = crate::room::typing::publish_expired_typings().await {
                             tracing::warn!(error = ?e, "failed to publish expired typing notifications");
+                            result = Err(());
                         }
                         let tick = ticks
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -837,19 +840,23 @@ impl MatrixServer {
                             .await
                         {
                             tracing::warn!(error = ?e, "failed to prune expired typing rows");
+                            result = Err(());
                         }
+                        result
                     }
                 },
             );
         }
-        crate::supervisor::spawn_periodic(
+        crate::supervisor::spawn_fallible_periodic(
             "pending_erasure_recovery",
             Duration::from_secs(30),
             true,
             || async {
                 if let Err(e) = crate::user::retry_pending_account_erasures().await {
                     tracing::warn!("background account erasure retry incomplete: {e}");
+                    return Err(());
                 }
+                Ok(())
             },
         );
         #[cfg(feature = "unstable-msc4532")]
@@ -881,14 +888,16 @@ impl MatrixServer {
         }
         #[cfg(feature = "unstable-msc1763")]
         if crate::retention::enabled() {
-            crate::supervisor::spawn_periodic(
+            crate::supervisor::spawn_fallible_periodic(
                 "retention_sweeper",
                 Duration::from_secs(60),
                 false,
                 || async {
                     if let Err(error) = crate::retention::sweep().await {
                         tracing::error!(?error, "message retention sweep failed; will retry");
+                        return Err(());
                     }
+                    Ok(())
                 },
             );
         }
@@ -899,7 +908,7 @@ impl MatrixServer {
 
         // MSC4354: reclaim the sticky-event index once events fall out of their sticky
         // window. Delivery already filters on the expiry, so this only frees space.
-        crate::supervisor::spawn_periodic(
+        crate::supervisor::spawn_fallible_periodic(
             "sticky_event_reaper",
             Duration::from_secs(300),
             false,
@@ -908,7 +917,9 @@ impl MatrixServer {
                     crate::event::sticky::delete_expired(crate::core::UnixMillis::now()).await
                 {
                     tracing::warn!(error = ?e, "failed to reap expired sticky events");
+                    return Err(());
                 }
+                Ok(())
             },
         );
 

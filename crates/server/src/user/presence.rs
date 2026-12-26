@@ -235,14 +235,16 @@ pub fn start_timeout_sweeper() {
     if !config::get().presence.allow_local {
         return;
     }
-    crate::supervisor::spawn_periodic(
+    crate::supervisor::spawn_fallible_periodic(
         "presence_timeout_sweeper",
         PRESENCE_TIMEOUT_SWEEP_INTERVAL,
         false,
         || async {
             if let Err(error) = sweep_presence_timeouts(UnixMillis::now()).await {
                 tracing::warn!(?error, "failed to sweep presence idle/offline timeouts");
+                return Err(());
             }
+            Ok(())
         },
     );
 }

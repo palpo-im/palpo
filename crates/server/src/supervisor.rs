@@ -49,6 +49,8 @@ pub struct SupervisedWorkerSnapshot {
     pub restart_count: u64,
     pub consecutive_panics: u32,
     pub heartbeat_age_ms: Option<u64>,
+    pub consecutive_errors: u64,
+    pub last_success_age_ms: Option<u64>,
 }
 
 struct WorkerState {
@@ -60,6 +62,8 @@ struct WorkerState {
     consecutive_panics: u32,
     recent_panics: VecDeque<Instant>,
     last_heartbeat: Option<Instant>,
+    consecutive_errors: u64,
+    last_success: Option<Instant>,
 }
 
 impl WorkerState {
@@ -73,6 +77,8 @@ impl WorkerState {
             consecutive_panics: 0,
             recent_panics: VecDeque::new(),
             last_heartbeat: Some(Instant::now()),
+            consecutive_errors: 0,
+            last_success: None,
         }
     }
 
@@ -80,11 +86,20 @@ impl WorkerState {
         !self.degraded && (self.running || self.stopped_for_shutdown || shutting_down)
     }
 
-    fn record_healthy_step(&mut self) {
+    fn record_completion(&mut self, result: Result<(), ()>) {
+        // A returned error still proves the worker is running. Only panics
+        // trigger backoff and crash-loop readiness degradation.
         self.degraded = false;
         self.consecutive_panics = 0;
         self.recent_panics.clear();
-        self.last_heartbeat = Some(Instant::now());
+        let now = Instant::now();
+        self.last_heartbeat = Some(now);
+        if result.is_ok() {
+            self.last_success = Some(now);
+            self.consecutive_errors = 0;
+        } else {
+            self.consecutive_errors = self.consecutive_errors.saturating_add(1);
+        }
     }
 
     fn record_panic(&mut self, policy: &SupervisionPolicy) -> Duration {
@@ -107,9 +122,8 @@ impl WorkerState {
     }
 
     fn snapshot(&self, name: &str) -> SupervisedWorkerSnapshot {
-        let heartbeat_age_ms = self
-            .last_heartbeat
-            .map(|at| at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
+        let now = Instant::now();
+        let age_ms = |at| now.duration_since(at).as_millis().min(u128::from(u64::MAX)) as u64;
         SupervisedWorkerSnapshot {
             name: name.to_owned(),
             running: self.running,
@@ -117,7 +131,9 @@ impl WorkerState {
             panic_count: self.panic_count,
             restart_count: self.restart_count,
             consecutive_panics: self.consecutive_panics,
-            heartbeat_age_ms,
+            heartbeat_age_ms: self.last_heartbeat.map(age_ms),
+            consecutive_errors: self.consecutive_errors,
+            last_success_age_ms: self.last_success.map(age_ms),
         }
     }
 }
@@ -245,6 +261,22 @@ impl Supervisor {
         F: FnMut() -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send,
     {
+        self.spawn_fallible_periodic(name, interval, run_immediately, policy, move || {
+            step().map(|()| Ok(()))
+        });
+    }
+
+    fn spawn_fallible_periodic<F, Fut>(
+        self: &Arc<Self>,
+        name: impl Into<String>,
+        interval: Duration,
+        run_immediately: bool,
+        policy: SupervisionPolicy,
+        mut step: F,
+    ) where
+        F: FnMut() -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(), ()>> + Send,
+    {
         let name = name.into();
         let record = Arc::new(WorkerRecord {
             name: name.clone(),
@@ -283,12 +315,12 @@ impl Supervisor {
 
                 let outcome = AssertUnwindSafe(step()).catch_unwind().await;
                 match outcome {
-                    Ok(()) => {
+                    Ok(result) => {
                         record
                             .state
                             .lock()
                             .unwrap_or_else(|err| err.into_inner())
-                            .record_healthy_step();
+                            .record_completion(result);
                     }
                     Err(payload) => {
                         let panic_msg = panic_payload_message(payload.as_ref());
@@ -404,6 +436,25 @@ pub fn spawn_periodic<F, Fut>(
     Fut: Future<Output = ()> + Send,
 {
     GLOBAL_SUPERVISOR.spawn_periodic(
+        name,
+        interval,
+        run_immediately,
+        SupervisionPolicy::default(),
+        step,
+    );
+}
+
+/// Tasks log the specific cause locally and report one outcome per iteration.
+pub(crate) fn spawn_fallible_periodic<F, Fut>(
+    name: &'static str,
+    interval: Duration,
+    run_immediately: bool,
+    step: F,
+) where
+    F: FnMut() -> Fut + Send + 'static,
+    Fut: Future<Output = Result<(), ()>> + Send,
+{
+    GLOBAL_SUPERVISOR.spawn_fallible_periodic(
         name,
         interval,
         run_immediately,
