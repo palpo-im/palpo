@@ -822,6 +822,16 @@ async fn append_pdu_fenced(
     let all_appservices = crate::appservice::all().await?;
     let service_room = super::AppserviceRoom::new(&pdu.room_id);
     for appservice in all_appservices.values() {
+        // Inbound-only registrations still own their namespaces, but cannot
+        // receive transactions. Skip them before loading room membership.
+        if appservice
+            .registration
+            .url
+            .as_deref()
+            .is_none_or(|url| url.trim().is_empty())
+        {
+            continue;
+        }
         if service_room.includes(appservice).await? {
             crate::sending::send_pdu_appservice(appservice.registration.id.clone(), &pdu.event_id)
                 .await?;
