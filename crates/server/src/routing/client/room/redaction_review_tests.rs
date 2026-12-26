@@ -219,6 +219,7 @@ async fn append_inbound_redaction_pdu(
         transaction_endpoint: None,
         thread_participants: Default::default(),
         thread_latest: None,
+        redaction_room_version: None,
     };
     let mut pdu_json = to_canonical_object(&pdu).unwrap();
     pdu_json.remove("event_id");
@@ -834,6 +835,11 @@ async fn run() {
         json!({})
     );
 
+    let stored_reason = &stored_root["unsigned"]["m.relations"]["m.thread"]["latest_event"]["unsigned"]
+        ["redacted_because"];
+    assert_eq!(stored_reason["content"]["redacts"], reply_two.as_str());
+    assert!(stored_reason.get("redacts").is_none());
+
     let root_http = ok(
         &service,
         "creator",
@@ -857,6 +863,10 @@ async fn run() {
         root_http["unsigned"]["m.relations"]["m.thread"]["latest_event"]["content"],
         json!({})
     );
+    let client_reason = &root_http["unsigned"]["m.relations"]["m.thread"]["latest_event"]["unsigned"]
+        ["redacted_because"];
+    assert_eq!(client_reason["redacts"], reply_two.as_str());
+    assert_eq!(client_reason["content"], stored_reason["content"]);
     assert_eq!(root_http["unsigned"]["m.relations"]["m.thread"]["count"], 2);
 
     for list_endpoint in [
