@@ -219,26 +219,24 @@ pub async fn purge_remote_media_cache(local_server: &ServerName, before_ts: i64)
         .load::<data::media::DbThumbnail>(&mut crate::data::db())
         .await?;
     for thumbnail in thumbnails {
-        coordination::with_lock(&thumbnail.origin_server, &thumbnail.media_id, async {
-            let key =
-                thumbnail_storage_key(&thumbnail.origin_server, &thumbnail.media_id, thumbnail.id);
-            storage::delete(&key).await?;
-            let legacy_id = format!(
-                "{}.{}x{}",
-                thumbnail.media_id, thumbnail.width, thumbnail.height
-            );
-            if data::media::get_metadata(&thumbnail.origin_server, &legacy_id)
-                .await?
-                .is_none()
-            {
-                storage::delete(&media_storage_key(&thumbnail.origin_server, &legacy_id)).await?;
-            }
-            diesel::delete(media_thumbnails::table.filter(media_thumbnails::id.eq(thumbnail.id)))
-                .execute(&mut crate::data::db())
-                .await?;
-            Ok(())
-        })
-        .await?;
+        // No fence: the object key belongs to this row's ID alone, and a row whose
+        // object is already gone is discarded by `validate_cached_thumbnail`.
+        let key =
+            thumbnail_storage_key(&thumbnail.origin_server, &thumbnail.media_id, thumbnail.id);
+        storage::delete(&key).await?;
+        let legacy_id = format!(
+            "{}.{}x{}",
+            thumbnail.media_id, thumbnail.width, thumbnail.height
+        );
+        if data::media::get_metadata(&thumbnail.origin_server, &legacy_id)
+            .await?
+            .is_none()
+        {
+            storage::delete(&media_storage_key(&thumbnail.origin_server, &legacy_id)).await?;
+        }
+        diesel::delete(media_thumbnails::table.filter(media_thumbnails::id.eq(thumbnail.id)))
+            .execute(&mut crate::data::db())
+            .await?;
         deleted += 1;
     }
     Ok(deleted)
@@ -364,20 +362,18 @@ async fn validate_cached_thumbnail(
     storage_origin: &str,
     thumbnail: DbThumbnail,
 ) -> AppResult<Option<DbThumbnail>> {
-    let origin = thumbnail.origin_server.clone();
-    let media_id = thumbnail.media_id.clone();
-    coordination::with_lock(&origin, &media_id, async {
-        let key = storage::thumbnail_key(storage_origin, &thumbnail.media_id, thumbnail.id);
-        if operator.exists(&key).await? {
-            return Ok(Some(thumbnail));
-        }
-        // Only NotFound invalidates metadata. Permission/network errors propagate above.
-        diesel::delete(media_thumbnails::table.filter(media_thumbnails::id.eq(thumbnail.id)))
-            .execute(&mut crate::data::db())
-            .await?;
-        Ok(None)
-    })
-    .await
+    // No fence: publishers write a thumbnail's object before inserting its row and
+    // never reuse an ID, so a row whose object is missing can only be stale or
+    // already being deleted. Removing exactly that row is always safe.
+    let key = storage::thumbnail_key(storage_origin, &thumbnail.media_id, thumbnail.id);
+    if operator.exists(&key).await? {
+        return Ok(Some(thumbnail));
+    }
+    // Only NotFound invalidates metadata. Permission/network errors propagate above.
+    diesel::delete(media_thumbnails::table.filter(media_thumbnails::id.eq(thumbnail.id)))
+        .execute(&mut crate::data::db())
+        .await?;
+    Ok(None)
 }
 
 pub(crate) async fn publish_thumbnail(record: NewDbThumbnail, bytes: &[u8]) -> AppResult<i64> {
@@ -393,6 +389,16 @@ pub(crate) async fn publish_thumbnail(record: NewDbThumbnail, bytes: &[u8]) -> A
     .await
 }
 
+enum Publication {
+    Inserted(i64),
+    Conflict,
+    Refused,
+}
+
+/// Write the object outside the media fence, then insert its row inside it. The
+/// fenced insert refuses once a deletion of the media has started or, for local
+/// media (`require_original`), once the original's metadata is gone. Remote-only
+/// thumbnail caches intentionally do not require an original on this server.
 async fn publish_thumbnail_with_operator(
     operator: &opendal::Operator,
     storage_origin: &str,
@@ -402,35 +408,6 @@ async fn publish_thumbnail_with_operator(
 ) -> AppResult<i64> {
     let origin = record.origin_server.clone();
     let media_id = record.media_id.clone();
-    coordination::with_lock(&origin, &media_id, async {
-        publish_thumbnail_locked(operator, storage_origin, record, bytes, require_original).await
-    })
-    .await
-}
-
-async fn publish_thumbnail_locked(
-    operator: &opendal::Operator,
-    storage_origin: &str,
-    record: NewDbThumbnail,
-    bytes: &[u8],
-    require_original: bool,
-) -> AppResult<i64> {
-    // Local CPU work can finish after a concurrent deletion. Never republish the
-    // captured image once that deletion has removed its original. Remote-only
-    // thumbnail caches intentionally do not require an original on this server.
-    if require_original
-        && (data::media::get_metadata(&record.origin_server, &record.media_id)
-            .await?
-            .is_none()
-            || !operator
-                .exists(&storage::media_key(storage_origin, &record.media_id))
-                .await?)
-    {
-        return Err(crate::MatrixError::not_found(
-            "Original media was deleted before thumbnail publication.",
-        )
-        .into());
-    }
     for _ in 0..3 {
         let existing = media_thumbnails::table
             .filter(media_thumbnails::origin_server.eq(&record.origin_server))
@@ -451,6 +428,15 @@ async fn publish_thumbnail_locked(
                 .execute(&mut crate::data::db())
                 .await?;
         }
+        // Do not spend a storage write on media that is already gone. The fenced
+        // check below is the authoritative one.
+        if require_original
+            && data::media::get_metadata(&record.origin_server, &record.media_id)
+                .await?
+                .is_none()
+        {
+            return Err(coordination::deleted_error());
+        }
         // Reserve the ID without publishing metadata until the object exists.
         let id = diesel::dsl::sql::<diesel::sql_types::BigInt>(
             "SELECT nextval(pg_get_serial_sequence('media_thumbnails', 'id'))",
@@ -459,20 +445,34 @@ async fn publish_thumbnail_locked(
         .await?;
         let key = storage::thumbnail_key(storage_origin, &record.media_id, id);
         operator.write(&key, bytes.to_vec()).await?;
-        let inserted = diesel::insert_into(media_thumbnails::table)
-            .values((media_thumbnails::id.eq(id), &record))
-            .on_conflict_do_nothing()
-            .returning(media_thumbnails::id)
-            .get_result::<i64>(&mut crate::data::db())
-            .await
-            .optional()?;
-        if let Some(id) = inserted {
-            return Ok(id);
+        let row = &record;
+        let publication = coordination::with_lock(&origin, &media_id, async |connection| {
+            if !coordination::publication_allowed(connection, &origin, &media_id, require_original)
+                .await?
+            {
+                return Ok(Publication::Refused);
+            }
+            let inserted = diesel::insert_into(media_thumbnails::table)
+                .values((media_thumbnails::id.eq(id), row))
+                .on_conflict_do_nothing()
+                .returning(media_thumbnails::id)
+                .get_result::<i64>(connection)
+                .await
+                .optional()?;
+            Ok(inserted.map_or(Publication::Conflict, Publication::Inserted))
+        })
+        .await?;
+        // On an ambiguous SQL error the ? above keeps the possibly published file.
+        match publication {
+            Publication::Inserted(id) => return Ok(id),
+            Publication::Refused => {
+                operator.delete(&key).await?;
+                return Err(coordination::deleted_error());
+            }
+            // Another publisher won. Remove only our unused object, then recheck
+            // the winner's file on the next iteration.
+            Publication::Conflict => operator.delete(&key).await?,
         }
-        // A non-cooperating old process may still race. Remove only our known
-        // unused object, then recheck the winner's file on the next iteration.
-        // On ambiguous SQL error the ? above keeps the possibly published file.
-        operator.delete(&key).await?;
     }
     Err(crate::AppError::internal(
         "Thumbnail cache changed repeatedly during publication",
@@ -640,16 +640,22 @@ mod thumbnail_publication_tests {
         let (delete_origin, delete_id, delete_operator) =
             (origin.clone(), media_id.clone(), operator.clone());
         let deletion = tokio::spawn(async move {
-            coordination::with_lock(&delete_origin, &delete_id, async {
+            // Start the deletion while the test controls the moment it releases
+            // the shared fence, then finish it with the real Q06 service.
+            coordination::with_lock(&delete_origin, &delete_id, async |connection| {
+                data::media::begin_deletion(
+                    connection,
+                    &delete_origin,
+                    &delete_id,
+                    UnixMillis::now(),
+                )
+                .await?;
                 let _ = locked_tx.send(());
                 finish_rx.await.unwrap();
-                // Run the same storage/metadata deletion used by the Q06 service,
-                // while the test controls the moment it releases the shared fence.
-                coordination::delete_locked(&delete_operator, "_", &delete_origin, &delete_id)
-                    .await?;
                 Ok(())
             })
-            .await
+            .await?;
+            delete_media_with_operator(&delete_operator, "_", &delete_origin, &delete_id).await
         });
         locked_rx.await.unwrap();
         let (publish_operator, publish_record) = (operator.clone(), record.clone());
@@ -833,7 +839,7 @@ mod deletion_tests {
         let (write_origin, write_id, write_operator) =
             (origin.clone(), media_id.clone(), operator.clone());
         let publisher = tokio::spawn(async move {
-            coordination::with_lock(&write_origin, &write_id, async {
+            coordination::with_lock(&write_origin, &write_id, async |connection| {
                 let _ = acquired_tx.send(());
                 release_rx.await.unwrap();
                 // Exercise the publication protocol using a different coordination
@@ -851,7 +857,7 @@ mod deletion_tests {
                         created_at: UnixMillis::now(),
                     })
                     .returning(media_thumbnails::id)
-                    .get_result::<i64>(&mut crate::data::db())
+                    .get_result::<i64>(connection)
                     .await?;
                 let thumbnail_key = storage::thumbnail_key("_", &write_id, id);
                 write_operator
@@ -889,5 +895,272 @@ mod deletion_tests {
                 .unwrap()
                 .is_none()
         );
+    }
+}
+
+#[cfg(test)]
+mod database_media_publication_tests {
+    use std::time::{Duration, Instant};
+
+    use super::coordination::test_support::*;
+    use super::*;
+
+    fn fs_operator(directory: &tempfile::TempDir) -> opendal::Operator {
+        opendal::Operator::new(
+            opendal::services::Fs::default().root(directory.path().to_str().unwrap()),
+        )
+        .unwrap()
+    }
+
+    async fn stored_files(operator: &opendal::Operator, prefix: &str) -> usize {
+        // Listing a directory also returns the directory itself.
+        operator
+            .list(prefix)
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|entry| entry.metadata().is_file())
+            .count()
+    }
+
+    fn thumbnail_record(origin: &ServerName, media_id: &str) -> NewDbThumbnail {
+        NewDbThumbnail {
+            media_id: media_id.to_owned(),
+            origin_server: origin.to_owned(),
+            content_type: Some("image/png".into()),
+            disposition_type: None,
+            file_size: 3,
+            width: 96,
+            height: 96,
+            resize_method: "scale".into(),
+            created_at: UnixMillis::now(),
+        }
+    }
+
+    async fn insert_original(
+        operator: &opendal::Operator,
+        origin: &ServerName,
+        media_id: &str,
+    ) -> String {
+        data::media::insert_metadata(&data::media::NewDbMetadata {
+            media_id: media_id.to_owned(),
+            origin_server: origin.to_owned(),
+            content_type: None,
+            disposition_type: None,
+            file_name: None,
+            file_extension: None,
+            file_size: 4,
+            file_hash: None,
+            created_by: None,
+            created_at: UnixMillis::now(),
+        })
+        .await
+        .unwrap();
+        let original = storage::media_key("_", media_id);
+        operator.write(&original, b"file".to_vec()).await.unwrap();
+        original
+    }
+
+    /// The hardest interleaving once object writes run outside the fence: the
+    /// thumbnail object lands after the deletion's storage pass. The publisher
+    /// must see the pending deletion, refuse, and remove its own object.
+    #[tokio::test]
+    #[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL"]
+    async fn database_thumbnail_written_after_deletion_storage_pass_is_refused_and_removed() {
+        crate::test_database::init();
+        let directory = tempfile::tempdir().unwrap();
+        let operator = fs_operator(&directory);
+        let origin = ServerName::parse("late-publish.test").unwrap();
+        let origin: &ServerName = &origin;
+        let media_id = format!("late-publish-{}", uuid::Uuid::new_v4());
+        let original = insert_original(&operator, origin, &media_id).await;
+
+        coordination::begin_deletion(origin, &media_id)
+            .await
+            .unwrap();
+        // Simulate the storage pass having finished before the publisher writes.
+        operator.delete(&original).await.unwrap();
+        let refused = publish_thumbnail_with_operator(
+            &operator,
+            "_",
+            thumbnail_record(origin, &media_id),
+            b"png",
+            true,
+        )
+        .await;
+        assert!(
+            refused.is_err(),
+            "publication during deletion must be refused"
+        );
+        // Remote-only caches are refused too while a deletion is pending.
+        assert!(
+            publish_thumbnail_with_operator(
+                &operator,
+                "_",
+                thumbnail_record(origin, &media_id),
+                b"png",
+                false,
+            )
+            .await
+            .is_err()
+        );
+        let thumbnails = format!("{original}.thumbnails/");
+        assert!(
+            stored_files(&operator, &thumbnails).await == 0,
+            "refused publisher left its object behind"
+        );
+        delete_media_with_operator(&operator, "_", origin, &media_id)
+            .await
+            .unwrap();
+        assert!(
+            data::media::get_metadata(origin, &media_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            data::media::get_thumbnail_by_dimension(origin, &media_id, 96, 96)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // A local thumbnail is never republished after its original is deleted.
+        assert!(
+            publish_thumbnail_with_operator(
+                &operator,
+                "_",
+                thumbnail_record(origin, &media_id),
+                b"png",
+                true,
+            )
+            .await
+            .is_err()
+        );
+        assert!(stored_files(&operator, &thumbnails).await == 0);
+    }
+
+    /// A failed storage pass keeps the deletion pending: publications stay refused
+    /// and metadata stays for the retry.
+    #[tokio::test]
+    #[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL"]
+    async fn database_failed_deletion_keeps_refusing_publication_until_retried() {
+        crate::test_database::init();
+        let directory = tempfile::tempdir().unwrap();
+        let operator = fs_operator(&directory);
+        let origin = ServerName::parse("failed-delete.test").unwrap();
+        let origin: &ServerName = &origin;
+        let media_id = format!("failed-delete-{}", uuid::Uuid::new_v4());
+        let original = insert_original(&operator, origin, &media_id).await;
+        operator.delete(&original).await.unwrap();
+        // A nonempty directory at the original file key deterministically fails DELETE.
+        operator
+            .write(&format!("{original}/blocker"), b"fail".to_vec())
+            .await
+            .unwrap();
+        assert!(
+            delete_media_with_operator(&operator, "_", origin, &media_id)
+                .await
+                .is_err()
+        );
+        assert!(
+            data::media::get_metadata(origin, &media_id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            publish_thumbnail_with_operator(
+                &operator,
+                "_",
+                thumbnail_record(origin, &media_id),
+                b"png",
+                true,
+            )
+            .await
+            .is_err()
+        );
+        operator
+            .delete_with(&format!("{original}/"))
+            .recursive(true)
+            .await
+            .unwrap();
+        delete_media_with_operator(&operator, "_", origin, &media_id)
+            .await
+            .unwrap();
+        assert!(
+            data::media::get_metadata(origin, &media_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL"]
+    async fn database_thumbnail_publication_waits_for_another_instance_past_statement_timeout() {
+        crate::test_database::init();
+        let directory = tempfile::tempdir().unwrap();
+        let operator = fs_operator(&directory);
+        let origin = ServerName::parse("publish-wait.test").unwrap();
+        let origin: &ServerName = &origin;
+        let media_id = format!("publish-wait-{}", uuid::Uuid::new_v4());
+        // The test pool's statement_timeout is 5 s.
+        let hold = Duration::from_millis(6_500);
+        let started = Instant::now();
+        let holder = hold_fence_elsewhere(origin.to_owned(), media_id.clone(), hold).await;
+        let id = publish_thumbnail_with_operator(
+            &operator,
+            "_",
+            thumbnail_record(origin, &media_id),
+            b"png",
+            false,
+        )
+        .await
+        .expect("waiting for another instance's fence must not fail the request");
+        assert!(started.elapsed() >= hold);
+        holder.await.unwrap();
+        assert!(
+            operator
+                .exists(&storage::thumbnail_key("_", &media_id, id))
+                .await
+                .unwrap()
+        );
+    }
+
+    /// Serving a cached thumbnail never waits for the media fence.
+    #[tokio::test]
+    #[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL"]
+    async fn database_cached_thumbnail_validation_does_not_wait_for_the_fence() {
+        crate::test_database::init();
+        let directory = tempfile::tempdir().unwrap();
+        let operator = fs_operator(&directory);
+        let origin = ServerName::parse("cache-hit.test").unwrap();
+        let origin: &ServerName = &origin;
+        let media_id = format!("cache-hit-{}", uuid::Uuid::new_v4());
+        let id = publish_thumbnail_with_operator(
+            &operator,
+            "_",
+            thumbnail_record(origin, &media_id),
+            b"png",
+            false,
+        )
+        .await
+        .unwrap();
+        let row = data::media::get_thumbnail_by_dimension(origin, &media_id, 96, 96)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.id, id);
+        let holder =
+            hold_fence_elsewhere(origin.to_owned(), media_id.clone(), Duration::from_secs(3)).await;
+        let validated = tokio::time::timeout(
+            Duration::from_secs(1),
+            validate_cached_thumbnail(&operator, "_", row),
+        )
+        .await
+        .expect("cache hit waited for the media fence")
+        .unwrap();
+        assert_eq!(validated.map(|row| row.id), Some(id));
+        holder.await.unwrap();
     }
 }
