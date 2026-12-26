@@ -721,9 +721,49 @@ mod thumbnail_publication_tests {
 mod deletion_tests {
     use super::*;
 
+    const INTERRUPTED: i32 = 73;
+
+    // Start the real embedded server twice, with fresh process globals and
+    // the same isolated PostgreSQL database and filesystem on both starts.
+    async fn deletion_child(phase: &str) {
+        let media_id = std::env::var("PALPO_TEST_DELETION_ID").unwrap();
+        let mut conf: crate::config::ServerConfig = serde_json::from_value(serde_json::json!({
+            "server_name": "q06.test",
+            "db": {"url": std::env::var("PALPO_TEST_DATABASE_URL").unwrap()},
+        }))
+        .unwrap();
+        conf.well_known.client = Some("https://q06.test".to_owned());
+        conf.storage = config::StorageConfig::Fs {
+            root: std::env::var("PALPO_TEST_DELETION_ROOT").unwrap(),
+        };
+        let _server = crate::MatrixServer::initialize(conf).await.unwrap();
+        let origin = config::server_name();
+        if phase == "interrupt" {
+            coordination::begin_deletion(origin, &media_id)
+                .await
+                .unwrap();
+            // Stop after the commit, before any storage I/O or graceful shutdown.
+            std::process::exit(INTERRUPTED);
+        }
+        assert_eq!(phase, "restart");
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while data::media::has_deletion_target(origin, &media_id)
+                .await
+                .unwrap()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("startup worker did not finish the interrupted deletion");
+    }
+
     #[tokio::test]
     #[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL"]
     async fn deletion_removes_objects_and_retains_metadata_until_storage_succeeds() {
+        if let Ok(phase) = std::env::var("PALPO_TEST_DELETION_PHASE") {
+            return deletion_child(&phase).await;
+        }
         crate::test_database::init();
         let directory = tempfile::tempdir().unwrap();
         let operator = opendal::Operator::new(
@@ -800,13 +840,44 @@ mod deletion_tests {
             .await
             .unwrap();
         operator.write(&original, b"file".to_vec()).await.unwrap();
+        let run = |phase: &str| {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored", "--exact", "--nocapture",
+                    "media::deletion_tests::deletion_removes_objects_and_retains_metadata_until_storage_succeeds",
+                ])
+                .env("PALPO_TEST_DELETION_PHASE", phase)
+                .env("PALPO_TEST_DELETION_ID", &media_id)
+                .env("PALPO_TEST_DELETION_ROOT", directory.path())
+                .status()
+                .unwrap()
+        };
+        assert_eq!(run("interrupt").code(), Some(INTERRUPTED));
+        assert!(operator.exists(&original).await.unwrap());
+        // Only advance the marker's age. The new process must discover it
+        // and finish deletion without a second request from this caller.
+        assert_eq!(
+            diesel::sql_query(
+                "UPDATE media_deletions SET started_at=0 WHERE origin_server=$1 AND media_id=$2"
+            )
+            .bind::<diesel::sql_types::Text, _>(origin.as_str())
+            .bind::<diesel::sql_types::Text, _>(&media_id)
+            .execute(&mut data::db())
+            .await
+            .unwrap(),
+            1
+        );
+        assert!(run("restart").success());
+        assert!(
+            !data::media::has_deletion_target(&origin, &media_id)
+                .await
+                .unwrap()
+        );
+        assert!(!operator.exists(&original).await.unwrap());
         let restarted_operator = opendal::Operator::new(
             opendal::services::Fs::default().root(directory.path().to_str().unwrap()),
         )
         .unwrap();
-        delete_media_with_operator(&restarted_operator, "_", &origin, &media_id)
-            .await
-            .unwrap();
         delete_media_with_operator(&restarted_operator, "_", &origin, &media_id)
             .await
             .unwrap();
