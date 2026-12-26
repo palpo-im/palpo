@@ -432,6 +432,7 @@ pub(crate) async fn append_backfilled_pdu(
                 .execute(conn)
                 .await?;
             data.save_with_conn(conn).await?;
+            super::save_predecessors(conn, pdu).await?;
             diesel::update(events::table.find(&pdu.event_id))
                 .set((
                     events::is_outlier.eq(false),
@@ -449,17 +450,6 @@ pub(crate) async fn append_backfilled_pdu(
         })
         .await?;
     if promoted {
-        for prev in &pdu.prev_events {
-            crate::data::room::NewDbEventEdge {
-                room_id: pdu.room_id.clone(),
-                event_depth: pdu.depth as i64,
-                event_id: pdu.event_id.clone(),
-                event_sn: pdu.event_sn,
-                prev_id: prev.clone(),
-            }
-            .save()
-            .await?;
-        }
         crate::event::search::save_pdu(pdu, &json).await?;
         let mut promoted = pdu.clone();
         promoted.is_outlier = false;

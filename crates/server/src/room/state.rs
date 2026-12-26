@@ -535,62 +535,48 @@ pub async fn get_forward_extremities(room_id: &RoomId) -> AppResult<Vec<OwnedEve
 pub async fn set_forward_extremities<'a, I>(
     room_id: &RoomId,
     event_ids: I,
-    _lock: &RoomMutexGuard,
+    lock: &RoomMutexGuard,
 ) -> AppResult<()>
 where
     I: Iterator<Item = &'a EventId> + Send + 'a,
 {
-    replace_extremities(room_id, event_ids.collect(), None).await
+    let event_ids: Vec<_> = event_ids.collect();
+    connect()
+        .transaction::<_, AppError, _>(async |conn| {
+            replace_extremities(conn, room_id, event_ids, None, lock).await
+        })
+        .await
 }
 
-/// Local appends arrive as outliers. Their backward marker is a single
-/// insert, so it can commit with the new forward set. Gap recovery for
-/// promoted events requires separate history lookups outside the transaction.
-pub(super) async fn set_append_extremities(
-    pdu: &SnPduEvent,
-    event_ids: Vec<&EventId>,
-    _lock: &RoomMutexGuard,
-) -> AppResult<()> {
-    let marker = pdu.is_outlier.then_some(&*pdu.event_id);
-    replace_extremities(&pdu.room_id, event_ids, marker).await?;
-    if !pdu.is_outlier {
-        update_backward_extremities(pdu).await?;
-    }
-    Ok(())
-}
-
-async fn replace_extremities(
+/// The caller holds the room append fence. Live appends must use their
+/// publication transaction so a failed write cannot leave an unpublished tip.
+pub(super) async fn replace_extremities(
+    conn: &mut AsyncPgConnection,
     room_id: &RoomId,
     event_ids: Vec<&EventId>,
     backward_marker: Option<&EventId>,
+    _lock: &RoomMutexGuard,
 ) -> AppResult<()> {
-    // The caller holds the cross-process append fence. Publish the complete set
-    // atomically so readers never observe a delete/insert gap.
-    connect()
-        .transaction::<_, AppError, _>(async |conn| {
-            diesel::delete(
-                event_forward_extremities::table
-                    .filter(event_forward_extremities::room_id.eq(room_id))
-                    .filter(event_forward_extremities::event_id.ne_all(&event_ids)),
-            )
+    diesel::delete(
+        event_forward_extremities::table
+            .filter(event_forward_extremities::room_id.eq(room_id))
+            .filter(event_forward_extremities::event_id.ne_all(&event_ids)),
+    )
+    .execute(conn)
+    .await?;
+    for event_id in event_ids {
+        diesel::insert_into(event_forward_extremities::table)
+            .values((
+                event_forward_extremities::room_id.eq(room_id),
+                event_forward_extremities::event_id.eq(event_id),
+            ))
+            .on_conflict_do_nothing()
             .execute(conn)
             .await?;
-            for event_id in event_ids {
-                diesel::insert_into(event_forward_extremities::table)
-                    .values((
-                        event_forward_extremities::room_id.eq(room_id),
-                        event_forward_extremities::event_id.eq(event_id),
-                    ))
-                    .on_conflict_do_nothing()
-                    .execute(conn)
-                    .await?;
-            }
-            if let Some(event_id) = backward_marker {
-                insert_backward_marker(conn, room_id, event_id).await?;
-            }
-            Ok(())
-        })
-        .await?;
+    }
+    if let Some(event_id) = backward_marker {
+        insert_backward_marker(conn, room_id, event_id).await?;
+    }
     Ok(())
 }
 
