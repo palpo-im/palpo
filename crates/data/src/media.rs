@@ -100,22 +100,245 @@ async fn read_upload_reservation(
         .map_err(Into::into)
 }
 
-pub async fn complete_upload(
+#[derive(diesel::QueryableByName)]
+struct Found {
+    #[diesel(sql_type = diesel::sql_types::Bool)]
+    found: bool,
+}
+
+/// Claim a reserved upload for one publication attempt. Returns `false` while
+/// another attempt holds a claim that started at or after `stale_before`.
+/// The caller must hold the reservation row lock or the media fence.
+pub async fn claim_upload_publication(
+    conn: &mut diesel_async::AsyncPgConnection,
+    server: &ServerName,
+    media_id: &str,
+    token: &str,
+    now: UnixMillis,
+    stale_before: UnixMillis,
+) -> DataResult<bool> {
+    let claimed = diesel::sql_query(
+        "UPDATE media_upload_reservations SET publishing_token=$3, publishing_since=$4 \
+         WHERE origin_server=$1 AND media_id=$2 AND NOT uploaded \
+         AND (publishing_token IS NULL OR publishing_token=$3 OR publishing_since < $5)",
+    )
+    .bind::<diesel::sql_types::Text, _>(server.as_str())
+    .bind::<diesel::sql_types::Text, _>(media_id)
+    .bind::<diesel::sql_types::Text, _>(token)
+    .bind::<diesel::sql_types::BigInt, _>(now.0 as i64)
+    .bind::<diesel::sql_types::BigInt, _>(stale_before.0 as i64)
+    .execute(conn)
+    .await?;
+    Ok(claimed == 1)
+}
+
+/// Publish an upload whose object was written under `token`'s claim. Returns
+/// `false`, without writing anything, if the claim is no longer held.
+pub async fn complete_claimed_upload(
     conn: &mut diesel_async::AsyncPgConnection,
     metadata: &NewDbMetadata,
-) -> DataResult<()> {
+    token: &str,
+) -> DataResult<bool> {
+    let finished = diesel::sql_query(
+        "UPDATE media_upload_reservations \
+         SET uploaded=TRUE, publishing_token=NULL, publishing_since=NULL \
+         WHERE origin_server=$1 AND media_id=$2 AND publishing_token=$3 AND NOT uploaded",
+    )
+    .bind::<diesel::sql_types::Text, _>(metadata.origin_server.as_str())
+    .bind::<diesel::sql_types::Text, _>(&metadata.media_id)
+    .bind::<diesel::sql_types::Text, _>(token)
+    .execute(&mut *conn)
+    .await?;
+    if finished != 1 {
+        return Ok(false);
+    }
     diesel::insert_into(media_metadatas::table)
         .values(metadata)
         .execute(conn)
         .await?;
+    Ok(true)
+}
+
+/// Drop an unfinished claim so another attempt can publish without waiting for
+/// the lease to expire. Releasing a claim that is no longer held does nothing.
+pub async fn release_upload_publication(
+    server: &ServerName,
+    media_id: &str,
+    token: &str,
+) -> DataResult<()> {
     diesel::sql_query(
-        "UPDATE media_upload_reservations SET uploaded=TRUE WHERE origin_server=$1 AND media_id=$2",
+        "UPDATE media_upload_reservations SET publishing_token=NULL, publishing_since=NULL \
+         WHERE origin_server=$1 AND media_id=$2 AND publishing_token=$3",
     )
-    .bind::<diesel::sql_types::Text, _>(metadata.origin_server.as_str())
-    .bind::<diesel::sql_types::Text, _>(&metadata.media_id)
+    .bind::<diesel::sql_types::Text, _>(server.as_str())
+    .bind::<diesel::sql_types::Text, _>(media_id)
+    .bind::<diesel::sql_types::Text, _>(token)
+    .execute(&mut crate::db())
+    .await?;
+    Ok(())
+}
+
+/// A failed cleanup can outlive both the metadata and the upload reservation.
+pub async fn has_deletion_target(server: &ServerName, media_id: &str) -> DataResult<bool> {
+    let row: Found = diesel::sql_query(
+        "SELECT EXISTS (SELECT 1 FROM media_metadatas WHERE origin_server=$1 AND media_id=$2 \
+         UNION ALL SELECT 1 FROM media_deletions WHERE origin_server=$1 AND media_id=$2) AS found",
+    )
+    .bind::<diesel::sql_types::Text, _>(server.as_str())
+    .bind::<diesel::sql_types::Text, _>(media_id)
+    .get_result(&mut crate::db())
+    .await?;
+    Ok(row.found)
+}
+
+/// Whether a deletion or retry is still pending.
+pub async fn deletion_pending(
+    conn: &mut impl horme::GetConnection<Connection = diesel_async::AsyncPgConnection>,
+    server: &ServerName,
+    media_id: &str,
+) -> DataResult<bool> {
+    let row: Found = diesel::sql_query(
+        "SELECT EXISTS (SELECT 1 FROM media_deletions WHERE origin_server=$1 AND media_id=$2) AS found",
+    )
+    .bind::<diesel::sql_types::Text, _>(server.as_str())
+    .bind::<diesel::sql_types::Text, _>(media_id)
+    .get_result(conn)
+    .await?;
+    Ok(row.found)
+}
+
+/// Register a unique object ID before writing a thumbnail. Caller holds the media lock.
+pub async fn claim_thumbnail(
+    conn: &mut diesel_async::AsyncPgConnection,
+    server: &ServerName,
+    media_id: &str,
+) -> DataResult<i64> {
+    #[derive(diesel::QueryableByName)]
+    struct Claim {
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        thumbnail_id: i64,
+    }
+    let claim = diesel::sql_query(
+        "INSERT INTO media_thumbnail_publications (origin_server, media_id, thumbnail_id) \
+         VALUES ($1, $2, nextval(pg_get_serial_sequence('media_thumbnails', 'id'))) \
+         RETURNING thumbnail_id",
+    )
+    .bind::<diesel::sql_types::Text, _>(server.as_str())
+    .bind::<diesel::sql_types::Text, _>(media_id)
+    .get_result::<Claim>(conn)
+    .await?;
+    Ok(claim.thumbnail_id)
+}
+
+/// Consume in the same transaction as the metadata insert. A missing claim
+/// means deletion intervened, even if its marker has already been removed.
+pub async fn take_thumbnail_claim(
+    conn: &mut impl horme::GetConnection<Connection = diesel_async::AsyncPgConnection>,
+    server: &ServerName,
+    media_id: &str,
+    id: i64,
+) -> DataResult<bool> {
+    let taken = diesel::sql_query(
+        "DELETE FROM media_thumbnail_publications \
+         WHERE origin_server=$1 AND media_id=$2 AND thumbnail_id=$3",
+    )
+    .bind::<diesel::sql_types::Text, _>(server.as_str())
+    .bind::<diesel::sql_types::Text, _>(media_id)
+    .bind::<diesel::sql_types::BigInt, _>(id)
+    .execute(conn)
+    .await?;
+    Ok(taken == 1)
+}
+
+/// Revoke outstanding thumbnail writes before the storage pass. Each pass
+/// gets its own ID so an older completion cannot retire a newer cleanup.
+pub async fn begin_deletion(
+    conn: &mut diesel_async::AsyncPgConnection,
+    server: &ServerName,
+    media_id: &str,
+    started_at: UnixMillis,
+    attempt_id: &str,
+) -> DataResult<()> {
+    diesel::sql_query(
+        "INSERT INTO media_deletions (origin_server, media_id, started_at, attempt_id) VALUES ($1, $2, $3, $4) \
+         ON CONFLICT (origin_server, media_id) DO UPDATE \
+         SET started_at=EXCLUDED.started_at, attempt_id=EXCLUDED.attempt_id",
+    )
+    .bind::<diesel::sql_types::Text, _>(server.as_str())
+    .bind::<diesel::sql_types::Text, _>(media_id)
+    .bind::<diesel::sql_types::BigInt, _>(started_at.0 as i64)
+    .bind::<diesel::sql_types::Text, _>(attempt_id)
+    .execute(&mut *conn)
+    .await?;
+    diesel::sql_query(
+        "DELETE FROM media_thumbnail_publications WHERE origin_server=$1 AND media_id=$2",
+    )
+    .bind::<diesel::sql_types::Text, _>(server.as_str())
+    .bind::<diesel::sql_types::Text, _>(media_id)
     .execute(conn)
     .await?;
     Ok(())
+}
+
+/// Remove the media's thumbnail rows, metadata and deletion marker atomically.
+/// The caller must have removed the stored objects first.
+pub async fn finish_deletion(
+    conn: &mut diesel_async::AsyncPgConnection,
+    server: &ServerName,
+    media_id: &str,
+    attempt_id: &str,
+) -> DataResult<()> {
+    let current = diesel::sql_query(
+        "DELETE FROM media_deletions WHERE origin_server=$1 AND media_id=$2 AND attempt_id=$3",
+    )
+    .bind::<diesel::sql_types::Text, _>(server.as_str())
+    .bind::<diesel::sql_types::Text, _>(media_id)
+    .bind::<diesel::sql_types::Text, _>(attempt_id)
+    .execute(&mut *conn)
+    .await?;
+    if current == 0 {
+        return Ok(());
+    }
+    diesel::delete(
+        media_thumbnails::table
+            .filter(media_thumbnails::origin_server.eq(server))
+            .filter(media_thumbnails::media_id.eq(media_id)),
+    )
+    .execute(&mut *conn)
+    .await?;
+    diesel::delete(
+        media_metadatas::table
+            .filter(media_metadatas::origin_server.eq(server))
+            .filter(media_metadatas::media_id.eq(media_id)),
+    )
+    .execute(&mut *conn)
+    .await?;
+    // An outstanding upload must not publish after the marker is gone.
+    // Keep spent reservations so their IDs still cannot be overwritten.
+    diesel::sql_query(
+        "DELETE FROM media_upload_reservations WHERE origin_server=$1 AND media_id=$2 AND NOT uploaded",
+    )
+    .bind::<diesel::sql_types::Text, _>(server.as_str())
+    .bind::<diesel::sql_types::Text, _>(media_id)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Whether metadata for this media exists, read on the caller's connection.
+pub async fn metadata_exists(
+    conn: &mut diesel_async::AsyncPgConnection,
+    server: &ServerName,
+    media_id: &str,
+) -> DataResult<bool> {
+    diesel::select(diesel::dsl::exists(
+        media_metadatas::table
+            .filter(media_metadatas::origin_server.eq(server))
+            .filter(media_metadatas::media_id.eq(media_id)),
+    ))
+    .get_result(conn)
+    .await
+    .map_err(Into::into)
 }
 
 /// List `(origin_server, media_id)` for every media item created by a user.
