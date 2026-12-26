@@ -103,14 +103,15 @@ fn database_sliding_sync_batches_selected_memberships() {
 }
 
 async fn selected_memberships() {
+    const TOKEN: &str = "sliding-batch-owner";
     configure();
-    create_user("owner", OWNER).await;
+    create_user("batch-owner", TOKEN).await;
     let service = Service::new(crate::routing::root());
     let mut rooms = Vec::new();
     for name in ["subscribed", "active", "idle", "also idle"] {
         let created = client_api(
             &service,
-            OWNER,
+            TOKEN,
             "createRoom",
             json!({
                 "room_version": "11", "name": name,
@@ -125,7 +126,7 @@ async fn selected_memberships() {
     });
     let start = post(
         &service,
-        OWNER,
+        TOKEN,
         format!("{SYNC}?timeout=0"),
         request.clone(),
     )
@@ -133,7 +134,7 @@ async fn selected_memberships() {
     assert_eq!(start["rooms"].as_object().unwrap().len(), rooms.len());
     let settled = post(
         &service,
-        OWNER,
+        TOKEN,
         format!("{SYNC}?timeout=0&pos={}", pos(&start)),
         request.clone(),
     )
@@ -143,7 +144,7 @@ async fn selected_memberships() {
             "http://localhost/_matrix/client/v3/rooms/{}/send/m.room.message/batch",
             rooms[1]
         ))
-        .add_header("Authorization", format!("Bearer {OWNER}"), true)
+        .add_header("Authorization", format!("Bearer {TOKEN}"), true)
         .json(&json!({"msgtype": "m.text", "body": "active"})),
         &service,
     )
@@ -155,7 +156,7 @@ async fn selected_memberships() {
     let spy = crate::test_database::sql_spy::SqlSpy::install().await;
     let next = post(
         &service,
-        OWNER,
+        TOKEN,
         format!("{SYNC}?timeout=0&pos={}", pos(&settled)),
         request,
     )
