@@ -24,7 +24,7 @@ use crate::data::schema::*;
 use crate::data::sending::NewDbOutgoingRequest;
 use crate::data::{connect, coordination_connect, diesel_exists};
 use crate::event::{PduBuilder, PduEvent};
-use crate::room::{push_action, state, timeline};
+use crate::room::{push_action, state};
 use crate::{
     AppError, AppResult, MatrixError, RoomMutexGuard, SnPduEvent, config, data, membership,
 };
@@ -252,21 +252,14 @@ pub async fn get_may_missing_pdus(
     room_id: &RoomId,
     event_ids: &[OwnedEventId],
 ) -> AppResult<(Vec<SnPduEvent>, Vec<OwnedEventId>)> {
-    let events = event_datas::table
-        .filter(event_datas::room_id.eq(room_id))
-        .filter(event_datas::event_id.eq_any(event_ids))
-        .select(event_datas::event_id)
-        .load::<OwnedEventId>(&mut crate::data::db())
-        .await?;
-
-    let mut pdus = Vec::with_capacity(events.len());
     let mut missing_ids = event_ids.iter().cloned().collect::<HashSet<_>>();
-    for event_id in events {
-        let Ok(pdu) = timeline::get_pdu(&event_id).await else {
-            continue;
-        };
-        pdus.push(pdu);
-        missing_ids.remove(&event_id);
+    let mut pdus = Vec::with_capacity(missing_ids.len());
+    for chunk in event_ids.chunks(batch::CHUNK_SIZE) {
+        for pdu in batch::load_room_chunk(room_id, chunk).await? {
+            if missing_ids.remove(&pdu.event_id) {
+                pdus.push(pdu);
+            }
+        }
     }
     Ok((pdus, missing_ids.into_iter().collect()))
 }

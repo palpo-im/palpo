@@ -229,7 +229,28 @@ async fn review_timeline_batch_preserves_events_and_bounds_storage_queries() {
     assert!(batch.take(&ids[1]).await.is_err());
     assert!(batch.take(&ids[2]).await.unwrap_err().is_not_found());
     assert!(batch.take(&missing).await.unwrap_err().is_not_found());
+    let mut requested = ids.clone();
+    requested.extend([ids[0].clone(), missing.clone()]);
     spy.reset();
+    let (found, absent) = super::get_may_missing_pdus(&room, &requested)
+        .await
+        .unwrap();
+    assert_eq!(storage_reads(), 2, "one joined read per chunk");
+    assert_eq!(found.len(), ids.len() - 2);
+    assert_eq!(found.iter().filter(|p| p.event_id == ids[0]).count(), 1);
+    assert_eq!(
+        absent.into_iter().collect::<std::collections::HashSet<_>>(),
+        std::collections::HashSet::from([ids[1].clone(), ids[2].clone(), missing])
+    );
+    let other: OwnedRoomId = "!other:timeline-perf.test".try_into().unwrap();
+    let (found, absent) = super::get_may_missing_pdus(&other, &ids[..1])
+        .await
+        .unwrap();
+    assert!(found.is_empty());
+    assert_eq!(absent, ids[..1]);
+    spy.reset();
+    let (found, absent) = super::get_may_missing_pdus(&room, &[]).await.unwrap();
+    assert!(found.is_empty() && absent.is_empty());
     let _empty = PduBatch::load(std::iter::empty()).await.unwrap();
     assert!(!spy.snapshot().iter().any(|sql| sql.contains("event_datas")));
     spy.uninstall().await;
@@ -517,7 +538,7 @@ async fn check_append_rollback(service: &salvo::Service, room: &crate::core::Roo
     let event: OwnedEventId = sent["event_id"].as_str().unwrap().try_into().unwrap();
     assert_eq!(
         state::get_forward_extremities(room).await.unwrap(),
-        [event.clone()]
+        std::slice::from_ref(&event)
     );
     let retry = send()
         .send(service)
