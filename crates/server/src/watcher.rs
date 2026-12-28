@@ -475,7 +475,9 @@ pub(crate) async fn load_watch_snapshot(
     profiles: bool,
 ) -> AppResult<WatchSnapshot> {
     // One statement gives all streams a consistent snapshot instead of issuing
-    // sequential round trips for each idle device on every poll.
+    // sequential round trips for each idle device on every poll. Read just the
+    // newest publication per watched room via event_points_room_live_publication.
+    // Aggregating the whole join visits every historical publication on each wake.
     diesel::sql_query(
         "WITH joined_rooms AS (
             SELECT room_id FROM (
@@ -510,7 +512,15 @@ pub(crate) async fn load_watch_snapshot(
           COALESCE((SELECT MAX(id) FROM user_peeks WHERE user_id = $1 AND device_id = $2), 0) AS peek_max_id,
           COALESCE((SELECT MAX(id) FROM room_users WHERE user_id = $1 OR room_id IN (SELECT room_id FROM watched_rooms)), 0) AS membership_id,
           COALESCE((SELECT MAX(a.admitted_sn) FROM room_invite_admissions a INNER JOIN room_users ru ON ru.id = a.room_user_id WHERE ru.user_id = $1), 0) AS invite_admitted_sn,
-          COALESCE((SELECT MAX(live_published_sn) FROM event_points WHERE live_published_sn IS NOT NULL AND room_id IN (SELECT room_id FROM watched_rooms)), 0) AS event_sn,
+          COALESCE((
+            SELECT MAX(tip.live_published_sn)
+            FROM watched_rooms r
+            CROSS JOIN LATERAL (
+                SELECT live_published_sn FROM event_points
+                WHERE room_id = r.room_id AND live_published_sn IS NOT NULL
+                ORDER BY live_published_sn DESC LIMIT 1
+            ) AS tip
+          ), 0) AS event_sn,
           COALESCE((SELECT MAX(deliver_sn) FROM event_stickies WHERE deliver_sn IS NOT NULL AND room_id IN (SELECT room_id FROM watched_rooms)), 0) AS sticky_sn,
           COALESCE((SELECT MAX(occur_sn) FROM user_datas WHERE user_id = $1), 0) AS account_data_sn,
           COALESCE((SELECT MAX(sn) FROM event_receipts_notification_cursors WHERE user_id = $1), 0) AS notification_cursor_sn,
@@ -945,6 +955,13 @@ mod database_tests {
             previous = current;
         }
         assert_eq!(previous.profile_sn, 70);
+        assert_eq!(previous.event_sn, 40);
+        // The global tip can belong to either room. A newer event identity
+        // does not imply a newer publication.
+        diesel::sql_query("INSERT INTO event_points(event_id,event_sn,room_id,frame_id,live_published_sn,live_published_frame_id) VALUES ('$watch-old',99,'!watch:example.org',1,12,1),('$watch-newer',41,'!new:example.org',1,90,1)")
+            .execute(&mut crate::data::db()).await.unwrap();
+        previous = load_watch_snapshot(&user, device, true).await.unwrap();
+        assert_eq!(previous.event_sn, 90);
         assert_eq!(
             load_watch_snapshot(&user, device, false)
                 .await
