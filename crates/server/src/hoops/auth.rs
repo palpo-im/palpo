@@ -210,9 +210,12 @@ async fn auth_by_local_token(token: &str, aa: &AuthArgs, depot: &mut Depot) -> A
     let cache_ttl = Duration::from_secs(config::get().native_token_cache_ttl);
     let token_auth = crate::data::user::authenticate_token(token, cache_ttl)
         .await
-        .map_err(|e| {
+        .map_err(|e| -> AppError {
+            if matches!(e, crate::data::DataError::Pool(_)) {
+                return e.into();
+            }
             tracing::error!("failed to query access token: {e}");
-            MatrixError::unknown("Internal server error during authentication")
+            MatrixError::unknown("Internal server error during authentication").into()
         })?;
     if let Some(crate::data::user::TokenAuth {
         user,
