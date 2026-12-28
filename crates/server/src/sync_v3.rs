@@ -2598,6 +2598,19 @@ mod joined_room_failure_tests {
             .unwrap()
             .to_owned();
 
+        // A private room rejects an uninvited join as a client error. The
+        // same user must be able to join immediately after the invitation.
+        let mut denied =
+            TestClient::post(format!("http://localhost/_matrix/client/v3/join/{room_id}"))
+                .add_header("Authorization", "Bearer v3s-bob-tok", true)
+                .json(&json!({}))
+                .send(&service)
+                .await;
+        assert_eq!(denied.status_code, Some(StatusCode::FORBIDDEN));
+        assert_eq!(
+            denied.take_json::<Value>().await.unwrap()["errcode"],
+            "M_FORBIDDEN"
+        );
         let inv_res = TestClient::post(format!(
             "http://localhost/_matrix/client/v3/rooms/{room_id}/invite"
         ))

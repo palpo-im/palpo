@@ -22,6 +22,7 @@ use crate::core::federation::membership::{
 };
 use crate::core::federation::transaction::Edu;
 use crate::core::identifiers::*;
+use crate::core::room::JoinRule;
 use crate::core::serde::{
     CanonicalJsonObject, CanonicalJsonValue, to_canonical_value, to_raw_json_value,
 };
@@ -121,7 +122,8 @@ pub async fn join_room(
         });
     }
 
-    if let Ok(membership) = room::get_member(room_id, sender_id, None).await
+    let membership = room::get_member(room_id, sender_id, None).await;
+    if let Ok(membership) = &membership
         && membership.membership == MembershipState::Ban
     {
         tracing::warn!(
@@ -138,6 +140,22 @@ pub async fn join_room(
     if !should_remote {
         info!("we can join locally");
         let join_rule = room::get_join_rule(room_id).await?;
+
+        // A local invite-only room has no remote join fallback. Reject an
+        // uninvited request before building, signing and attempting to append
+        // a membership event. Successful joins still go through event auth.
+        if room_id.is_local()
+            && matches!(join_rule, JoinRule::Invite | JoinRule::Knock)
+            && match &membership {
+                Ok(member) => matches!(
+                    member.membership,
+                    MembershipState::Leave | MembershipState::Knock
+                ),
+                Err(error) => error.is_not_found(),
+            }
+        {
+            return Err(MatrixError::forbidden(MAKE_JOIN_INVITE_RACE_RETRY_MESSAGE, None).into());
+        }
 
         let event = RoomMemberEventContent {
             membership: MembershipState::Join,
@@ -188,7 +206,12 @@ pub async fn join_room(
                 return Ok(JoinRoomResBody::new(room_id.to_owned()));
             }
             Err(e) => {
-                tracing::error!("failed to append join event locally: {e}");
+                if !matches!(
+                    e,
+                    AppError::State(crate::core::state::StateError::Forbidden(_))
+                ) {
+                    tracing::error!("failed to append join event locally: {e}");
+                }
                 if servers.is_empty() || servers.iter().all(|s| s.is_local()) {
                     return Err(e);
                 }
