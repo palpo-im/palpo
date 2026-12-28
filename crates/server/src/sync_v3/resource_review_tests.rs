@@ -338,6 +338,16 @@ async fn filtered_batch() {
             .limited,
         "gap escaped the captured window"
     );
+    // The newest point is only a candidate. If the event is ineligible, the
+    // previous accepted frame and its own publication position must survive.
+    let latest = data::curr_sn().await.unwrap();
+    assert!(captured_sync_frames(&rooms, latest).await.unwrap()[&first_room].sn > until);
+    diesel::sql_query("UPDATE events SET soft_failed = true WHERE id = $1")
+        .bind::<diesel::sql_types::Text, _>(published["event_id"].as_str().unwrap())
+        .execute(&mut data::db())
+        .await
+        .unwrap();
+    assert_eq!(captured_sync_frames(&rooms, latest).await.unwrap(), batched);
     // Failed storage must not turn an incomplete frame set into a successful sync.
     diesel::sql_query("ALTER TABLE event_points RENAME TO review_missing_frame_points")
         .execute(&mut data::db())
