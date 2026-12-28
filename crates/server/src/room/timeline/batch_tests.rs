@@ -517,7 +517,7 @@ async fn check_append_rollback(service: &salvo::Service, room: &crate::core::Roo
     let event: OwnedEventId = sent["event_id"].as_str().unwrap().try_into().unwrap();
     assert_eq!(
         state::get_forward_extremities(room).await.unwrap(),
-        [event.clone()]
+        std::slice::from_ref(&event)
     );
     let retry = send()
         .send(service)
