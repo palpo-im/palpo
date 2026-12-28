@@ -20,6 +20,18 @@ fn postgres_pool() -> DieselPool {
     pool(&std::env::var("PALPO_TEST_DATABASE_URL").expect("set a dedicated test database URL"))
 }
 
+#[test]
+fn connection_recovery_keeps_retry_state_out_of_checkout_futures() {
+    use deadpool::managed::Manager;
+
+    let pool = pool("postgres://postgres@127.0.0.1/unused");
+    let manager = pool.inner.manager();
+    assert!(
+        size_of_val(&manager.create()) <= size_of_val(&manager.inner.create()),
+        "every checkout would carry the reconnect state on its stack"
+    );
+}
+
 #[tokio::test]
 async fn handles_and_unpolled_queries_do_not_acquire_connections() {
     let pool = pool("postgres://postgres@127.0.0.1/unused");

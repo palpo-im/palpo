@@ -112,7 +112,10 @@ impl Manager for IdleVerifiedManager {
     type Error = DieselPoolError;
 
     async fn create(&self) -> Result<Self::Type, Self::Error> {
-        self.reconnect.connect(|| self.inner.create()).await
+        // Deadpool embeds the creation future in every checkout, even for
+        // warm connections. Allocate the retry state only on a pool miss so
+        // deeply nested room handlers keep their original stack footprint.
+        Box::pin(self.reconnect.connect(|| self.inner.create())).await
     }
 
     async fn recycle(&self, obj: &mut Self::Type, metrics: &Metrics) -> RecycleResult<Self::Error> {
