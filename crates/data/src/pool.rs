@@ -30,21 +30,34 @@ pub struct IdleVerifiedManager {
 /// Deadpool's create timeout includes the wait and the probe. No caller SQL
 /// has been submitted, so recovery cannot replay a transaction.
 #[derive(Default)]
-struct Reconnect(tokio::sync::Mutex<Option<tokio::time::Instant>>);
+struct Reconnect(tokio::sync::Mutex<Recovery>);
+
+#[derive(Default)]
+struct Recovery {
+    retry_at: Option<tokio::time::Instant>,
+    generation: u64,
+}
 
 impl Reconnect {
     async fn connect<T, E, F: Future<Output = Result<T, E>>>(
         &self,
         mut open: impl FnMut() -> F,
     ) -> Result<T, E> {
-        let mut next = self.0.lock().await;
-        if next.is_none() {
-            drop(next);
+        let mut state = self.0.lock().await;
+        if state.retry_at.is_none() {
+            let generation = state.generation;
+            drop(state);
             match open().await {
                 Ok(connection) => return Ok(connection),
                 Err(_) => {
-                    next = self.0.lock().await;
-                    next.get_or_insert_with(|| {
+                    state = self.0.lock().await;
+                    // This attempt can predate a successful probe by another
+                    // caller. Rejoin normal concurrent creation in that case.
+                    if generation != state.generation && state.retry_at.is_none() {
+                        drop(state);
+                        return open().await;
+                    }
+                    state.retry_at.get_or_insert_with(|| {
                         tokio::time::Instant::now() + Duration::from_millis(250)
                     });
                 }
@@ -52,13 +65,16 @@ impl Reconnect {
         }
         // Keep the guard during recovery only. New attempts queue behind
         // the probe, while existing connections can still be checked out.
-        if let Some(deadline) = *next {
+        if let Some(deadline) = state.retry_at {
             tokio::time::sleep_until(deadline).await;
         }
         let result = open().await;
-        *next = result
-            .is_err()
-            .then(|| tokio::time::Instant::now() + Duration::from_secs(1));
+        if result.is_ok() {
+            state.generation = state.generation.wrapping_add(1);
+            state.retry_at = None;
+        } else {
+            state.retry_at = Some(tokio::time::Instant::now() + Duration::from_secs(1));
+        }
         result
     }
 }
@@ -418,13 +434,49 @@ mod recycle_tests {
             .await;
         assert_eq!(result, Ok(42));
         assert_eq!(attempts, 2);
-        assert!(reconnect.0.lock().await.is_none());
+        assert!(reconnect.0.lock().await.retry_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn concurrent_failures_do_not_rearm_backoff_after_recovery() {
+        let reconnect = Reconnect::default();
+        let failures = tokio::sync::Barrier::new(3);
+        let recovered = tokio::sync::Barrier::new(2);
+        let retries = std::sync::atomic::AtomicUsize::new(0);
+        let caller = async || {
+            let mut first = true;
+            reconnect
+                .connect(|| {
+                    let initial = std::mem::take(&mut first);
+                    let (failures, recovered, retries) = (&failures, &recovered, &retries);
+                    async move {
+                        if initial {
+                            failures.wait().await;
+                            return Err(());
+                        }
+                        // One caller restores the pool. The other two must be
+                        // able to retry concurrently without holding the gate.
+                        if retries.fetch_add(1, std::sync::atomic::Ordering::Relaxed) != 0 {
+                            recovered.wait().await;
+                        }
+                        Ok(())
+                    }
+                })
+                .await
+                .unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(caller(), caller(), caller());
+        })
+        .await
+        .expect("waiters serialized after successful recovery");
+        assert_eq!(reconnect.0.lock().await.generation, 1);
     }
 
     #[tokio::test]
     async fn a_failed_probe_spaces_out_waiters_and_cancellation_releases_the_gate() {
         let reconnect = Reconnect::default();
-        *reconnect.0.lock().await = Some(tokio::time::Instant::now());
+        reconnect.0.lock().await.retry_at = Some(tokio::time::Instant::now());
         let failed = || std::future::ready(Err::<(), _>("offline"));
         assert_eq!(reconnect.connect(failed).await, Err("offline"));
         let waiting = reconnect.connect(failed);
@@ -433,7 +485,7 @@ mod recycle_tests {
                 .await
                 .is_err()
         );
-        assert!(reconnect.0.try_lock().unwrap().is_some());
+        assert!(reconnect.0.try_lock().unwrap().retry_at.is_some());
     }
 
     #[test]
