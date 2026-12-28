@@ -10,12 +10,15 @@ pub mod summary;
 mod thread;
 use std::cmp::max;
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
+use std::time::Duration;
 
 pub(crate) use membership::knock_room;
 use salvo::extract::*;
 use salvo::prelude::*;
 use serde_json::json;
 use serde_json::value::to_raw_value;
+use tokio::sync::{Semaphore, SemaphorePermit};
 use ulid::Ulid;
 
 use crate::core::UnixMillis;
@@ -890,6 +893,33 @@ pub(super) async fn get_filtered_public_rooms(
     json_ok(body)
 }
 
+// Each initial state event checks out another append fence. Admit a burst
+// before any room writes, leaving one coordination slot for ordinary sends
+// whenever the pool has more than one connection.
+static ROOM_CREATIONS: LazyLock<Semaphore> =
+    LazyLock::new(|| creation_gate(data::coordination_status().max_size));
+
+fn creation_gate(capacity: usize) -> Semaphore {
+    Semaphore::new(capacity.saturating_sub(1).max(1))
+}
+
+async fn admit_creation(
+    gate: &Semaphore,
+    wait: Duration,
+) -> Result<SemaphorePermit<'_>, MatrixError> {
+    tokio::time::timeout(wait, gate.acquire())
+        .await
+        .map(|permit| permit.expect("room creation semaphore is never closed"))
+        .map_err(|_| {
+            MatrixError::limit_exceeded(
+                "Too many concurrent room creations",
+                Some(crate::core::error::RetryAfter::Delay(Duration::from_secs(
+                    1,
+                ))),
+            )
+        })
+}
+
 /// #POST /_matrix/client/r0/createRoom
 /// Creates a new room.
 ///
@@ -946,6 +976,11 @@ pub(super) async fn create_room(
         .into());
     }
 
+    let creation = admit_creation(
+        &ROOM_CREATIONS,
+        Duration::from_millis(conf.db.connection_timeout),
+    )
+    .await?;
     let alias: Option<OwnedRoomAliasId> = if let Some(localpart) = &body.room_alias_name {
         // TODO: Check for invalid characters and maximum length
         let alias = RoomAliasId::parse(format!("#{}:{}", localpart, conf.server_name))
@@ -1270,6 +1305,7 @@ pub(super) async fn create_room(
         .await?;
     }
     drop(state_lock);
+    drop(creation);
 
     // 8. Events implied by invite (`invite_3pid` was rejected above)
     for user_id in &body.invite {
@@ -1570,3 +1606,27 @@ fn default_power_levels_content(
 #[cfg(test)]
 #[path = "room_upgrade_review_tests.rs"]
 mod room_upgrade_review_tests;
+
+#[cfg(test)]
+mod creation_tests {
+    use super::*;
+    use crate::core::error::{ErrorKind, RetryAfter};
+
+    #[tokio::test]
+    async fn concurrent_room_creation_leaves_append_capacity_and_recovers() {
+        for (pool, capacity) in [(1, 1), (2, 1), (8, 7)] {
+            let gate = creation_gate(pool);
+            let held = gate.try_acquire_many(capacity).unwrap();
+            assert_eq!(gate.available_permits(), 0);
+            let error = admit_creation(&gate, Duration::from_millis(1))
+                .await
+                .unwrap_err();
+            assert!(matches!(error.kind, ErrorKind::LimitExceeded {
+                retry_after: Some(RetryAfter::Delay(delay))
+            } if delay == Duration::from_secs(1)));
+            drop(held);
+            drop(admit_creation(&gate, Duration::from_secs(1)).await.unwrap());
+            assert_eq!(gate.available_permits(), capacity as usize);
+        }
+    }
+}
