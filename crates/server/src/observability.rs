@@ -659,6 +659,42 @@ pub async fn prometheus_metrics() -> String {
 
     let _ = writeln!(
         out,
+        "# HELP palpo_supervised_worker_consecutive_errors Returned errors since the last successful step."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE palpo_supervised_worker_consecutive_errors gauge"
+    );
+    for worker in &diag.supervised_workers {
+        let label = escape_prometheus_label(&worker.name);
+        let _ = writeln!(
+            out,
+            "palpo_supervised_worker_consecutive_errors{{worker=\"{label}\"}} {}",
+            worker.consecutive_errors
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP palpo_supervised_worker_last_success_age_seconds Seconds since a worker last completed a successful step, absent until its first success."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE palpo_supervised_worker_last_success_age_seconds gauge"
+    );
+    for worker in &diag.supervised_workers {
+        if let Some(ms) = worker.last_success_age_ms {
+            let label = escape_prometheus_label(&worker.name);
+            let _ = writeln!(
+                out,
+                "palpo_supervised_worker_last_success_age_seconds{{worker=\"{label}\"}} {}",
+                ms as f64 / 1000.0
+            );
+        }
+    }
+
+    let _ = writeln!(
+        out,
         "# HELP palpo_supervised_worker_panics_total Total caught panics for each supervised background worker."
     );
     let _ = writeln!(out, "# TYPE palpo_supervised_worker_panics_total counter");
