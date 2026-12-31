@@ -543,18 +543,15 @@ where
     let event_ids: Vec<_> = event_ids.collect();
     connect()
         .transaction::<_, AppError, _>(async |conn| {
-            replace_extremities(conn, room_id, event_ids, None, lock).await
+            replace_extremities(conn, room_id, event_ids, lock).await
         })
         .await
 }
 
-/// The caller holds the room append fence. Live appends must use their
-/// publication transaction so a failed write cannot leave an unpublished tip.
-pub(super) async fn replace_extremities(
+async fn replace_extremities(
     conn: &mut AsyncPgConnection,
     room_id: &RoomId,
     event_ids: Vec<&EventId>,
-    backward_marker: Option<&EventId>,
     _lock: &RoomMutexGuard,
 ) -> AppResult<()> {
     diesel::delete(
@@ -574,8 +571,36 @@ pub(super) async fn replace_extremities(
             .execute(conn)
             .await?;
     }
-    if let Some(event_id) = backward_marker {
-        insert_backward_marker(conn, room_id, event_id).await?;
+    Ok(())
+}
+
+/// The caller holds the room append fence and the publication transaction.
+/// Leave unrelated branches alone, including tips beyond the PDU fan-in limit.
+pub(super) async fn advance_extremities(
+    conn: &mut AsyncPgConnection,
+    pdu: &SnPduEvent,
+    _lock: &RoomMutexGuard,
+) -> AppResult<()> {
+    use diesel::sql_types::{Array, Text};
+
+    // Keep the delete and insert disjoint. A late parent with a known child
+    // consumes its predecessors but must not become a new forward tip.
+    diesel::sql_query(
+        "WITH consumed AS (
+            DELETE FROM event_forward_extremities
+            WHERE room_id = $1 AND event_id = ANY($3) AND event_id <> $2
+         )
+         INSERT INTO event_forward_extremities (room_id, event_id)
+         SELECT $1, $2 WHERE NOT EXISTS (SELECT 1 FROM event_edges WHERE prev_id = $2)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind::<Text, _>(&pdu.room_id)
+    .bind::<Text, _>(&pdu.event_id)
+    .bind::<Array<Text>, _>(&pdu.prev_events)
+    .execute(&mut *conn)
+    .await?;
+    if pdu.is_outlier {
+        insert_backward_marker(conn, &pdu.room_id, &pdu.event_id).await?;
     }
     Ok(())
 }

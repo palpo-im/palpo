@@ -533,6 +533,79 @@ async fn v4_room_sync() {
 #[cfg(feature = "sync-v4")]
 #[test]
 #[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL"]
+fn database_v4_sync_batches_tag_filters() {
+    run_database_test("v4-tags", v4_tags);
+}
+
+#[cfg(feature = "sync-v4")]
+async fn v4_tags() {
+    configure();
+    let owner = create_user("v4-tags", "v4-tags").await;
+    let other = create_user("v4-tags-other", "v4-tags-other").await;
+    let service = Service::new(crate::routing::root());
+    let path = "http://localhost/_matrix/client/v4/sync";
+    let create = async || {
+        let room = client_api(
+            &service,
+            "v4-tags",
+            "createRoom",
+            json!({"room_version":"11"}),
+        )
+        .await;
+        OwnedRoomId::try_from(room["room_id"].as_str().unwrap()).unwrap()
+    };
+    let first = create().await;
+    let second = create().await;
+    for (user, room) in [(&owner, &first), (&other, &second)] {
+        data::user::set_data(
+            user,
+            Some(room.clone()),
+            "m.tag",
+            json!({"tags":{"m.favourite":{}}}),
+        )
+        .await
+        .unwrap();
+    }
+
+    let list = |filters: Value| json!({"filters":filters,"required_state":{},"timeline_limit":0,"range":[0,0]});
+    let mut body = json!({"conn_id":"tags","lists":{
+        "included":list(json!({"tags":["m.favourite"]})),
+        "excluded":list(json!({"not_tags":["m.favourite"]})),
+        "conflict":list(json!({"tags":["m.favourite"],"not_tags":["m.favourite"]}))
+    }});
+    let spy = crate::test_database::sql_spy::SqlSpy::install().await;
+    let initial = post(&service, "v4-tags", path.into(), body.clone()).await;
+    let queries = spy.snapshot();
+    spy.uninstall().await;
+    assert_eq!(initial["lists"]["included"]["count"], 1, "{initial}");
+    assert_eq!(initial["lists"]["excluded"]["count"], 1, "{initial}");
+    assert_eq!(initial["lists"]["conflict"]["count"], 0, "{initial}");
+    assert_eq!(
+        initial["rooms"][first.as_str()]["lists"],
+        json!(["included"])
+    );
+    assert_eq!(
+        initial["rooms"][second.as_str()]["lists"],
+        json!(["excluded"])
+    );
+    assert_eq!(
+        queries.iter().filter(|sql| sql.contains("m.tag")).count(),
+        1,
+        "all rooms and lists should share one tag read"
+    );
+
+    data::user::delete_room_data(&owner, &first, "m.tag")
+        .await
+        .unwrap();
+    body["pos"] = initial["pos"].clone();
+    let updated = post(&service, "v4-tags", path.into(), body).await;
+    assert_eq!(updated["lists"]["included"]["count"], 0, "{updated}");
+    assert_eq!(updated["lists"]["excluded"]["count"], 2, "{updated}");
+}
+
+#[cfg(feature = "sync-v4")]
+#[test]
+#[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL"]
 fn database_v4_sync_extensions_and_threads() {
     run_database_test("v4-sync-extensions", v4_sync_extensions);
 }
@@ -871,4 +944,85 @@ async fn v4_sync_extensions() {
         json!([bob]),
         "{third}"
     );
+}
+
+#[cfg(feature = "sync-v4")]
+#[test]
+#[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL"]
+fn database_v4_sync_reuses_joined_space_children_across_lists() {
+    run_database_test("v4-spaces", v4_spaces);
+}
+
+#[cfg(feature = "sync-v4")]
+async fn v4_spaces() {
+    configure();
+    let token = "v4-spaces";
+    create_user(token, token).await;
+    let service = Service::new(crate::routing::root());
+    let create = async |content: Value| {
+        client_api(
+            &service,
+            token,
+            "createRoom",
+            json!({
+                "room_version":"11", "creation_content":content
+            }),
+        )
+        .await["room_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let first = create(json!({})).await;
+    let second = create(json!({})).await;
+    let space = create(json!({"type":"m.space"})).await;
+    let link = async |child: &str, content: Value| {
+        let response = send(
+            TestClient::put(format!(
+                "http://localhost/_matrix/client/v3/rooms/{space}/state/m.space.child/{child}"
+            ))
+            .add_header("Authorization", format!("Bearer {token}"), true)
+            .json(&content),
+            &service,
+        )
+        .await;
+        assert_eq!(response.status_code, Some(StatusCode::OK));
+    };
+    for child in [&first, &second] {
+        link(child, json!({"via":[crate::config::server_name()]})).await;
+    }
+    let path = "http://localhost/_matrix/client/v4/sync";
+    let mut body = json!({"conn_id":"spaces","lists":{}});
+    for i in 0..10 {
+        body["lists"][format!("window{i}")] = json!({
+            "filters":{"spaces":[space,space]}, "required_state":{}, "timeline_limit":0, "range":[0,0]
+        });
+    }
+    let spy = crate::test_database::sql_spy::SqlSpy::install().await;
+    let initial = post(&service, token, path.into(), body.clone()).await;
+    let queries = spy.snapshot();
+    spy.uninstall().await;
+    assert_eq!(
+        queries
+            .iter()
+            .filter(|q| q.contains("space_memberships"))
+            .count(),
+        1
+    );
+    assert_eq!(initial["lists"]["window0"]["count"], 2, "{initial}");
+    assert_eq!(
+        initial["rooms"][&second]["lists"].as_array().unwrap().len(),
+        10
+    );
+    assert!(initial["rooms"].get(&first).is_none());
+
+    link(&second, json!({})).await;
+    body["pos"] = initial["pos"].clone();
+    let updated = post(&service, token, path.into(), body.clone()).await;
+    assert_eq!(updated["lists"]["window0"]["count"], 1, "{updated}");
+    assert_eq!(updated["rooms"][&first]["initial"], true, "{updated}");
+    client_api(&service, token, &format!("rooms/{space}/leave"), json!({})).await;
+    body["pos"] = updated["pos"].clone();
+    let left = post(&service, token, path.into(), body).await;
+    assert_eq!(left["lists"]["window0"]["count"], 0, "{left}");
 }
