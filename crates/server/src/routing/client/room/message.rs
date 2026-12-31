@@ -397,7 +397,7 @@ pub(super) async fn send_message(
     let payload = req.payload().await?;
     let content = parse_event_content(payload)?;
 
-    let state_lock = room::lock_state(&args.room_id).await;
+    let (state_lock, _held) = timeline::metrics::lock_client_room(&args.room_id).await;
     let endpoint = format!("room/send/{}", args.event_type);
     let event_id = timeline::build_and_append_pdu_with_transaction(
         PduBuilder {
@@ -446,7 +446,7 @@ pub(super) async fn post_message(
     let payload = req.payload().await?;
     let content = parse_event_content(payload)?;
 
-    let state_lock = room::lock_state(&args.room_id).await;
+    let (state_lock, _held) = timeline::metrics::lock_client_room(&args.room_id).await;
     let event_id = timeline::build_and_append_pdu(
         PduBuilder {
             event_type: args.event_type.to_string().into(),

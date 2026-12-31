@@ -125,6 +125,22 @@ pub fn media_storage_key(server_name: &ServerName, media_id: &str) -> String {
     storage::media_key(effective_server_name(server_name), media_id)
 }
 
+pub(crate) fn start_deletion_recovery() {
+    crate::supervisor::spawn_periodic(
+        "media_deletion_recovery",
+        std::time::Duration::from_secs(60),
+        true,
+        || async {
+            if let Err(error) =
+                coordination::recover_deletions(storage::operator(), config::server_name(), 16)
+                    .await
+            {
+                tracing::warn!(?error, "media deletion recovery incomplete");
+            }
+        },
+    );
+}
+
 /// Delete stored objects before discarding the metadata needed for retry.
 /// Storage failures propagate; retrying after an error or restart is idempotent.
 pub async fn delete_media(server_name: &ServerName, media_id: &str) -> AppResult<()> {
@@ -705,9 +721,49 @@ mod thumbnail_publication_tests {
 mod deletion_tests {
     use super::*;
 
+    const INTERRUPTED: i32 = 73;
+
+    // Start the real embedded server twice, with fresh process globals and
+    // the same isolated PostgreSQL database and filesystem on both starts.
+    async fn deletion_child(phase: &str) {
+        let media_id = std::env::var("PALPO_TEST_DELETION_ID").unwrap();
+        let mut conf: crate::config::ServerConfig = serde_json::from_value(serde_json::json!({
+            "server_name": "q06.test",
+            "db": {"url": std::env::var("PALPO_TEST_DATABASE_URL").unwrap()},
+        }))
+        .unwrap();
+        conf.well_known.client = Some("https://q06.test".to_owned());
+        conf.storage = config::StorageConfig::Fs {
+            root: std::env::var("PALPO_TEST_DELETION_ROOT").unwrap(),
+        };
+        let _server = crate::MatrixServer::initialize(conf).await.unwrap();
+        let origin = config::server_name();
+        if phase == "interrupt" {
+            coordination::begin_deletion(origin, &media_id)
+                .await
+                .unwrap();
+            // Stop after the commit, before any storage I/O or graceful shutdown.
+            std::process::exit(INTERRUPTED);
+        }
+        assert_eq!(phase, "restart");
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while data::media::has_deletion_target(origin, &media_id)
+                .await
+                .unwrap()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("startup worker did not finish the interrupted deletion");
+    }
+
     #[tokio::test]
     #[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL"]
     async fn deletion_removes_objects_and_retains_metadata_until_storage_succeeds() {
+        if let Ok(phase) = std::env::var("PALPO_TEST_DELETION_PHASE") {
+            return deletion_child(&phase).await;
+        }
         crate::test_database::init();
         let directory = tempfile::tempdir().unwrap();
         let operator = opendal::Operator::new(
@@ -784,13 +840,44 @@ mod deletion_tests {
             .await
             .unwrap();
         operator.write(&original, b"file".to_vec()).await.unwrap();
+        let run = |phase: &str| {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored", "--exact", "--nocapture",
+                    "media::deletion_tests::deletion_removes_objects_and_retains_metadata_until_storage_succeeds",
+                ])
+                .env("PALPO_TEST_DELETION_PHASE", phase)
+                .env("PALPO_TEST_DELETION_ID", &media_id)
+                .env("PALPO_TEST_DELETION_ROOT", directory.path())
+                .status()
+                .unwrap()
+        };
+        assert_eq!(run("interrupt").code(), Some(INTERRUPTED));
+        assert!(operator.exists(&original).await.unwrap());
+        // Only advance the marker's age. The new process must discover it
+        // and finish deletion without a second request from this caller.
+        assert_eq!(
+            diesel::sql_query(
+                "UPDATE media_deletions SET started_at=0 WHERE origin_server=$1 AND media_id=$2"
+            )
+            .bind::<diesel::sql_types::Text, _>(origin.as_str())
+            .bind::<diesel::sql_types::Text, _>(&media_id)
+            .execute(&mut data::db())
+            .await
+            .unwrap(),
+            1
+        );
+        assert!(run("restart").success());
+        assert!(
+            !data::media::has_deletion_target(&origin, &media_id)
+                .await
+                .unwrap()
+        );
+        assert!(!operator.exists(&original).await.unwrap());
         let restarted_operator = opendal::Operator::new(
             opendal::services::Fs::default().root(directory.path().to_str().unwrap()),
         )
         .unwrap();
-        delete_media_with_operator(&restarted_operator, "_", &origin, &media_id)
-            .await
-            .unwrap();
         delete_media_with_operator(&restarted_operator, "_", &origin, &media_id)
             .await
             .unwrap();
@@ -973,6 +1060,67 @@ mod database_media_publication_tests {
 
     #[tokio::test]
     #[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL"]
+    async fn database_interrupted_media_deletion_retries_after_lease_expiry() {
+        crate::test_database::init();
+        let directory = tempfile::tempdir().unwrap();
+        let operator = fs_operator(&directory);
+        let origin = ServerName::parse("recovery.test").unwrap();
+        let media_id = format!("recover-{}", uuid::Uuid::new_v4());
+        let original = insert_original(&operator, &origin, &media_id).await;
+        let remote = storage::media_key("other.test", &media_id);
+        operator.write(&remote, b"keep".to_vec()).await.unwrap();
+        let previous = coordination::begin_deletion(&origin, &media_id)
+            .await
+            .unwrap();
+        let recover = || coordination::recover_deletions(&operator, &origin, 1);
+        assert_eq!(recover().await.unwrap(), 0, "fresh foreground marker");
+        diesel::sql_query("UPDATE media_deletions SET started_at=0 WHERE attempt_id=$1")
+            .bind::<diesel::sql_types::Text, _>(&previous)
+            .execute(&mut crate::data::db())
+            .await
+            .unwrap();
+
+        let lease = coordination::RETRY_LEASE.as_millis() as i64;
+        let (a, b) = tokio::join!(
+            data::media::claim_deletion_retry(lease, "retry-a"),
+            data::media::claim_deletion_retry(lease, "retry-b")
+        );
+        let winner = match (a.unwrap(), b.unwrap()) {
+            (Some(_), None) => "retry-a",
+            (None, Some(_)) => "retry-b",
+            _ => panic!("exactly one worker must take over the stale marker"),
+        };
+        coordination::finish_deletion(&origin, &media_id, &previous)
+            .await
+            .unwrap();
+        assert!(
+            coordination::begin_deletion(&origin, &media_id)
+                .await
+                .is_err()
+        );
+        assert_eq!(recover().await.unwrap(), 0, "live recovery lease");
+        assert!(operator.exists(&original).await.unwrap());
+
+        // Simulate a worker dying before its storage pass. A new worker can
+        // take over using only the durable row, without the original caller.
+        diesel::sql_query("UPDATE media_deletions SET retry_after=0 WHERE attempt_id=$1")
+            .bind::<diesel::sql_types::Text, _>(winner)
+            .execute(&mut crate::data::db())
+            .await
+            .unwrap();
+        assert_eq!(recover().await.unwrap(), 1);
+        assert_eq!(recover().await.unwrap(), 0);
+        assert!(!operator.exists(&original).await.unwrap());
+        assert!(operator.exists(&remote).await.unwrap());
+        assert!(
+            !data::media::has_deletion_target(&origin, &media_id)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL"]
     async fn database_completed_deletion_revokes_remote_thumbnail_writes() {
         crate::test_database::init();
         let directory = tempfile::tempdir().unwrap();
@@ -1127,6 +1275,26 @@ mod database_media_publication_tests {
         coordination::finish_deletion(origin, &media_id, &older)
             .await
             .unwrap();
+        diesel::sql_query(
+            "UPDATE media_deletions SET started_at=0 WHERE origin_server=$1 AND media_id=$2",
+        )
+        .bind::<diesel::sql_types::Text, _>(origin.as_str())
+        .bind::<diesel::sql_types::Text, _>(&media_id)
+        .execute(&mut crate::data::db())
+        .await
+        .unwrap();
+        assert!(
+            coordination::recover_deletions(&operator, origin, 1)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            coordination::recover_deletions(&operator, origin, 1)
+                .await
+                .unwrap(),
+            0,
+            "a failed attempt must back off without blocking an explicit retry"
+        );
         assert!(
             data::media::deletion_pending(&mut data::connect(), origin, &media_id)
                 .await

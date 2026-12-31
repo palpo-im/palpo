@@ -313,7 +313,9 @@ async fn run_review() {
     .unwrap();
 
     let as_kind = OutgoingKind::Appservice("lease-peer".to_owned());
-    let short_ttl = Duration::from_millis(240);
+    // Heartbeats run every TTL / 3. Leave room for scheduling and database
+    // delays on CI while the assertions below span several round trips.
+    let short_ttl = Duration::from_secs(1);
 
     // =========================================================================
     // 1. Concurrent workers never execute duplicate in-flight HTTP sends, heartbeat keeps long HTTP
@@ -346,9 +348,9 @@ async fn run_review() {
         .await
         .unwrap();
 
-    // Hold instance-a open past > 1.5x `short_ttl` so the background heartbeat
+    // Hold instance-a open for 1.5x `short_ttl` so the background heartbeat
     // must renew `lease_until`, and prove instance-b still sees the active lease.
-    tokio::time::sleep(Duration::from_millis(380)).await;
+    tokio::time::sleep(short_ttl + short_ttl / 2).await;
     let lease_after_heartbeat = data::sending::get_destination_lease(as_kind.as_destination())
         .await
         .unwrap()
@@ -512,8 +514,8 @@ async fn run_review() {
         "instance-b must wait for crashed lease TTL to expire"
     );
 
-    // Wait for `short_ttl` (240ms) to expire; aborted heartbeat must NOT renew it.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Wait past expiry without allowing a running heartbeat to go unnoticed.
+    tokio::time::sleep(short_ttl + short_ttl / 4).await;
 
     // A stale/expired worker attempting to acknowledge with the old `lease_token`
     // must be fenced out (`AckOutcome::LeaseLost`) without deleting `crash_row`!
