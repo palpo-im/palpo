@@ -99,6 +99,8 @@ fn review_outbound_diagnostics_tracks_queue_pool_failures_and_restored_rows() {
 
         let sampler = QueueSampler::new();
         let empty = sampler.sample(Duration::ZERO).await.snapshot.unwrap();
+        assert_eq!(empty.pending_media_deletions, 0);
+        assert_eq!(empty.oldest_media_deletion_age_ms, None);
         assert_eq!(
             (
                 empty.total_rows,
@@ -108,6 +110,8 @@ fn review_outbound_diagnostics_tracks_queue_pool_failures_and_restored_rows() {
             (0, 0, None)
         );
         let mut connection = data::checkout().await.unwrap();
+        connection.batch_execute("INSERT INTO media_deletions(origin_server,media_id,attempt_id,started_at)
+            VALUES ('example.org','private-media-id','pending',floor(extract(epoch FROM clock_timestamp())*1000)::bigint-10000)").await.unwrap();
         connection.batch_execute("INSERT INTO outgoing_requests(kind,appservice_id,state,retry_count,enqueued_at) VALUES
             ('appservice','ops-a','created',0,floor(extract(epoch FROM clock_timestamp())*1000)::bigint-10000),
             ('appservice','ops-b','pending',2,floor(extract(epoch FROM clock_timestamp())*1000)::bigint-20000),
@@ -117,6 +121,8 @@ fn review_outbound_diagnostics_tracks_queue_pool_failures_and_restored_rows() {
         let fresh = sampler.sample(Duration::ZERO).await;
         assert_eq!(fresh.state, QueueSampleState::Fresh);
         let snapshot = fresh.snapshot.unwrap();
+        assert_eq!(snapshot.pending_media_deletions, 1);
+        assert!(snapshot.oldest_media_deletion_age_ms.unwrap() >= 10_000);
         assert_eq!(
             (
                 snapshot.total_rows,
@@ -240,6 +246,11 @@ fn review_outbound_diagnostics_tracks_queue_pool_failures_and_restored_rows() {
         assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");
         let body: Value = response.take_json().await.unwrap();
         assert_eq!(body["queue"]["snapshot"]["total_rows"], 4);
+        assert_eq!(body["queue"]["snapshot"]["pending_media_deletions"], 1);
+        let metrics = prometheus_metrics().await;
+        assert!(metrics.contains("palpo_media_deletions_pending 1\n"));
+        assert!(metrics.contains("\npalpo_media_deletion_oldest_age_ms "));
+        assert!(!metrics.contains("private-media-id"));
         assert_eq!(body["readiness"]["ready"], false);
         assert!(!body.to_string().contains("unused-secret"));
         let response = TestClient::get("http://localhost/ready")

@@ -11,6 +11,7 @@ use serde::Serialize;
 use tokio::sync::{AcquireError, Semaphore, SemaphorePermit};
 
 use crate::data::telemetry::{WaitMetrics, WaitSnapshot, WaitTimer};
+pub use crate::room::timeline::metrics::StageSnapshot;
 use crate::{AppError, data};
 
 const QUEUE_CACHE_TTL: Duration = Duration::from_secs(30);
@@ -22,8 +23,15 @@ static FEDERATION_DEADLINES: AtomicU64 = AtomicU64::new(0);
 const QUEUE_SQL: &str = r#"
 WITH observed AS (
     SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::BIGINT AS now_ms
+), media AS (
+    SELECT count(*) AS pending, min(started_at) AS oldest FROM media_deletions
 )
 SELECT max(now_ms) AS observed_at_db_ms,
+       max(media.pending) AS pending_media_deletions,
+       CASE WHEN max(media.oldest) IS NOT NULL THEN
+           GREATEST(0::numeric, LEAST(9223372036854775807::numeric,
+               max(now_ms)::numeric - max(media.oldest)::numeric))::BIGINT
+       END AS oldest_media_deletion_age_ms,
        count(q.id)::BIGINT AS total_rows,
        count(q.id) FILTER (WHERE q.state = 'created')::BIGINT AS queued_rows,
        count(q.id) FILTER (WHERE q.state = 'pending')::BIGINT AS claimed_rows,
@@ -34,7 +42,7 @@ SELECT max(now_ms) AS observed_at_db_ms,
          GREATEST(0::numeric, LEAST(9223372036854775807::numeric,
              max(now_ms)::numeric - min(q.enqueued_at)::numeric))::BIGINT
        END AS oldest_known_age_ms
-FROM observed LEFT JOIN outgoing_requests q ON true
+FROM observed CROSS JOIN media LEFT JOIN outgoing_requests q ON true
 "#;
 
 fn increment(value: &AtomicU64) {
@@ -240,6 +248,10 @@ pub struct QueueSnapshot {
     #[diesel(sql_type = diesel::sql_types::BigInt)]
     pub observed_at_db_ms: i64,
     #[diesel(sql_type = diesel::sql_types::BigInt)]
+    pub pending_media_deletions: i64,
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::BigInt>)]
+    pub oldest_media_deletion_age_ms: Option<i64>,
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
     pub total_rows: i64,
     #[diesel(sql_type = diesel::sql_types::BigInt)]
     pub queued_rows: i64,
@@ -381,6 +393,7 @@ pub struct Diagnostics {
     pub worker: WorkerSnapshot,
     pub supervised_workers: Vec<crate::supervisor::SupervisedWorkerSnapshot>,
     pub queue: QueueReport,
+    pub timeline_stages: std::collections::BTreeMap<&'static str, StageSnapshot>,
     pub query_pool_wait: WaitSnapshot,
     pub coordination_pool_wait: WaitSnapshot,
     pub outbound_permit_wait: WaitSnapshot,
@@ -400,6 +413,7 @@ pub async fn check() -> Diagnostics {
         worker: worker_snapshot(),
         supervised_workers: crate::supervisor::snapshots(),
         queue,
+        timeline_stages: crate::room::timeline::metrics::snapshot(),
         query_pool_wait: data::telemetry::QUERY_POOL_WAIT.snapshot(),
         coordination_pool_wait: data::telemetry::COORDINATION_POOL_WAIT.snapshot(),
         outbound_permit_wait: PERMIT_WAIT.snapshot(),
@@ -564,6 +578,24 @@ pub async fn prometheus_metrics() -> String {
     );
     let _ = writeln!(out, "# TYPE palpo_outbound_queue_rows gauge");
     if let Some(queue) = &diag.queue.snapshot {
+        let _ = writeln!(
+            out,
+            "# HELP palpo_media_deletions_pending Media deletions awaiting completion, including active attempts."
+        );
+        let _ = writeln!(out, "# TYPE palpo_media_deletions_pending gauge");
+        let _ = writeln!(
+            out,
+            "palpo_media_deletions_pending {}",
+            queue.pending_media_deletions
+        );
+        if let Some(age) = queue.oldest_media_deletion_age_ms {
+            let _ = writeln!(
+                out,
+                "# HELP palpo_media_deletion_oldest_age_ms Age of the oldest pending media deletion in milliseconds."
+            );
+            let _ = writeln!(out, "# TYPE palpo_media_deletion_oldest_age_ms gauge");
+            let _ = writeln!(out, "palpo_media_deletion_oldest_age_ms {age}");
+        }
         for (state, count) in [
             ("total", queue.total_rows),
             ("queued", queue.queued_rows),
@@ -655,6 +687,42 @@ pub async fn prometheus_metrics() -> String {
             "palpo_supervised_worker_degraded{{worker=\"{label}\"}} {}",
             bool_gauge(worker.degraded)
         );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP palpo_supervised_worker_consecutive_errors Returned errors since the last successful step."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE palpo_supervised_worker_consecutive_errors gauge"
+    );
+    for worker in &diag.supervised_workers {
+        let label = escape_prometheus_label(&worker.name);
+        let _ = writeln!(
+            out,
+            "palpo_supervised_worker_consecutive_errors{{worker=\"{label}\"}} {}",
+            worker.consecutive_errors
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP palpo_supervised_worker_last_success_age_seconds Seconds since a worker last completed a successful step, absent until its first success."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE palpo_supervised_worker_last_success_age_seconds gauge"
+    );
+    for worker in &diag.supervised_workers {
+        if let Some(ms) = worker.last_success_age_ms {
+            let label = escape_prometheus_label(&worker.name);
+            let _ = writeln!(
+                out,
+                "palpo_supervised_worker_last_success_age_seconds{{worker=\"{label}\"}} {}",
+                ms as f64 / 1000.0
+            );
+        }
     }
 
     let _ = writeln!(

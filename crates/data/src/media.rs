@@ -259,10 +259,13 @@ pub async fn begin_deletion(
     started_at: UnixMillis,
     attempt_id: &str,
 ) -> DataResult<()> {
-    diesel::sql_query(
+    let claimed = diesel::sql_query(
         "INSERT INTO media_deletions (origin_server, media_id, started_at, attempt_id) VALUES ($1, $2, $3, $4) \
          ON CONFLICT (origin_server, media_id) DO UPDATE \
-         SET started_at=EXCLUDED.started_at, attempt_id=EXCLUDED.attempt_id",
+         SET started_at=EXCLUDED.started_at, attempt_id=EXCLUDED.attempt_id, \
+             retry_active=FALSE, retry_after=NULL \
+         WHERE NOT media_deletions.retry_active OR media_deletions.retry_after <= \
+             floor(extract(epoch FROM statement_timestamp()) * 1000)::BIGINT",
     )
     .bind::<diesel::sql_types::Text, _>(server.as_str())
     .bind::<diesel::sql_types::Text, _>(media_id)
@@ -270,12 +273,69 @@ pub async fn begin_deletion(
     .bind::<diesel::sql_types::Text, _>(attempt_id)
     .execute(&mut *conn)
     .await?;
+    if claimed == 0 {
+        return Err(crate::DataError::internal(
+            "media deletion recovery in progress",
+        ));
+    }
     diesel::sql_query(
         "DELETE FROM media_thumbnail_publications WHERE origin_server=$1 AND media_id=$2",
     )
     .bind::<diesel::sql_types::Text, _>(server.as_str())
     .bind::<diesel::sql_types::Text, _>(media_id)
     .execute(conn)
+    .await?;
+    Ok(())
+}
+
+#[derive(diesel::QueryableByName)]
+pub struct DeletionRetry {
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    pub origin_server: OwnedServerName,
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    pub media_id: String,
+}
+
+/// Claim exactly one existing marker. The row lock covers only this statement,
+/// and an expired lease can be taken over after an interrupted storage pass.
+pub async fn claim_deletion_retry(
+    lease_ms: i64,
+    attempt: &str,
+) -> DataResult<Option<DeletionRetry>> {
+    diesel::sql_query(
+        "WITH clock AS (
+            SELECT floor(extract(epoch FROM statement_timestamp()) * 1000)::BIGINT AS now_ms
+         ), candidate AS (
+            SELECT origin_server, media_id FROM media_deletions CROSS JOIN clock
+            WHERE started_at <= now_ms - $1 AND (retry_after IS NULL OR retry_after <= now_ms)
+            ORDER BY COALESCE(retry_after, started_at), origin_server, media_id
+            LIMIT 1 FOR UPDATE OF media_deletions SKIP LOCKED
+         )
+         UPDATE media_deletions d
+         SET attempt_id=$2, retry_active=TRUE, retry_after=now_ms + $1
+         FROM candidate c CROSS JOIN clock
+         WHERE d.origin_server=c.origin_server AND d.media_id=c.media_id
+         RETURNING d.origin_server, d.media_id",
+    )
+    .bind::<diesel::sql_types::BigInt, _>(lease_ms)
+    .bind::<diesel::sql_types::Text, _>(attempt)
+    .get_result(&mut crate::db())
+    .await
+    .optional()
+    .map_err(Into::into)
+}
+
+/// Permit an explicit retry after a failed storage pass while retaining the
+/// delay before the next automatic attempt.
+pub async fn release_deletion_retry(retry: &DeletionRetry, attempt: &str) -> DataResult<()> {
+    diesel::sql_query(
+        "UPDATE media_deletions SET retry_active=FALSE \
+         WHERE origin_server=$1 AND media_id=$2 AND attempt_id=$3",
+    )
+    .bind::<diesel::sql_types::Text, _>(retry.origin_server.as_str())
+    .bind::<diesel::sql_types::Text, _>(&retry.media_id)
+    .bind::<diesel::sql_types::Text, _>(attempt)
+    .execute(&mut crate::db())
     .await?;
     Ok(())
 }
