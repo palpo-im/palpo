@@ -54,6 +54,8 @@ impl Handler for Peer {
             .push((req.method().to_string(), req.uri().path().into()));
         let value = if req.uri().path() == "/_matrix/key/v2/server" {
             self.bootstrap.lock().unwrap().clone()
+        } else if req.uri().path().ends_with("/post-only.example") {
+            json!({"server_keys": []})
         } else {
             self.response.lock().unwrap().clone()
         };
@@ -293,13 +295,30 @@ async fn run() {
         StatusCode::OK
     );
 
+    // The notary only serves this key when POST names it explicitly.
+    *notary.response.lock().unwrap() =
+        json!({"server_keys":[attest(document("post-only.example",&active,now+60_000))]});
+    notary.requests.lock().unwrap().clear();
+    assert_eq!(
+        authenticate(&service, "post-only.example", &active).await,
+        StatusCode::OK
+    );
+    assert!(
+        notary
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(method, path)| method == "POST" && path == "/_matrix/key/v2/query")
+    );
+
     // A GET response for another origin must neither satisfy the requested
     // same-named key ID nor populate the cache with an unrelated document.
     *notary.response.lock().unwrap() =
         json!({"server_keys":[attest(document("other.example",&outsider,now+60_000))]});
-    assert_ne!(
+    assert_eq!(
         authenticate(&service, "missing.example", &outsider).await,
-        StatusCode::OK
+        StatusCode::FORBIDDEN
     );
     assert!(
         legacy_fixture::document("other.example".try_into().unwrap())

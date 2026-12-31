@@ -206,8 +206,12 @@ pub async fn get_verify_key(
         return Ok(result);
     }
 
-    tracing::error!(?key_id, ?origin, "failed to fetch federation signing-key");
-    Err(AppError::public("failed to fetch federation signing-key"))
+    tracing::warn!(
+        ?key_id,
+        ?origin,
+        "no verified current federation signing key"
+    );
+    Err(crate::core::MatrixError::forbidden("Failed to verify X-Matrix signatures.", None).into())
 }
 
 async fn get_verify_key_from_notaries(
@@ -216,17 +220,22 @@ async fn get_verify_key_from_notaries(
 ) -> AppResult<VerifyKey> {
     for notary in &crate::config::get().trusted_servers {
         let requested = std::collections::BTreeSet::from([key_id.to_owned()]);
-        if let Ok(server_keys) =
+        if let Ok(mut server_keys) =
             request::notary_request_for(notary, origin, minimum_valid_ts(), Some(&requested)).await
+            && server_keys.any(|keys| keys.server_name == origin)
+            && let Some(result) = trust::request_key(origin, key_id).await?
         {
-            for server_key in server_keys {
-                if server_key.server_name != origin {
-                    continue;
-                }
-                if let Some(result) = trust::request_key(origin, key_id).await? {
-                    return Ok(result);
-                }
-            }
+            return Ok(result);
+        }
+        // GET /query/{serverName} cannot name the missing key. A notary
+        // may only return it for an explicit POST /query. Use the same
+        // attestation, retirement and freshness checks on both routes.
+        let query = std::iter::once((origin, std::iter::once(key_id)));
+        if let Ok(keys) = request::batch_notary_request(notary, query).await
+            && keys.iter().any(|keys| keys.server_name == origin)
+            && let Some(result) = trust::request_key(origin, key_id).await?
+        {
+            return Ok(result);
         }
     }
 
