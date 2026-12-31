@@ -24,6 +24,8 @@ struct Homeserver {
     revoke_during_uiaa: bool,
     lose_registration: bool,
     lose_notification: bool,
+    slow_notifications: bool,
+    history_unavailable: bool,
     lose_create: bool,
 }
 impl Homeserver {
@@ -66,6 +68,12 @@ async fn matrix_fixture(req: &mut Request, depot: &mut Depot, res: &mut Response
         Value::Null
     };
     let shared = depot.get_typed::<Arc<Mutex<Homeserver>>>().unwrap();
+    if path.contains("/send/m.room.message/") && shared.lock().unwrap().slow_notifications {
+        // Advance only during delivery. Keep real time while waiting on sockets.
+        tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_millis(2500)).await;
+        tokio::time::resume();
+    }
     if path == "/_matrix/client/v3/register" {
         let pause = shared.lock().unwrap().pause_registration.take();
         if let Some((started, release)) = pause {
@@ -198,6 +206,11 @@ async fn matrix_fixture(req: &mut Request, depot: &mut Depot, res: &mut Response
         }
     } else if path.ends_with("/messages") {
         assert_eq!(req.query::<String>("dir").as_deref(), Some("f"));
+        if s.history_unavailable {
+            res.status_code(StatusCode::BAD_GATEWAY);
+            res.render(Json(json!({})));
+            return;
+        }
         let start = req.query::<usize>("from").unwrap_or(0);
         let end = (start + 100).min(s.timeline.len());
         json!({"chunk":s.timeline[start..end],"end":end.to_string()})
@@ -448,6 +461,83 @@ async fn signup_requires_bound_native_verdict_then_erases_password() {
             .to_string()
             .contains("new-session-secret")
     );
+}
+
+#[tokio::test]
+async fn slow_notifications_leave_time_for_history_and_resume_without_duplicates() {
+    let f = Fixture::prepared().await;
+    for i in 0..25 {
+        let mut input = applicant(&format!("applicant{i}"));
+        input["id"] = json!(format!("{i:032x}"));
+        let (status, response) = f.post("/api/account-requests", input, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{response}");
+    }
+    f.server.lock().unwrap().slow_notifications = true;
+    accounts::tick(&f.app).await.unwrap();
+    let sent = f.server.lock().unwrap().timeline.len();
+    assert!(
+        (1..=12).contains(&sent),
+        "sent {sent} before polling history"
+    );
+    assert_eq!(
+        f.app.store.lock().await.read().unwrap()["accountAccess"]["cursor"],
+        sent.to_string()
+    );
+    let signup = applicant("alice");
+    assert_eq!(
+        f.post("/api/account-requests", signup, None).await.0,
+        StatusCode::ACCEPTED
+    );
+
+    f.server.lock().unwrap().slow_notifications = false;
+    accounts::tick(&f.app).await.unwrap();
+    assert_eq!(f.server.lock().unwrap().timeline.len(), 26);
+    for i in 0..25 {
+        assert_eq!(f.row(&format!("{i:032x}")).await["status"], "pending");
+    }
+}
+
+#[tokio::test]
+async fn history_outage_blocks_signups_until_the_next_successful_pass() {
+    let f = Fixture::prepared().await;
+    let row = f.pending("alice").await;
+    f.server
+        .lock()
+        .unwrap()
+        .event(f.decision(&row, "approve"), "@admin:example.test");
+    f.server.lock().unwrap().history_unavailable = true;
+    assert!(accounts::tick(&f.app).await.is_err());
+    assert_eq!(
+        f.post("/api/account-requests", applicant("bob"), None)
+            .await
+            .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        f.row(row["id"].as_str().unwrap()).await["status"],
+        "pending"
+    );
+
+    f.server.lock().unwrap().history_unavailable = false;
+    accounts::tick(&f.app).await.unwrap();
+    assert_eq!(
+        f.row(row["id"].as_str().unwrap()).await["status"],
+        "approved"
+    );
+    assert_eq!(
+        f.post("/api/account-requests", applicant("bob"), None)
+            .await
+            .0,
+        StatusCode::ACCEPTED
+    );
+    accounts::tick(&f.app).await.unwrap();
+    accounts::tick(&f.app).await.unwrap();
+    assert_eq!(
+        f.row(row["id"].as_str().unwrap()).await["status"],
+        "registered"
+    );
+    // One registration challenge and one authenticated completion.
+    assert_eq!(f.server.lock().unwrap().registration_calls, 2);
 }
 
 #[tokio::test]

@@ -66,6 +66,11 @@ audit entries are kept in separate SQLite tables. A retried request ID still
 requires its original receipt and matching request details. Account status
 reads remain available during Matrix calls, even when signup is unavailable.
 New requests require a successful worker pass within the last 60 seconds.
+Each pass handles up to 25 queued requests before reading approval history.
+After 30 seconds from the start of the pass, the worker finishes its current
+request and defers the rest. It always attempts at least one eligible request
+after successful setup. This is a soft budget. A slow registration or history
+read can still exceed the readiness window.
 
 Approval revocation during provisioning and unsupported UIAA flows end in
 `registration_failed`. After eight transient failures, an attempted registration
