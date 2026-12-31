@@ -1,4 +1,3 @@
-use std::borrow::Borrow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use diesel::prelude::*;
@@ -418,19 +417,6 @@ async fn append_pdu_fenced(
         }
     }
 
-    let mut leaves: BTreeSet<_> = state::get_forward_extremities(&pdu.room_id)
-        .await?
-        .into_iter()
-        .collect();
-    // Remove any forward extremities that are referenced by this incoming event's prev_events
-    leaves.retain(|event_id| !pdu.prev_events.contains(event_id));
-    if !diesel_exists!(
-        event_edges::table.filter(event_edges::prev_id.eq(&pdu.event_id)),
-        &mut crate::data::db()
-    )? {
-        // Only add the incoming event as a forward extremity if it is not already in the DB
-        leaves.insert(pdu.event_id.clone());
-    }
     // Gap discovery can traverse history and needs separate query connections.
     // Local outliers only need a marker, written with the forward set below.
     if !pdu.is_outlier {
@@ -649,14 +635,7 @@ async fn append_pdu_fenced(
     connect()
         .transaction::<_, AppError, _>(async |conn| {
             event_data.save_with_conn(conn).await?;
-            state::replace_extremities(
-                conn,
-                &pdu.room_id,
-                leaves.iter().map(Borrow::borrow).collect(),
-                pdu.is_outlier.then_some(&*pdu.event_id),
-                state_lock,
-            )
-            .await?;
+            state::advance_extremities(conn, pdu, state_lock).await?;
             save_predecessors(conn, pdu).await?;
             crate::event::sticky::publish_live_frame_with_conn(conn, pdu, frame_id).await?;
             if pdu.state_key.is_none() {
@@ -1148,11 +1127,7 @@ fn clone_pdu_builder(builder: &PduBuilder) -> PduBuilder {
 async fn snapshot_room_append_cursor(
     room_id: &RoomId,
 ) -> AppResult<(Option<i64>, BTreeSet<OwnedEventId>)> {
-    let frame = match state::get_room_frame_id(room_id, None).await {
-        Ok(frame) => Some(frame),
-        Err(error) if error.is_not_found() => None,
-        Err(error) => return Err(error),
-    };
+    let frame = data::room::get_room_frame_id(room_id, None).await?;
     let leaves = state::get_forward_extremities(room_id)
         .await?
         .into_iter()
@@ -1318,9 +1293,9 @@ pub(crate) async fn build_and_append_pdu_with_transaction(
                     )));
                 }
 
-                let snapshot = snapshot_room_append_cursor(room_id).await?;
-                let (pdu, mut pdu_json) = candidate_builder
-                    .hash_sign(sender, room_id, room_version)
+                let frame = data::room::get_room_frame_id(room_id, None).await?;
+                let (pdu, mut pdu_json, tips) = candidate_builder
+                    .hash_sign_with_tips(sender, room_id, room_version)
                     .await?;
                 let target_room_id = pdu.room_id.clone();
                 crate::room::ensure_room(&target_room_id, room_version).await?;
@@ -1340,7 +1315,7 @@ pub(crate) async fn build_and_append_pdu_with_transaction(
                             pdu,
                             pdu_json,
                             version_rules,
-                            snapshot,
+                            snapshot: (frame, tips.into_iter().collect()),
                             policy,
                         },
                     )));

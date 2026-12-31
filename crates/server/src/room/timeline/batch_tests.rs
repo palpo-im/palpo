@@ -615,6 +615,13 @@ async fn check_message_pages(
         sent.push(OwnedEventId::try_from(body["event_id"].as_str().unwrap()).unwrap());
     }
     let writes = spy.snapshot();
+    // One read for signing and one atomic update at publication. The
+    // unfenced policy round trip is exercised separately by the race test.
+    let tip_queries = writes
+        .iter()
+        .filter(|sql| sql.contains("event_forward_extremities"))
+        .count();
+    assert_eq!(tip_queries, 2 * sent.len(), "forward tip SQL statements");
     assert!(
         !writes
             .iter()
@@ -689,5 +696,36 @@ async fn check_message_pages(
     next.rejection_reason = Some("refused".into());
     assert!(!viewer.allows(&next).await.unwrap());
     spy.uninstall().await;
+    check_branch_tips(room, &sent).await;
     frame
+}
+
+async fn check_branch_tips(room: &crate::core::RoomId, sent: &[OwnedEventId]) {
+    use crate::room::state;
+
+    let lock = crate::room::lock_state(room).await;
+    let head = super::get_pdu(sent.last().unwrap()).await.unwrap();
+    let late = super::get_pdu(&sent[1]).await.unwrap();
+    // A second branch is waiting on a late parent. Publishing the head
+    // must leave that branch in place, including on a repeated promotion.
+    state::set_forward_extremities(room, [&*sent[0], &*head.prev_events[0]].into_iter(), &lock)
+        .await
+        .unwrap();
+    for pdu in [&head, &head, &late] {
+        connect()
+            .transaction::<_, crate::AppError, _>(async |conn| {
+                crate::data::room::timeline::lock_event_append(conn, room).await?;
+                state::advance_extremities(conn, pdu, &lock).await
+            })
+            .await
+            .unwrap();
+        let mut tips = state::get_forward_extremities(room).await.unwrap();
+        tips.sort();
+        let mut expected = vec![head.event_id.clone()];
+        if pdu.event_id != late.event_id {
+            expected.push(sent[0].clone());
+        }
+        expected.sort();
+        assert_eq!(tips, expected);
+    }
 }
