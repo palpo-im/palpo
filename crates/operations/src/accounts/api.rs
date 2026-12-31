@@ -30,6 +30,34 @@ fn public(app: &App) -> Value {
     json!({"enabled":app.accounts.is_some(),"ready":app.accounts_ready(),"serverName":app.matrix.server()})
 }
 
+// Summarize the working set before paging. Completed rows still in this
+// snapshot are waiting for a result notice and do not occupy signup slots.
+fn worker_summary(access: &Value, now: u64) -> Result<Value> {
+    let rows = access["requests"]
+        .as_object()
+        .ok_or_else(|| fail(503, "invalid_account_state"))?;
+    let mut active = 0;
+    let mut awaiting = 0;
+    let mut oldest = None;
+    for row in rows.values().filter(|row| !terminal(row)) {
+        active += 1;
+        if row["status"] == "pending" {
+            awaiting += 1;
+        }
+        if let Some(created) = row["createdAt"].as_u64() {
+            oldest = oldest.max(Some(now.saturating_sub(created)));
+        }
+    }
+    Ok(json!({
+        "activeRequests": active,
+        "awaitingDecision": awaiting,
+        "pendingResults": rows.len() - active,
+        "oldestActiveAgeMs": oldest,
+        "lastSuccessfulPassAtMs": access["lastSuccessfulPassAtMs"].as_u64(),
+        "lastCursorChangeAtMs": access["lastCursorChangeAtMs"].as_u64(),
+    }))
+}
+
 pub(crate) fn router() -> Router {
     Router::with_path("api")
         .hoop(salvo::size_limiter::max_size(16384))
@@ -197,6 +225,9 @@ impl App {
                 .map(|c| json!(c.bot_mxid))
                 .unwrap_or(Value::Null);
             result["lastError"] = state["accountAccess"]["lastError"].clone();
+            if self.accounts.is_some() {
+                result["worker"] = worker_summary(&state["accountAccess"], crate::now_ms())?;
+            }
             const PAGE_SIZE: usize = 200;
             let rows = store.page(
                 &state,

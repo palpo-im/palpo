@@ -66,6 +66,11 @@ audit entries are kept in separate SQLite tables. A retried request ID still
 requires its original receipt and matching request details. Account status
 reads remain available during Matrix calls, even when signup is unavailable.
 New requests require a successful worker pass within the last 60 seconds.
+Each pass handles up to 25 queued requests before reading approval history.
+After 30 seconds from the start of the pass, the worker finishes its current
+request and defers the rest. It always attempts at least one eligible request
+after successful setup. This is a soft budget. A slow registration or history
+read can still exceed the readiness window.
 
 Approval revocation during provisioning and unsupported UIAA flows end in
 `registration_failed`. After eight transient failures, an attempted registration
@@ -82,6 +87,18 @@ Only these services remain:
 - `palpo.intent.new`
 - `palpo.session.open`, `palpo.session.disconnect`
 - `palpo.accounts.list`, `palpo.accounts.open`
+
+With approvals enabled, each administrator-only `palpo.accounts.list` page
+includes a `worker` summary of the entire working set. `activeRequests` counts
+occupied slots, including `awaitingDecision` requests. `pendingResults` counts
+completed decisions awaiting notification separately. `oldestActiveAgeMs`
+uses the earliest known active submission time and is null if none is known.
+
+`lastSuccessfulPassAtMs` and `lastCursorChangeAtMs` are Unix milliseconds,
+null until observed. Idle polls can complete without changing the history
+cursor. A failed pass preserves both timestamps. They survive a restart,
+while readiness requires a fresh successful pass. The cursor itself stays
+private and the public account endpoints omit this summary.
 
 Account lists are ordered by request ID. Pass `{}` for the first 200 entries,
 then `{"after":"<next>"}` using the previous response's `next` field until the
