@@ -223,7 +223,7 @@ impl Writer for AppError {
             Self::Matrix(e) => e,
             Self::State(e) => {
                 if let StateError::Forbidden(msg) = e {
-                    tracing::error!(error = ?msg, "forbidden error");
+                    tracing::debug!(error = ?msg, "event rejected by room authorization");
                     MatrixError::forbidden(msg, None)
                 } else if let StateError::AuthEvent(msg) = e {
                     tracing::error!(error = ?msg, "forbidden error");
