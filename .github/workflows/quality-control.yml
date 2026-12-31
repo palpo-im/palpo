@@ -316,15 +316,67 @@ jobs:
             sync_v5::typing_batch_review_tests::review_sliding_typing_batches_queries_without_read_deletes
             routing::client::protocol_gaps_review_tests::review_appservice_alias_search_visibility_key_cache_and_notifications
             routing::client::route_rate_remote_media_review_tests::review_unmounted_route_rate_limits_and_remote_media_guards
+            event::outlier::missing_events_tests::snapshot_reuses_fields_for_member_auth_chain
+            oauth_admin_tests::delegated_auth_hot_path
+            oauth_admin_tests::oauth_admin_routes
+            routing::client::device::device_update_ownership_tests::http_appservice_device_put_preserves_requested_identity
+            sync_v3::member_presence_tests::http_delayed_membership_promotion_uses_publication_order
+            sync_v3::member_presence_tests::http_incremental_member_presence_survives_other_sync_and_member_filters
+            sync_v3::member_presence_tests::http_sync_filters_room_presence_and_global_account_data
           )
-          # The shared PostgreSQL batch selects this substring, including in
-          # module names. Global-owning cases must never enter that process.
-          for test in "${cases[@]}"; do
-            if [[ "$test" == *database_* ]]; then
-              echo "::error::Isolated case also matches the shared database filter: $test"
-              exit 1
-            fi
+          # Keep the previous all-features coverage for these isolated cases.
+          all_features_cases=(
+            event::outlier::missing_events_tests::missing_events_http_recovery_requires_usable_predecessors
+            event::outlier::missing_events_tests::missing_events_signed_predecessors_preserve_pending_state
+            membership::join::device_list_producer_tests::http_join_device_list_version_matches_other_producers
+            oauth_admin_tests::oauth_step_up_routes
+            retention::retention_http_tests::retention_http_disabled_is_not_advertised
+            retention::retention_http_tests::retention_http_expiry_policy_changes_and_restart_recovery
+            retention::retention_http_tests::retention_http_purge_queue_and_search_pages
+            room::state::gap_tests::timestamp_gap_http_recovery_is_idempotent
+            routing::client::profile::avatar_http_tests::profile_http_avatar_updates_preserve_opaque_values_and_ownership
+            routing::client::register::dummy_registration_tests::http_dummy_registration_open_policy
+            routing::client::register::dummy_registration_tests::http_dummy_registration_preserves_closed_policy
+            routing::client::register::dummy_registration_tests::http_dummy_registration_preserves_email_policy
+            routing::client::register::dummy_registration_tests::http_dummy_registration_preserves_token_policy
+            routing::federation::query::profile_tests::profile_lookup_routes_preserve_accounts_without_profile_rows
+            routing::federation::transaction::device_version_tests::http_join_snapshot_preserves_device_version_races
+            routing::federation::transaction::device_version_tests::http_remote_device_versions_are_durable_and_idempotent
+            routing::federation::transaction::device_version_tests::http_remote_device_versions_cover_many_shared_rooms
+            stripped_state::tests::review_stripped_state_disabled
+            stripped_state::tests::review_stripped_state_visibility_validation_and_signed_federation
+            sync_v5::sticky::tests::review_sliding_sticky_delivery_ack_scope_and_restart
+            user::presence::revised::tests::disabled_revised_presence_does_not_publish_saved_clients
+            user::presence::revised::tests::durable_multidevice_overrides_status_and_remote_recovery
+          )
+          special=(
+            tests::embedding_startup_retries_postgres # separate URL and step below
+            retention::retention_http_tests::retention_restart_probe # child of the expiry test
+            room::push_action::review_tests::message_send_wal_commits # manual, requires idle pg_walinspect cluster
+          )
+          # Compare complete names from libtest. Check both builds so a case
+          # gated out of the all-features build cannot silently disappear.
+          export LC_ALL=C
+          for mode in default all; do
+            features=()
+            if [ "$mode" = all ]; then features+=(--all-features); fi
+            cargo test --locked -p palpo --lib "${features[@]}" -- --ignored --list \
+              | sed -n 's/: test$//p' | sort > "$RUNNER_TEMP/ignored-$mode"
+            test -s "$RUNNER_TEMP/ignored-$mode"
           done
+          # database_ tests run in the shared all-features batch. Sorting
+          # without -u on the expected side also catches double registration.
+          {
+            grep -F database_ "$RUNNER_TEMP/ignored-all"
+            printf '%s\n' "${cases[@]}" "${all_features_cases[@]}" "${special[@]}"
+          } | sort > "$RUNNER_TEMP/expected-ignored"
+          diff -u "$RUNNER_TEMP/expected-ignored" "$RUNNER_TEMP/ignored-all"
+          comm -23 "$RUNNER_TEMP/ignored-default" "$RUNNER_TEMP/ignored-all" > "$RUNNER_TEMP/default-only"
+          if [ -s "$RUNNER_TEMP/default-only" ]; then
+            echo "::error::Default-only ignored tests need an explicit execution step"
+            cat "$RUNNER_TEMP/default-only"
+            exit 1
+          fi
           for mode in default all; do
             features=()
             if [ "$mode" = all ]; then features+=(--all-features); fi
@@ -335,36 +387,17 @@ jobs:
               cargo test --locked -p palpo --lib "${features[@]}" "$module"
             done
             index=0
-            if [ "$mode" = all ]; then
-              sticky_test=sync_v5::sticky::tests::review_sliding_sticky_delivery_ack_scope_and_restart
-              sudo -u postgres createdb -O palpo_test palpo_sliding_sticky
-              cargo test --locked -p palpo --lib --all-features "$sticky_test" -- --list --ignored --exact | grep -F "$sticky_test: test"
-              PALPO_TEST_DATABASE_URL=postgres://palpo_test:palpo_test@localhost/palpo_sliding_sticky \
-                cargo test --locked -p palpo --lib --all-features "$sticky_test" -- --ignored --exact --test-threads=1
-            fi
-            for test in "${cases[@]}"; do
+            selected=("${cases[@]}")
+            if [ "$mode" = all ]; then selected+=("${all_features_cases[@]}"); fi
+            for test in "${selected[@]}"; do
               database="palpo_review_${mode}_${index}"
               sudo -u postgres createdb -O palpo_test "$database"
               # --exact can succeed with zero matches; assert registration too.
-              cargo test --locked -p palpo --lib "${features[@]}" "$test" -- --list --ignored --exact | grep -F "$test: test"
+              grep -Fx "$test" "$RUNNER_TEMP/ignored-$mode"
               PALPO_TEST_DATABASE_URL="postgres://palpo_test:palpo_test@localhost/$database" \
                 cargo test --locked -p palpo --lib "${features[@]}" "$test" -- --ignored --exact --test-threads=1
               index=$((index + 1))
             done
-          done
-
-      - name: MSC4560 stripped-state authorization regressions
-        timeout-minutes: 10
-        run: |
-          index=0
-          for case in review_stripped_state_visibility_validation_and_signed_federation review_stripped_state_disabled; do
-            test="stripped_state::tests::$case"
-            cargo test --locked -p palpo --lib --all-features "$test" -- --list --ignored --exact | grep -F "$test: test"
-            database="palpo_stripped_${index}"
-            sudo -u postgres createdb -O palpo_test "$database"
-            PALPO_TEST_DATABASE_URL="postgres://palpo_test:palpo_test@localhost/$database" \
-              cargo test --locked -p palpo --lib --all-features "$test" -- --ignored --exact --test-threads=1
-            index=$((index + 1))
           done
 
       - name: Alias mutation and generation upgrade regressions
@@ -398,39 +431,6 @@ jobs:
               cargo test --locked -p palpo --lib "${features[@]}" "$test" -- --ignored --exact --test-threads=1
           done
 
-      - name: Appservice fixed-device HTTP regression tests
-        run: |
-          sudo -u postgres createdb -O palpo_test palpo_appservice_device_default
-          PALPO_TEST_DATABASE_URL=postgres://palpo_test:palpo_test@localhost/palpo_appservice_device_default cargo test -p palpo --lib http_appservice_device_put_preserves_requested_identity -- --ignored --exact routing::client::device::device_update_ownership_tests::http_appservice_device_put_preserves_requested_identity
-          sudo -u postgres createdb -O palpo_test palpo_appservice_device_all
-          PALPO_TEST_DATABASE_URL=postgres://palpo_test:palpo_test@localhost/palpo_appservice_device_all cargo test -p palpo --lib --all-features http_appservice_device_put_preserves_requested_identity -- --ignored --exact routing::client::device::device_update_ownership_tests::http_appservice_device_put_preserves_requested_identity
-
-      - name: Revised presence regression tests
-        run: |
-          sudo -u postgres createdb -O palpo_test palpo_revised_presence
-          PALPO_TEST_DATABASE_URL=postgres://palpo_test:palpo_test@localhost/palpo_revised_presence cargo test -p palpo --lib --all-features durable_multidevice_overrides_status_and_remote_recovery -- --ignored
-          sudo -u postgres createdb -O palpo_test palpo_revised_presence_disabled
-          PALPO_TEST_DATABASE_URL=postgres://palpo_test:palpo_test@localhost/palpo_revised_presence_disabled cargo test -p palpo --lib --all-features disabled_revised_presence_does_not_publish_saved_clients -- --ignored
-      - name: Incremental member presence regression tests
-        run: |
-          sudo -u postgres createdb -O palpo_test palpo_member_presence_default
-          PALPO_TEST_DATABASE_URL=postgres://palpo_test:palpo_test@localhost/palpo_member_presence_default cargo test -p palpo --lib http_incremental_member_presence_survives_other_sync_and_member_filters -- --ignored --exact sync_v3::member_presence_tests::http_incremental_member_presence_survives_other_sync_and_member_filters
-          sudo -u postgres createdb -O palpo_test palpo_member_presence_all
-          PALPO_TEST_DATABASE_URL=postgres://palpo_test:palpo_test@localhost/palpo_member_presence_all cargo test -p palpo --lib --all-features http_incremental_member_presence_survives_other_sync_and_member_filters -- --ignored --exact sync_v3::member_presence_tests::http_incremental_member_presence_survives_other_sync_and_member_filters
-
-      - name: V3 sync response filter regression tests
-        run: |
-          sudo -u postgres createdb -O palpo_test palpo_sync_filter_default
-          PALPO_TEST_DATABASE_URL=postgres://palpo_test:palpo_test@localhost/palpo_sync_filter_default cargo test -p palpo --lib -- --ignored --exact sync_v3::member_presence_tests::http_sync_filters_room_presence_and_global_account_data
-          sudo -u postgres createdb -O palpo_test palpo_sync_filter_all
-          PALPO_TEST_DATABASE_URL=postgres://palpo_test:palpo_test@localhost/palpo_sync_filter_all cargo test -p palpo --lib --all-features -- --ignored --exact sync_v3::member_presence_tests::http_sync_filters_room_presence_and_global_account_data
-
-      - name: Delayed membership publication regression tests
-        run: |
-          sudo -u postgres createdb -O palpo_test palpo_member_publication_default
-          PALPO_TEST_DATABASE_URL=postgres://palpo_test:palpo_test@localhost/palpo_member_publication_default cargo test -p palpo --lib http_delayed_membership_promotion_uses_publication_order -- --ignored --exact sync_v3::member_presence_tests::http_delayed_membership_promotion_uses_publication_order
-          sudo -u postgres createdb -O palpo_test palpo_member_publication_all
-          PALPO_TEST_DATABASE_URL=postgres://palpo_test:palpo_test@localhost/palpo_member_publication_all cargo test -p palpo --lib --all-features http_delayed_membership_promotion_uses_publication_order -- --ignored --exact sync_v3::member_presence_tests::http_delayed_membership_promotion_uses_publication_order
       - name: Default-feature publication cursor consumers
         run: |
           sudo -u postgres createdb -O palpo_test palpo_publication_members_default
@@ -447,94 +447,10 @@ jobs:
           sudo -u postgres createdb -O palpo_test palpo_idle_fallback
           PALPO_TEST_DATABASE_URL=postgres://palpo_test:palpo_test@localhost/palpo_idle_fallback cargo test -p palpo --lib routing::client::key::fallback_tests::database_normal_fallback_upload_claim_and_sync_lifecycle -- --ignored --exact --test-threads=1
 
-      - name: Profile avatar HTTP regression test
-        run: |
-          sudo -u postgres createdb -O palpo_test palpo_profile_avatar
-          PALPO_TEST_DATABASE_URL=postgres://palpo_test:palpo_test@localhost/palpo_profile_avatar cargo test -p palpo --lib --all-features profile_http_avatar_updates -- --ignored --exact routing::client::profile::avatar_http_tests::profile_http_avatar_updates_preserve_opaque_values_and_ownership
-
-
-      - name: Dummy registration policy regression tests
-        run: |
-          # Configuration is immutable; give each policy its own process and empty database.
-          for policy in open token email closed; do
-            case "$policy" in
-              open) test=http_dummy_registration_open_policy ;;
-              *) test=http_dummy_registration_preserves_${policy}_policy ;;
-            esac
-            sudo -u postgres createdb -O palpo_test palpo_dummy_${policy}
-            PALPO_TEST_DATABASE_URL=postgres://palpo_test:palpo_test@localhost/palpo_dummy_${policy} \
-              cargo test -p palpo --lib --all-features \
-              routing::client::register::dummy_registration_tests::${test} -- --exact --ignored
-          done
-
-      - name: Incomplete missing-event recovery regression test
-        run: |
-          sudo -u postgres createdb -O palpo_test palpo_missing_events
-          PALPO_TEST_DATABASE_URL=postgres://palpo_test:palpo_test@localhost/palpo_missing_events cargo test -p palpo --lib --all-features missing_events_http_recovery_requires_usable_predecessors -- --ignored --exact event::outlier::missing_events_tests::missing_events_http_recovery_requires_usable_predecessors
-          sudo -u postgres createdb -O palpo_test palpo_pending_auth_events
-          PALPO_TEST_DATABASE_URL=postgres://palpo_test:palpo_test@localhost/palpo_pending_auth_events cargo test -p palpo --lib --all-features missing_events_signed_predecessors_preserve_pending_state -- --ignored --exact event::outlier::missing_events_tests::missing_events_signed_predecessors_preserve_pending_state
-
-      - name: Remote device version HTTP regression test
-        run: |
-          sudo -u postgres createdb -O palpo_test palpo_remote_device_versions
-          PALPO_TEST_DATABASE_URL=postgres://palpo_test:palpo_test@localhost/palpo_remote_device_versions \
-            cargo test -p palpo --lib --all-features \
-            routing::federation::transaction::device_version_tests::http_remote_device_versions_are_durable_and_idempotent \
-            -- --exact --ignored
-          sudo -u postgres createdb -O palpo_test palpo_remote_device_many_rooms
-          PALPO_TEST_DATABASE_URL=postgres://palpo_test:palpo_test@localhost/palpo_remote_device_many_rooms \
-            cargo test -p palpo --lib --all-features \
-            routing::federation::transaction::device_version_tests::http_remote_device_versions_cover_many_shared_rooms \
-            -- --exact --ignored
-
-      - name: Join device notification producer regression test
-        run: |
-          sudo -u postgres createdb -O palpo_test palpo_join_device_versions
-          PALPO_TEST_DATABASE_URL=postgres://palpo_test:palpo_test@localhost/palpo_join_device_versions \
-            cargo test -p palpo --lib --all-features \
-            membership::join::device_list_producer_tests::http_join_device_list_version_matches_other_producers \
-            -- --exact --ignored
-
-      - name: Initial remote device snapshot race regression test
-        run: |
-          sudo -u postgres createdb -O palpo_test palpo_remote_device_snapshot
-          PALPO_TEST_DATABASE_URL=postgres://palpo_test:palpo_test@localhost/palpo_remote_device_snapshot \
-            cargo test -p palpo --lib --all-features \
-            routing::federation::transaction::device_version_tests::http_join_snapshot_preserves_device_version_races \
-            -- --exact --ignored
-
-      - name: Timestamp gap recovery regression test
-        run: |
-          sudo -u postgres createdb -O palpo_test palpo_timestamp_gaps
-          PALPO_TEST_DATABASE_URL=postgres://palpo_test:palpo_test@localhost/palpo_timestamp_gaps cargo test -p palpo --lib --all-features timestamp_gap_http_recovery_is_idempotent -- --ignored --exact room::state::gap_tests::timestamp_gap_http_recovery_is_idempotent
-
       - name: Large atomic to-device delivery regression
         run: |
           sudo -u postgres createdb -O palpo_test palpo_bulk_to_device
           PALPO_TEST_DATABASE_URL=postgres://palpo_test:palpo_test@localhost/palpo_bulk_to_device cargo test -p palpo-data --lib database_large_to_device_transaction_chunks_and_rolls_back -- --ignored --exact room::transaction_id::bulk_tests::database_large_to_device_transaction_chunks_and_rolls_back
-
-      - name: Message retention regression tests
-        run: |
-          sudo -u postgres createdb -O palpo_test palpo_retention_on
-          PALPO_TEST_DATABASE_URL=postgres://palpo_test:palpo_test@localhost/palpo_retention_on cargo test -p palpo --lib --all-features retention_http_expiry -- --ignored
-          sudo -u postgres createdb -O palpo_test palpo_retention_review
-          PALPO_TEST_DATABASE_URL=postgres://palpo_test:palpo_test@localhost/palpo_retention_review cargo test -p palpo --lib --all-features retention_http_purge_queue -- --ignored
-          sudo -u postgres createdb -O palpo_test palpo_retention_off
-          PALPO_TEST_DATABASE_URL=postgres://palpo_test:palpo_test@localhost/palpo_retention_off cargo test -p palpo --lib --all-features retention_http_disabled -- --ignored
-
-      - name: Profile discovery regression test
-        run: |
-          sudo -u postgres createdb -O palpo_test palpo_profile_lookup
-          PALPO_TEST_DATABASE_URL=postgres://palpo_test:palpo_test@localhost/palpo_profile_lookup cargo test -p palpo --lib --all-features profile_lookup_routes -- --ignored
-
-      - name: OAuth administration scope regression tests
-        run: |
-          sudo -u postgres createdb -O palpo_test palpo_oauth_scopes_on
-          PALPO_TEST_DATABASE_URL=postgres://palpo_test:palpo_test@localhost/palpo_oauth_scopes_on cargo test -p palpo --lib --all-features oauth_admin_routes -- --ignored
-          sudo -u postgres createdb -O palpo_test palpo_oauth_scopes_off
-          PALPO_TEST_DATABASE_URL=postgres://palpo_test:palpo_test@localhost/palpo_oauth_scopes_off cargo test -p palpo --lib oauth_admin_routes -- --ignored
-          sudo -u postgres createdb -O palpo_test palpo_oauth_step_up
-          PALPO_TEST_DATABASE_URL=postgres://palpo_test:palpo_test@localhost/palpo_oauth_step_up cargo test -p palpo --lib --all-features oauth_step_up_routes -- --ignored
 
       - name: Recovery signature retries and concurrent key-change markers
         run: |
