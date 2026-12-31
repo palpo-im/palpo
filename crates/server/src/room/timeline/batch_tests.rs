@@ -229,7 +229,28 @@ async fn review_timeline_batch_preserves_events_and_bounds_storage_queries() {
     assert!(batch.take(&ids[1]).await.is_err());
     assert!(batch.take(&ids[2]).await.unwrap_err().is_not_found());
     assert!(batch.take(&missing).await.unwrap_err().is_not_found());
+    let mut requested = ids.clone();
+    requested.extend([ids[0].clone(), missing.clone()]);
     spy.reset();
+    let (found, absent) = super::get_may_missing_pdus(&room, &requested)
+        .await
+        .unwrap();
+    assert_eq!(storage_reads(), 2, "one joined read per chunk");
+    assert_eq!(found.len(), ids.len() - 2);
+    assert_eq!(found.iter().filter(|p| p.event_id == ids[0]).count(), 1);
+    assert_eq!(
+        absent.into_iter().collect::<std::collections::HashSet<_>>(),
+        std::collections::HashSet::from([ids[1].clone(), ids[2].clone(), missing])
+    );
+    let other: OwnedRoomId = "!other:timeline-perf.test".try_into().unwrap();
+    let (found, absent) = super::get_may_missing_pdus(&other, &ids[..1])
+        .await
+        .unwrap();
+    assert!(found.is_empty());
+    assert_eq!(absent, ids[..1]);
+    spy.reset();
+    let (found, absent) = super::get_may_missing_pdus(&room, &[]).await.unwrap();
+    assert!(found.is_empty() && absent.is_empty());
     let _empty = PduBatch::load(std::iter::empty()).await.unwrap();
     assert!(!spy.snapshot().iter().any(|sql| sql.contains("event_datas")));
     spy.uninstall().await;
@@ -478,12 +499,21 @@ async fn check_append_rollback(service: &salvo::Service, room: &crate::core::Roo
         .execute(&mut connect())
         .await
         .unwrap();
+        let before_error = super::metrics::snapshot();
         let response = send().send(service).await;
         diesel::sql_query(format!("ALTER TABLE {table} DROP CONSTRAINT fail_append"))
             .execute(&mut connect())
             .await
             .unwrap();
         assert!(response.status_code.unwrap().is_server_error(), "{table}");
+        let failed = super::metrics::snapshot();
+        for stage in ["client_room_hold", "local_append_hold"] {
+            assert_eq!(
+                failed[stage].samples,
+                before_error[stage].samples + 1,
+                "{stage}"
+            );
+        }
         if table == "event_datas" {
             assert_eq!(
                 identities()
@@ -508,6 +538,7 @@ async fn check_append_rollback(service: &salvo::Service, room: &crate::core::Roo
                 .is_empty()
         );
     }
+    let before_send = super::metrics::snapshot();
     let sent = send()
         .send(service)
         .await
@@ -519,6 +550,12 @@ async fn check_append_rollback(service: &salvo::Service, room: &crate::core::Roo
         state::get_forward_extremities(room).await.unwrap(),
         std::slice::from_ref(&event)
     );
+    let after_send = super::metrics::snapshot();
+    assert_eq!(after_send.len(), 7);
+    for (stage, timing) in &after_send {
+        assert_eq!(timing.samples, before_send[stage].samples + 1, "{stage}");
+        assert_eq!(timing.bucket_counts.iter().sum::<u64>(), timing.samples);
+    }
     let retry = send()
         .send(service)
         .await
@@ -526,6 +563,10 @@ async fn check_append_rollback(service: &salvo::Service, room: &crate::core::Roo
         .await
         .unwrap();
     assert_eq!(sent["event_id"], retry["event_id"]);
+    let retried = super::metrics::snapshot();
+    for stage in ["live_publication", "live_push"] {
+        assert_eq!(retried[stage].samples, after_send[stage].samples, "{stage}");
+    }
     assert_eq!(
         published().get_result::<i64>(&mut connect()).await.unwrap(),
         live_before + 1
@@ -574,6 +615,13 @@ async fn check_message_pages(
         sent.push(OwnedEventId::try_from(body["event_id"].as_str().unwrap()).unwrap());
     }
     let writes = spy.snapshot();
+    // One read for signing and one atomic update at publication. The
+    // unfenced policy round trip is exercised separately by the race test.
+    let tip_queries = writes
+        .iter()
+        .filter(|sql| sql.contains("event_forward_extremities"))
+        .count();
+    assert_eq!(tip_queries, 2 * sent.len(), "forward tip SQL statements");
     assert!(
         !writes
             .iter()
@@ -648,5 +696,36 @@ async fn check_message_pages(
     next.rejection_reason = Some("refused".into());
     assert!(!viewer.allows(&next).await.unwrap());
     spy.uninstall().await;
+    check_branch_tips(room, &sent).await;
     frame
+}
+
+async fn check_branch_tips(room: &crate::core::RoomId, sent: &[OwnedEventId]) {
+    use crate::room::state;
+
+    let lock = crate::room::lock_state(room).await;
+    let head = super::get_pdu(sent.last().unwrap()).await.unwrap();
+    let late = super::get_pdu(&sent[1]).await.unwrap();
+    // A second branch is waiting on a late parent. Publishing the head
+    // must leave that branch in place, including on a repeated promotion.
+    state::set_forward_extremities(room, [&*sent[0], &*head.prev_events[0]].into_iter(), &lock)
+        .await
+        .unwrap();
+    for pdu in [&head, &head, &late] {
+        connect()
+            .transaction::<_, crate::AppError, _>(async |conn| {
+                crate::data::room::timeline::lock_event_append(conn, room).await?;
+                state::advance_extremities(conn, pdu, &lock).await
+            })
+            .await
+            .unwrap();
+        let mut tips = state::get_forward_extremities(room).await.unwrap();
+        tips.sort();
+        let mut expected = vec![head.event_id.clone()];
+        if pdu.event_id != late.event_id {
+            expected.push(sent[0].clone());
+        }
+        expected.sort();
+        assert_eq!(tips, expected);
+    }
 }

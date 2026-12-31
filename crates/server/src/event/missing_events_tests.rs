@@ -1251,6 +1251,14 @@ async fn member_auth_chain() {
     );
     assert_eq!(snapshot.state_events.values().next(), Some(&member));
     assert!(writes <= 1, "repeated state field inserts: {writes}");
+    // The default-feature fixture previously issued 2,010 queries. Count
+    // the complete snapshot, including authorization and durable writes.
+    #[cfg(not(feature = "unstable-msc1763"))]
+    assert!(
+        queries.len() <= 1800,
+        "snapshot issued {} queries",
+        queries.len()
+    );
 
     // Warm the predecessor chain, then resolve the last change against the
     // local fork. Neither traversal nor iterative auth should fetch every

@@ -558,7 +558,13 @@ pub async fn tick(app: &App) -> Result<()> {
     }
     result
 }
+
+// Leave half of the 60s readiness window for finishing an in-flight
+// request and consuming approval history. Never cancel a registration.
+const REQUEST_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+
 async fn run(app: &App, c: &Configuration) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + REQUEST_BUDGET;
     app.store
         .lock()
         .await
@@ -584,7 +590,11 @@ async fn run(app: &App, c: &Configuration) -> Result<()> {
         .take(25)
         .map(|(id, _)| id.clone())
         .collect();
-    for id in ids {
+    for (index, id) in ids.into_iter().enumerate() {
+        // Make progress even when initialization used up the budget.
+        if index > 0 && tokio::time::Instant::now() >= deadline {
+            break;
+        }
         let row = &state["accountAccess"]["requests"][&id];
         if let Err(error) = process_request(app, c, &id, row, room_id).await {
             app.store
@@ -609,13 +619,20 @@ async fn run(app: &App, c: &Configuration) -> Result<()> {
         decide(app, c, room_id, event).await?;
     }
     app.store.lock().await.transaction(|s| {
+        // Persist progress with the cursor. Readiness still requires a
+        // successful pass in the current process, using the monotonic clock.
+        let now = now_ms();
+        let access = &mut s["accountAccess"];
         if let Some(end) = batch["end"]
             .as_str()
             .filter(|s| !s.is_empty() && s.len() <= 4096)
+            && access["cursor"].as_str() != Some(end)
         {
-            s["accountAccess"]["cursor"] = json!(end);
+            access["cursor"] = json!(end);
+            access["lastCursorChangeAtMs"] = json!(now);
         }
-        s["accountAccess"]["lastError"] = Value::Null;
+        access["lastSuccessfulPassAtMs"] = json!(now);
+        access["lastError"] = Value::Null;
         Ok(())
     })
 }

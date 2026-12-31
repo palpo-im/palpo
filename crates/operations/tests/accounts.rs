@@ -24,6 +24,8 @@ struct Homeserver {
     revoke_during_uiaa: bool,
     lose_registration: bool,
     lose_notification: bool,
+    slow_notifications: bool,
+    history_unavailable: bool,
     lose_create: bool,
 }
 impl Homeserver {
@@ -66,6 +68,12 @@ async fn matrix_fixture(req: &mut Request, depot: &mut Depot, res: &mut Response
         Value::Null
     };
     let shared = depot.get_typed::<Arc<Mutex<Homeserver>>>().unwrap();
+    if path.contains("/send/m.room.message/") && shared.lock().unwrap().slow_notifications {
+        // Advance only during delivery. Keep real time while waiting on sockets.
+        tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_millis(2500)).await;
+        tokio::time::resume();
+    }
     if path == "/_matrix/client/v3/register" {
         let pause = shared.lock().unwrap().pause_registration.take();
         if let Some((started, release)) = pause {
@@ -198,6 +206,11 @@ async fn matrix_fixture(req: &mut Request, depot: &mut Depot, res: &mut Response
         }
     } else if path.ends_with("/messages") {
         assert_eq!(req.query::<String>("dir").as_deref(), Some("f"));
+        if s.history_unavailable {
+            res.status_code(StatusCode::BAD_GATEWAY);
+            res.render(Json(json!({})));
+            return;
+        }
         let start = req.query::<usize>("from").unwrap_or(0);
         let end = (start + 100).min(s.timeline.len());
         json!({"chunk":s.timeline[start..end],"end":end.to_string()})
@@ -451,6 +464,83 @@ async fn signup_requires_bound_native_verdict_then_erases_password() {
 }
 
 #[tokio::test]
+async fn slow_notifications_leave_time_for_history_and_resume_without_duplicates() {
+    let f = Fixture::prepared().await;
+    for i in 0..25 {
+        let mut input = applicant(&format!("applicant{i}"));
+        input["id"] = json!(format!("{i:032x}"));
+        let (status, response) = f.post("/api/account-requests", input, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{response}");
+    }
+    f.server.lock().unwrap().slow_notifications = true;
+    accounts::tick(&f.app).await.unwrap();
+    let sent = f.server.lock().unwrap().timeline.len();
+    assert!(
+        (1..=12).contains(&sent),
+        "sent {sent} before polling history"
+    );
+    assert_eq!(
+        f.app.store.lock().await.read().unwrap()["accountAccess"]["cursor"],
+        sent.to_string()
+    );
+    let signup = applicant("alice");
+    assert_eq!(
+        f.post("/api/account-requests", signup, None).await.0,
+        StatusCode::ACCEPTED
+    );
+
+    f.server.lock().unwrap().slow_notifications = false;
+    accounts::tick(&f.app).await.unwrap();
+    assert_eq!(f.server.lock().unwrap().timeline.len(), 26);
+    for i in 0..25 {
+        assert_eq!(f.row(&format!("{i:032x}")).await["status"], "pending");
+    }
+}
+
+#[tokio::test]
+async fn history_outage_blocks_signups_until_the_next_successful_pass() {
+    let f = Fixture::prepared().await;
+    let row = f.pending("alice").await;
+    f.server
+        .lock()
+        .unwrap()
+        .event(f.decision(&row, "approve"), "@admin:example.test");
+    f.server.lock().unwrap().history_unavailable = true;
+    assert!(accounts::tick(&f.app).await.is_err());
+    assert_eq!(
+        f.post("/api/account-requests", applicant("bob"), None)
+            .await
+            .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        f.row(row["id"].as_str().unwrap()).await["status"],
+        "pending"
+    );
+
+    f.server.lock().unwrap().history_unavailable = false;
+    accounts::tick(&f.app).await.unwrap();
+    assert_eq!(
+        f.row(row["id"].as_str().unwrap()).await["status"],
+        "approved"
+    );
+    assert_eq!(
+        f.post("/api/account-requests", applicant("bob"), None)
+            .await
+            .0,
+        StatusCode::ACCEPTED
+    );
+    accounts::tick(&f.app).await.unwrap();
+    accounts::tick(&f.app).await.unwrap();
+    assert_eq!(
+        f.row(row["id"].as_str().unwrap()).await["status"],
+        "registered"
+    );
+    // One registration challenge and one authenticated completion.
+    assert_eq!(f.server.lock().unwrap().registration_calls, 2);
+}
+
+#[tokio::test]
 async fn signup_reconciles_lost_create_notice_and_registration_across_restart() {
     let mut f = Fixture::new().await;
     f.server.lock().unwrap().lose_create = true;
@@ -637,6 +727,10 @@ async fn history_is_paginated_and_only_active_requests_count_against_capacity() 
     let session = f.session("admin-secret", vec!["palpo.accounts.list"]).await;
     let (_, first) = f.call(&session, "palpo.accounts.list", json!({})).await;
     assert_eq!(first["requests"].as_array().unwrap().len(), 200);
+    // The first two pages contain only archived receipts.
+    assert_eq!(first["worker"]["activeRequests"], 200);
+    assert_eq!(first["worker"]["awaitingDecision"], 199);
+    assert_eq!(first["worker"]["pendingResults"], 0);
     assert_eq!(first["next"], format!("{:032x}", 199));
     let (_, second) = f
         .call(
@@ -646,6 +740,86 @@ async fn history_is_paginated_and_only_active_requests_count_against_capacity() 
         )
         .await;
     assert_eq!(second["requests"][0]["id"], format!("{:032x}", 200));
+    assert_eq!(second["worker"]["activeRequests"], 200);
+}
+
+#[tokio::test]
+async fn worker_progress_distinguishes_idle_history_outages_and_pending_results() {
+    let mut f = Fixture::prepared().await;
+    let session = f.session("admin-secret", vec!["palpo.accounts.list"]).await;
+    let (_, empty) = f.call(&session, "palpo.accounts.list", json!({})).await;
+    assert!(empty["worker"]["lastSuccessfulPassAtMs"].is_u64());
+    assert!(empty["worker"]["oldestActiveAgeMs"].is_null());
+    let row = f.pending("alice").await;
+    f.app
+        .store
+        .lock()
+        .await
+        .transaction(|s| {
+            let access = &mut s["accountAccess"];
+            access["lastCursorChangeAtMs"] = json!(1);
+            access["lastSuccessfulPassAtMs"] = json!(1);
+            access["requests"][row["id"].as_str().unwrap()]["createdAt"] = json!(1);
+            Ok(())
+        })
+        .unwrap();
+    accounts::tick(&f.app).await.unwrap();
+    let (_, idle) = f.call(&session, "palpo.accounts.list", json!({})).await;
+    let worker = &idle["worker"];
+    assert_eq!(worker["activeRequests"], 1);
+    assert_eq!(worker["awaitingDecision"], 1);
+    assert!(worker["oldestActiveAgeMs"].as_u64().unwrap() > 0);
+    assert_eq!(worker["lastCursorChangeAtMs"], 1);
+    assert!(worker["lastSuccessfulPassAtMs"].as_u64().unwrap() > 1);
+    assert!(worker.get("cursor").is_none());
+    f.server.lock().unwrap().state(
+        "m.room.member",
+        "@intruder:example.test",
+        json!({"membership":"join"}),
+    );
+    assert!(accounts::tick(&f.app).await.is_err());
+    f.restart().await;
+    let session = f.session("admin-secret", vec!["palpo.accounts.list"]).await;
+    let (_, failed) = f.call(&session, "palpo.accounts.list", json!({})).await;
+    assert_eq!(failed["ready"], false);
+    assert_eq!(
+        failed["worker"]["lastSuccessfulPassAtMs"],
+        worker["lastSuccessfulPassAtMs"]
+    );
+    assert_eq!(failed["worker"]["lastCursorChangeAtMs"], 1);
+    f.server.lock().unwrap().state(
+        "m.room.member",
+        "@intruder:example.test",
+        json!({"membership":"leave"}),
+    );
+    f.server
+        .lock()
+        .unwrap()
+        .event(f.decision(&row, "deny"), "@admin:example.test");
+    accounts::tick(&f.app).await.unwrap();
+    let (_, recovered) = f.call(&session, "palpo.accounts.list", json!({})).await;
+    assert_eq!(recovered["ready"], true);
+    assert_eq!(recovered["worker"]["activeRequests"], 0);
+    assert_eq!(recovered["worker"]["pendingResults"], 1);
+    assert!(recovered["worker"]["oldestActiveAgeMs"].is_null());
+    assert!(
+        recovered["worker"]["lastCursorChangeAtMs"]
+            .as_u64()
+            .unwrap()
+            > 1
+    );
+    accounts::tick(&f.app).await.unwrap();
+    let (_, drained) = f.call(&session, "palpo.accounts.list", json!({})).await;
+    assert_eq!(drained["worker"]["pendingResults"], 0);
+    let public: Value = TestClient::get("https://operations.test/api/account-access")
+        .add_header("host", "operations.test", true)
+        .send(&f.service)
+        .await
+        .take_json()
+        .await
+        .unwrap();
+    assert_eq!(public["ready"], true);
+    assert!(public.get("worker").is_none());
 }
 
 #[tokio::test]
