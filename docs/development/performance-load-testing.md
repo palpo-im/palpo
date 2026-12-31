@@ -94,6 +94,32 @@ complete HTTP query budget for 20- and 100-event pages. It exercises the
 single-sender case before other users join. The default budget is 50 queries
 per page. The retention feature has a separate allowance for expiry checks.
 
+## Message send WAL measurement
+
+Run [Message send WAL measurement](../../.github/workflows/message-wal.yml)
+from Actions for the revision under test. The workflow also runs on pull
+requests that change the probe source or this workflow. It uses an exclusive
+PostgreSQL 17 service and runs the default-feature
+`room::push_action::review_tests::message_send_wal_commits` test three times.
+Each round starts a fresh process and database, creates a two-user room,
+warms up with one send and measures 20 serial sends. The job summary includes
+the checked-out commit, Rust and PostgreSQL versions and each round's counts.
+
+For local measurements, use a dedicated idle PostgreSQL 15+ cluster. Install
+`pg_walinspect` in an empty database, set `PALPO_TEST_DATABASE_URL` to that
+database and use a role allowed to inspect WAL. Repeat with a new database
+for each round.
+
+```sh
+cargo test --locked -p palpo --lib -- --ignored --exact \
+  room::push_action::review_tests::message_send_wal_commits --test-threads=1 --nocapture
+```
+
+WAL spans the entire cluster. Other writers can inflate the count even if
+they use a different database. Compare all three rounds under matching
+conditions. Commit records do not measure SQL statement count, disk flushes
+or request latency. Use the HTTP probe above for latency comparisons.
+
 ## Timeline comparison against 3b826927a
 
 [Paired HTTP results](timeline-load-comparison.csv) include 128 requests per

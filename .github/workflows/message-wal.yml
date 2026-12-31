@@ -1,0 +1,75 @@
+name: Message send WAL measurement
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/message-wal.yml'
+      - 'crates/server/src/room/push_relations_visibility_review_tests.rs'
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # pg_walinspect observes the entire cluster. Keep this service exclusive
+    # to the probe and run each sample serially against a fresh database.
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: palpo_wal
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libclang-dev libpq-dev cmake postgresql-client
+      - name: Measure default-feature message sends
+        shell: bash
+        env:
+          PGHOST: 127.0.0.1
+          PGPORT: ${{ job.services.postgres.ports[5432] }}
+          PGUSER: postgres
+          PGPASSWORD: palpo_wal
+        run: |
+          set -euo pipefail
+          case_name=room::push_action::review_tests::message_send_wal_commits
+          probe=(cargo test --locked -p palpo --lib -- --ignored --exact "$case_name")
+          registered="$("${probe[@]}" --list)"
+          grep -Fx "$case_name: test" <<< "$registered"
+
+          version="$(psql -XAt -v ON_ERROR_STOP=1 -d postgres -c 'SHOW server_version')"
+          {
+            echo '## WAL commits for serial message sends'
+            echo "Commit $(git rev-parse HEAD), $(rustc --version), PostgreSQL $version"
+            echo
+            echo '| Round | Sends | WAL commits | Commits per send |'
+            echo '| --- | ---: | ---: | ---: |'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          for round in 1 2 3; do
+            db="palpo_wal_$round"
+            createdb "$db"
+            psql -X -v ON_ERROR_STOP=1 -d "$db" -c 'CREATE EXTENSION pg_walinspect'
+            export PALPO_TEST_DATABASE_URL="postgres://$PGUSER:$PGPASSWORD@$PGHOST:$PGPORT/$db"
+            log="$RUNNER_TEMP/wal-$round.log"
+            "${probe[@]}" --test-threads=1 --nocapture 2>&1 | tee "$log"
+            # libtest may prefix the first line of uncaptured output with the test name.
+            row="$(sed -nE 's@^(.* )?([0-9]+) sends in [^,]+, ([0-9]+) WAL commits [(]([0-9]+\.[0-9]+)/send[)].*$@\2 | \3 | \4@p' "$log")"
+            if [[ -z "$row" || "$row" == *$'\n'* ]]; then
+              echo '::error::Expected exactly one WAL measurement'
+              exit 1
+            fi
+            echo "| $round | $row |" >> "$GITHUB_STEP_SUMMARY"
+          done
