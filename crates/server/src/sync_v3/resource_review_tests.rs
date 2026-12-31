@@ -1094,6 +1094,17 @@ async fn receipt_publication_fence(user: &UserId, room: &RoomId, event: &str) {
             }
         }).await.expect("sync cursor must wait for receipt publication");
         assert!(!snapshot.is_finished());
+        // A receipt stall must not stop unrelated presence writers. A
+        // snapshot that retained its earlier shared lock would block this.
+        let writable = diesel::select(
+            diesel::dsl::sql::<diesel::sql_types::Bool>("pg_try_advisory_xact_lock(")
+                .bind::<BigInt, _>(data::stream_lock::PRESENCE_STREAM_LOCK)
+                .sql(")"),
+        )
+        .get_result::<bool>(&mut data::db())
+        .await
+        .unwrap();
+        assert!(writable, "blocked snapshot held the presence lock");
         release_tx.send(()).unwrap();
         assert_eq!(writer.await.unwrap().is_err(), rollback);
         let cursor = snapshot.await.unwrap();
