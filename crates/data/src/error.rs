@@ -149,6 +149,15 @@ impl Writer for DataError {
                 return;
             }
             Self::Diesel(e) => matrix_error_from_diesel(req.method(), &e),
+            Self::Pool(_) => {
+                // Acquisition failures are already logged at checkout. Clients
+                // can retry after failover or once a busy pool has capacity.
+                let mut error = MatrixError::unknown("Database temporarily unavailable");
+                error.status_code = Some(StatusCode::SERVICE_UNAVAILABLE);
+                res.add_header(salvo::http::header::RETRY_AFTER, "1", true)
+                    .ok();
+                error
+            }
             _ => MatrixError::unknown("unknown data error happened"),
         };
         matrix.write(req, depot, res).await;
@@ -181,6 +190,17 @@ mod tests {
     use salvo::http::Method;
 
     use super::*;
+
+    #[tokio::test]
+    async fn pool_wait_timeout_returns_retryable_service_unavailable() {
+        use deadpool::managed::{PoolError, TimeoutType};
+        let mut res = Response::new();
+        DataError::Pool(crate::PoolError::Get(PoolError::Timeout(TimeoutType::Wait)))
+            .write(&mut Request::new(), &mut Depot::new(), &mut res)
+            .await;
+        assert_eq!(res.status_code, Some(StatusCode::SERVICE_UNAVAILABLE));
+        assert_eq!(res.headers()[salvo::http::header::RETRY_AFTER], "1");
+    }
 
     #[test]
     fn only_missing_resources_are_classified_as_not_found() {
