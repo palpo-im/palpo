@@ -65,59 +65,6 @@ impl UserNotifySummary {
     }
 }
 
-#[cfg(test)]
-mod notification_summary_tests {
-    use super::*;
-
-    #[test]
-    fn gateway_badge_uses_notification_counts_in_every_scope() {
-        let summary = UserNotifySummary {
-            notification_count: 2,
-            unread_count: 20,
-            highlight_count: 0,
-            threads: BTreeMap::from([(
-                EventId::parse("$thread:badge.example").unwrap(),
-                ThreadPushSummary {
-                    notification_count: 3,
-                    unread_count: 30,
-                    highlight_count: 1,
-                },
-            )]),
-        };
-        assert_eq!(summary.all_notification_count(), 5);
-        assert_eq!(summary.all_unread_count(), 50);
-        assert_eq!(summary.all_highlight_count(), 1);
-    }
-
-    #[test]
-    fn find_state_entry_binary_range_matches_all_signed_seqnums_and_field_bounds() {
-        use crate::room::state::{CompressedEvent, CompressedState};
-
-        let mut full_state = CompressedState::new();
-        for field in [i64::MIN, -7, 0, 42, 43, 44, i64::MAX] {
-            full_state.insert(CompressedEvent::new(field, field.saturating_mul(3)));
-        }
-
-        for sn in [0, 1, 99, i64::MAX, -1, -99, i64::MIN] {
-            let mut state = full_state.clone();
-            state.remove(&CompressedEvent::new(43, 129));
-            let expected = CompressedEvent::new(43, sn);
-            state.insert(expected);
-            assert_eq!(super::find_state_entry(&state, 43), Some(expected));
-        }
-
-        assert_eq!(
-            super::find_state_entry(&full_state, i64::MIN),
-            Some(CompressedEvent::new(i64::MIN, i64::MIN))
-        );
-        assert_eq!(
-            super::find_state_entry(&full_state, i64::MAX),
-            Some(CompressedEvent::new(i64::MAX, i64::MAX))
-        );
-        assert_eq!(super::find_state_entry(&full_state, 999), None);
-    }
-}
-
 impl From<Vec<DbEventPushSummary>> for UserNotifySummary {
     fn from(summaries: Vec<DbEventPushSummary>) -> Self {
         let mut notification_count = 0;
@@ -831,4 +778,57 @@ pub async fn copy_push_rules_from_room_to_room(
 
     warn!(%user_id, %old_room_id, %new_room_id, "push rules kept changing; skipped room-rule copy");
     Ok(())
+}
+
+#[cfg(test)]
+mod notification_summary_tests {
+    use super::*;
+
+    #[test]
+    fn gateway_badge_uses_notification_counts_in_every_scope() {
+        let summary = UserNotifySummary {
+            notification_count: 2,
+            unread_count: 20,
+            highlight_count: 0,
+            threads: BTreeMap::from([(
+                EventId::parse("$thread:badge.example").unwrap(),
+                ThreadPushSummary {
+                    notification_count: 3,
+                    unread_count: 30,
+                    highlight_count: 1,
+                },
+            )]),
+        };
+        assert_eq!(summary.all_notification_count(), 5);
+        assert_eq!(summary.all_unread_count(), 50);
+        assert_eq!(summary.all_highlight_count(), 1);
+    }
+
+    #[test]
+    fn find_state_entry_binary_range_matches_all_signed_seqnums_and_field_bounds() {
+        use crate::room::state::{CompressedEvent, CompressedState};
+
+        let mut full_state = CompressedState::new();
+        for field in [i64::MIN, -7, 0, 42, 43, 44, i64::MAX] {
+            full_state.insert(CompressedEvent::new(field, field.saturating_mul(3)));
+        }
+
+        for sn in [0, 1, 99, i64::MAX, -1, -99, i64::MIN] {
+            let mut state = full_state.clone();
+            state.remove(&CompressedEvent::new(43, 129));
+            let expected = CompressedEvent::new(43, sn);
+            state.insert(expected);
+            assert_eq!(super::find_state_entry(&state, 43), Some(expected));
+        }
+
+        assert_eq!(
+            super::find_state_entry(&full_state, i64::MIN),
+            Some(CompressedEvent::new(i64::MIN, i64::MIN))
+        );
+        assert_eq!(
+            super::find_state_entry(&full_state, i64::MAX),
+            Some(CompressedEvent::new(i64::MAX, i64::MAX))
+        );
+        assert_eq!(super::find_state_entry(&full_state, 999), None);
+    }
 }
