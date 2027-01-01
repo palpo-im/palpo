@@ -74,7 +74,8 @@ jobs:
           components: rustfmt
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.100.0
+          # Rust 1.101 fixes false positives in Diesel derives (rust-lang/rust#164816).
+          toolchain: 1.101.0
           components: clippy
 
       - name: Install dependencies
