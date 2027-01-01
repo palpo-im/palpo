@@ -418,92 +418,6 @@ pub struct MutualRoomsUnstableResBody {
     pub next_batch: Option<String>,
 }
 
-#[cfg(test)]
-mod mutual_rooms_tests {
-    use serde_json::json;
-
-    use super::{
-        MutualRoomsReqArgs, MutualRoomsResBody, MutualRoomsV1ReqArgs, MutualRoomsV1ResBody,
-    };
-    use crate::{owned_room_id, owned_user_id};
-
-    #[test]
-    fn current_unstable_wire_format_uses_query_pagination_names() {
-        let request: super::MutualRoomsUnstableReqArgs = serde_json::from_value(json!({
-            "user_id": "@alice:example.org", "from": "next"
-        }))
-        .unwrap();
-        assert_eq!(request.from.as_deref(), Some("next"));
-        let mut response = super::MutualRoomsUnstableResBody {
-            joined: vec![owned_room_id!("!one:example.org")],
-            next_batch: Some("next".into()),
-        };
-        assert_eq!(
-            serde_json::to_value(&response).unwrap(),
-            json!({
-                "joined": ["!one:example.org"], "next_batch": "next"
-            })
-        );
-        response.next_batch = None;
-        assert_eq!(
-            serde_json::to_value(response).unwrap(),
-            json!({
-                "joined": ["!one:example.org"]
-            })
-        );
-    }
-
-    #[test]
-    fn stable_request_and_response_use_v1_19_field_names() {
-        let request: MutualRoomsV1ReqArgs = serde_json::from_value(json!({
-            "user_id": "@alice:example.org",
-            "from": "next"
-        }))
-        .unwrap();
-        assert_eq!(request.user_id, owned_user_id!("@alice:example.org"));
-        assert_eq!(request.from.as_deref(), Some("next"));
-
-        let response = MutualRoomsV1ResBody::with_token(
-            2,
-            vec![
-                owned_room_id!("!one:example.org"),
-                owned_room_id!("!two:example.org"),
-            ],
-            "next".to_owned(),
-        );
-        assert_eq!(
-            serde_json::to_value(response).unwrap(),
-            json!({
-                "count": 2,
-                "joined": ["!one:example.org", "!two:example.org"],
-                "next_batch": "next"
-            })
-        );
-    }
-
-    #[test]
-    fn unstable_request_and_response_keep_legacy_field_names() {
-        let request: MutualRoomsReqArgs = serde_json::from_value(json!({
-            "user_id": "@alice:example.org",
-            "batch_token": "legacy-next"
-        }))
-        .unwrap();
-        assert_eq!(request.user_id, owned_user_id!("@alice:example.org"));
-        assert_eq!(request.batch_token.as_deref(), Some("legacy-next"));
-
-        let response = MutualRoomsResBody::with_token(
-            vec![owned_room_id!("!one:example.org")],
-            "legacy-next".to_owned(),
-        );
-        assert_eq!(
-            serde_json::to_value(response).unwrap(),
-            json!({
-                "joined": ["!one:example.org"],
-                "next_batch_token": "legacy-next"
-            })
-        );
-    }
-}
 // /// `GET /_matrix/client/*/joined_rooms`
 // ///
 // /// Get a list of the user's current rooms.
@@ -794,5 +708,92 @@ impl RoomMember {
             display_name,
             avatar_url,
         }
+    }
+}
+
+#[cfg(test)]
+mod mutual_rooms_tests {
+    use serde_json::json;
+
+    use super::{
+        MutualRoomsReqArgs, MutualRoomsResBody, MutualRoomsV1ReqArgs, MutualRoomsV1ResBody,
+    };
+    use crate::{owned_room_id, owned_user_id};
+
+    #[test]
+    fn current_unstable_wire_format_uses_query_pagination_names() {
+        let request: super::MutualRoomsUnstableReqArgs = serde_json::from_value(json!({
+            "user_id": "@alice:example.org", "from": "next"
+        }))
+        .unwrap();
+        assert_eq!(request.from.as_deref(), Some("next"));
+        let mut response = super::MutualRoomsUnstableResBody {
+            joined: vec![owned_room_id!("!one:example.org")],
+            next_batch: Some("next".into()),
+        };
+        assert_eq!(
+            serde_json::to_value(&response).unwrap(),
+            json!({
+                "joined": ["!one:example.org"], "next_batch": "next"
+            })
+        );
+        response.next_batch = None;
+        assert_eq!(
+            serde_json::to_value(response).unwrap(),
+            json!({
+                "joined": ["!one:example.org"]
+            })
+        );
+    }
+
+    #[test]
+    fn stable_request_and_response_use_v1_19_field_names() {
+        let request: MutualRoomsV1ReqArgs = serde_json::from_value(json!({
+            "user_id": "@alice:example.org",
+            "from": "next"
+        }))
+        .unwrap();
+        assert_eq!(request.user_id, owned_user_id!("@alice:example.org"));
+        assert_eq!(request.from.as_deref(), Some("next"));
+
+        let response = MutualRoomsV1ResBody::with_token(
+            2,
+            vec![
+                owned_room_id!("!one:example.org"),
+                owned_room_id!("!two:example.org"),
+            ],
+            "next".to_owned(),
+        );
+        assert_eq!(
+            serde_json::to_value(response).unwrap(),
+            json!({
+                "count": 2,
+                "joined": ["!one:example.org", "!two:example.org"],
+                "next_batch": "next"
+            })
+        );
+    }
+
+    #[test]
+    fn unstable_request_and_response_keep_legacy_field_names() {
+        let request: MutualRoomsReqArgs = serde_json::from_value(json!({
+            "user_id": "@alice:example.org",
+            "batch_token": "legacy-next"
+        }))
+        .unwrap();
+        assert_eq!(request.user_id, owned_user_id!("@alice:example.org"));
+        assert_eq!(request.batch_token.as_deref(), Some("legacy-next"));
+
+        let response = MutualRoomsResBody::with_token(
+            vec![owned_room_id!("!one:example.org")],
+            "legacy-next".to_owned(),
+        );
+        assert_eq!(
+            serde_json::to_value(response).unwrap(),
+            json!({
+                "joined": ["!one:example.org"],
+                "next_batch_token": "legacy-next"
+            })
+        );
     }
 }

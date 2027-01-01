@@ -550,9 +550,9 @@ dependencies = [
 
 [[package]]
 name = "certon"
-version = "0.7.0"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dbb8164949d77321d4ba4f922684299c75aa11edd7ce4c1fc9306170252539b8"
+checksum = "0915338c6d7686dfccd9c4ca810c492cc227dfe69f0f8f4dee0327310450d90d"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -1710,7 +1710,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1725,7 +1725,7 @@ dependencies = [
  "miniz_oxide",
  "multiversion",
  "rayon-core",
- "smallvec",
+ "smallvec 1.16.6",
  "zune-inflate",
 ]
 
@@ -2067,7 +2067,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bfca8de6ceb4723d6793dd7af8e5afbcff4232e619b4314bb060ed80e36e477c"
 dependencies = [
  "arraydeque",
- "smallvec",
+ "smallvec 1.16.6",
 ]
 
 [[package]]
@@ -2240,7 +2240,7 @@ dependencies = [
  "parking_lot 0.12.5",
  "rand 0.10.5",
  "resolv-conf",
- "smallvec",
+ "smallvec 1.16.6",
  "system-configuration",
  "thiserror 2.0.24",
  "tokio",
@@ -2318,9 +2318,9 @@ dependencies = [
 
 [[package]]
 name = "http-body"
-version = "1.0.1"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1efedce1fb8e6913f23e0c92de8e62cd5b772a67e7b3946df930a62566c93184"
+checksum = "ca2a8f2913ee65f60facd6a5905613afaa448497a0230cc41ce022d93290bc2c"
 dependencies = [
  "bytes",
  "http",
@@ -2379,7 +2379,7 @@ dependencies = [
  "httpdate",
  "itoa",
  "pin-project-lite",
- "smallvec",
+ "smallvec 1.16.6",
  "tokio",
  "want",
 ]
@@ -2466,7 +2466,7 @@ dependencies = [
  "icu_normalizer_data",
  "icu_properties",
  "icu_provider",
- "smallvec",
+ "smallvec 1.16.6",
  "zerovec",
 ]
 
@@ -2524,7 +2524,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b0875f23caa03898994f6ddc501886a45c7d3d62d04d2d90788d47be1b1e4de"
 dependencies = [
  "idna_adapter",
- "smallvec",
+ "smallvec 1.16.6",
  "utf8_iter",
 ]
 
@@ -3167,9 +3167,9 @@ checksum = "d5848f5a9e8117cf94f2f90faac24a87ff81600ff8628c1e3deaab572e76bfa1"
 
 [[package]]
 name = "mime-infer"
-version = "6.0.0"
+version = "6.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b79aba187dabae621e49665b0ee20aaa5468883a650387d4af877eeab7e8925"
+checksum = "4f78e7cd5cdfcadc0a155aff83f1809afeaeb9f72ab20a9febedc72fe619b0b5"
 dependencies = [
  "mime",
  "unicase",
@@ -3224,7 +3224,7 @@ dependencies = [
  "equivalent",
  "parking_lot 0.12.5",
  "portable-atomic",
- "smallvec",
+ "smallvec 1.16.6",
  "tagptr",
  "uuid",
 ]
@@ -3272,9 +3272,9 @@ dependencies = [
 
 [[package]]
 name = "multra"
-version = "3.0.0"
+version = "3.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb1793b0e1c68ae9f2ba90f6de07b0a702d45dd971d73534f8ef2e4e0ba80352"
+checksum = "c836b7f29a5bba3051343c38bf00bc2ba1b53a576a9130c62738b611c2e30b07"
 dependencies = [
  "bytes",
  "encoding_rs",
@@ -3890,7 +3890,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "redox_syscall 0.5.18",
- "smallvec",
+ "smallvec 1.16.6",
  "windows-link 0.2.1",
 ]
 
@@ -3902,7 +3902,7 @@ checksum = "9cfff060068cc18aa7815010fcaf80c68c7fb9e85fc7f5c0f9bf142c21d19826"
 dependencies = [
  "libc",
  "redox_syscall 0.9.5",
- "smallvec",
+ "smallvec 1.16.6",
  "windows-link 0.2.1",
 ]
 
@@ -4241,7 +4241,7 @@ dependencies = [
  "either",
  "ipnet",
  "num-traits",
- "smallvec",
+ "smallvec 1.16.6",
 ]
 
 [[package]]
@@ -4422,7 +4422,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4940,7 +4940,7 @@ dependencies = [
  "fallible-streaming-iterator",
  "hashlink",
  "libsqlite3-sys",
- "smallvec",
+ "smallvec 1.16.6",
 ]
 
 [[package]]
@@ -5033,7 +5033,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5091,7 +5091,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5141,9 +5141,9 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "salvo"
-version = "2.0.0-rc.3"
+version = "2.0.0-rc.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d0f9e6886ed35ba8ba553cb0976940f300a0f9167819be50b1dfdfe5e463f90c"
+checksum = "93fe5867723799c653197bbf4af1e448db291deffbc80a4979e2e8b826ef364b"
 dependencies = [
  "salvo-acme",
  "salvo-compression",
@@ -5159,9 +5159,9 @@ dependencies = [
 
 [[package]]
 name = "salvo-acme"
-version = "2.0.0-rc.3"
+version = "2.0.0-rc.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3c3a23f4112c34f0f7ad50388e64eb1ae89e424c85da875e02dc1dfca99017e"
+checksum = "63cb7f404289ad6c4a0779fa4c5a2c7075cc906feece1397d8e9da48a29a1fcb"
 dependencies = [
  "certon",
  "jiff",
@@ -5176,9 +5176,9 @@ dependencies = [
 
 [[package]]
 name = "salvo-compression"
-version = "2.0.0-rc.3"
+version = "2.0.0-rc.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47e8d998f5bafeac2bbbc4d7e2e1acfd1920a895bddda53db025b6851d3e036d"
+checksum = "69389f45659d25b2cb8ead5ab5cbf0e8428c0002ddc8f597655e83134be8957d"
 dependencies = [
  "brotli",
  "bytes",
@@ -5186,7 +5186,7 @@ dependencies = [
  "futures-util",
  "indexmap",
  "salvo_core",
- "smallvec",
+ "smallvec 2.0.0",
  "tokio",
  "tokio-util",
  "tracing",
@@ -5195,9 +5195,9 @@ dependencies = [
 
 [[package]]
 name = "salvo-cors"
-version = "2.0.0-rc.3"
+version = "2.0.0-rc.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "668d042d3f8ccb8a20fae73290cbe2adab7efb1521ac84ee547439024f8a5ca0"
+checksum = "2cdae45a831f679f47a51b157a374fc5aec5ced907812c91b2ff7bf350caf6aa"
 dependencies = [
  "bytes",
  "salvo_core",
@@ -5206,9 +5206,9 @@ dependencies = [
 
 [[package]]
 name = "salvo-jwt-auth"
-version = "2.0.0-rc.3"
+version = "2.0.0-rc.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eacab43888230d0f091db0bb8755d6c4bd8e9ef314c470790cc52f565e57f87a"
+checksum = "d0cede9cf680746028e56a8641acdb692d5b7169b3e2c1c908be57eae6293a6d"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -5227,14 +5227,11 @@ dependencies = [
 
 [[package]]
 name = "salvo-oapi"
-version = "2.0.0-rc.3"
+version = "2.0.0-rc.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c613a206ee64c3c6dfe1bc8e4cf2944292ba032a85c93bd88e6423d94b67804"
+checksum = "97aadd2586cd75253d3f3937e984949ebb92d6c8e6c610a165c96ca77bf8f499"
 dependencies = [
- "base64 0.23.1",
  "bytes",
- "futures-util",
- "http",
  "indexmap",
  "mime-infer",
  "regex",
@@ -5243,16 +5240,14 @@ dependencies = [
  "salvo_core",
  "serde",
  "serde_json",
- "thiserror 2.0.24",
- "tokio",
  "tracing",
 ]
 
 [[package]]
 name = "salvo-oapi-macros"
-version = "2.0.0-rc.3"
+version = "2.0.0-rc.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d1a0383125739016f124bdf4c354bc179fba1d9f69fc661ec77a478138d0295d"
+checksum = "210da1dfd6be950fbe72096f6fe88f10eaf45508b4f12566718f78489752804f"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5262,9 +5257,9 @@ dependencies = [
 
 [[package]]
 name = "salvo-otel"
-version = "2.0.0-rc.3"
+version = "2.0.0-rc.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "efc43cbff8072ec322b4c3f857b5e39b2310d281bafa698c7a27a04a7d30c0af"
+checksum = "27aa579c8c16e6bd6c288e9597cd7999c2ce3fdf776bd49fd507d269e7ffb653"
 dependencies = [
  "opentelemetry",
  "opentelemetry-http",
@@ -5276,9 +5271,9 @@ dependencies = [
 
 [[package]]
 name = "salvo-proxy"
-version = "2.0.0-rc.3"
+version = "2.0.0-rc.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cbfd345781074a7ab802c92250a1b674a83a989c0aaa4f618c72f37f312b44c6"
+checksum = "b8fd542bff0221e5cd673b4b2b368dd101e0faee4c777ac057b137161cb88726"
 dependencies = [
  "fastrand",
  "futures-util",
@@ -5290,26 +5285,28 @@ dependencies = [
  "rustls",
  "salvo_core",
  "tokio",
+ "tower",
  "tracing",
 ]
 
 [[package]]
 name = "salvo-serde-util"
-version = "2.0.0-rc.3"
+version = "2.0.0-rc.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "263b9cc2d2f1faff7c9dafe11ecaa27abcb6f3f17e428ba97585bfadfc0ceaa1"
+checksum = "bfd337b1f1791eaf0cb97cb06e091850bc0edf5540143b3f68919e8e50f19af4"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+ "toml_edit 0.25.11+spec-1.1.0",
 ]
 
 [[package]]
 name = "salvo-serve-static"
-version = "2.0.0-rc.3"
+version = "2.0.0-rc.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2078c73ebac83003f40b8528831d40b8ff633bf8493c5adff69e12f80ede4b76"
+checksum = "d06acadc7ee700ef6ae9df53eddf9f59966e4ad03afa9d44a7bf9395e0a476ab"
 dependencies = [
  "jiff",
  "mime",
@@ -5325,9 +5322,9 @@ dependencies = [
 
 [[package]]
 name = "salvo_core"
-version = "2.0.0-rc.3"
+version = "2.0.0-rc.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "387428f0d2da5ca6cded69eacdff3765f0a86fcffc22f9d7cfe42cd97c15c001"
+checksum = "296dd2f2ea052a76a3c90cb34a76f38f982076e1684fe44fae32915bc9c27fd0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -5365,7 +5362,7 @@ dependencies = [
  "serde-xml-rs",
  "serde_json",
  "serde_urlencoded",
- "smallvec",
+ "smallvec 2.0.0",
  "sync_wrapper",
  "tempfile",
  "thiserror 2.0.24",
@@ -5379,9 +5376,9 @@ dependencies = [
 
 [[package]]
 name = "salvo_extra"
-version = "2.0.0-rc.3"
+version = "2.0.0-rc.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "340d2d61869d0199f608cd66c550c05ab5d70db5e1fc5d70d93c004a20b8f76a"
+checksum = "78db89da4a510ccea98d6865e4073e4157fbaf1af23219b859fb7f85bf4c329b"
 dependencies = [
  "futures-util",
  "pin-project",
@@ -5394,9 +5391,9 @@ dependencies = [
 
 [[package]]
 name = "salvo_macros"
-version = "2.0.0-rc.3"
+version = "2.0.0-rc.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8fcd30966a7858555ab18ddbc7e37cd0707f4abebce20c54f18347e25880b73b"
+checksum = "6d2ee73fb3ca1e9072df5e8bd109efebff237b8084ab108ebac53843ddc30476"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5516,14 +5513,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5587fbafefea75483aab6909a20bb990d235b20b98e9d021e41c761cc9b38d02"
 dependencies = [
  "annotate-snippets",
- "base64 0.22.1",
+ "base64 0.23.1",
  "encoding_rs_io",
  "figment",
  "granit-parser",
  "nohash-hasher",
  "num-traits",
  "serde_core",
- "smallvec",
+ "smallvec 1.16.6",
  "zmij",
 ]
 
@@ -5807,6 +5804,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
+name = "smallvec"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "67e30a71d94fb456138fe66a47afec4a944113e0ae911e6f58237c089ed39915"
+
+[[package]]
 name = "socket2"
 version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6023,10 +6026,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.4",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6505,7 +6508,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sharded-slab",
- "smallvec",
+ "smallvec 1.16.6",
  "thread_local",
  "tracing",
  "tracing-core",
@@ -6970,7 +6973,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

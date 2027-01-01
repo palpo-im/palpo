@@ -563,8 +563,7 @@ pub async fn force_device_list_updates() -> JsonResult<ForceDeviceListUpdatesRes
             let devices = crate::data::user::all_device_ids(user_id).await?;
             devices_seen = devices_seen.saturating_add(devices.len());
 
-            // `as_slice()` avoids resolving to diesel's `RunQueryDsl::first`.
-            if let Some(device_id) = devices.as_slice().first() {
+            if let [device_id, ..] = devices.as_slice() {
                 crate::user::mark_device_key_update(user_id, device_id).await
             } else {
                 crate::user::mark_signing_key_update(user_id).await

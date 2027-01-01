@@ -101,6 +101,42 @@ impl IdDst {
     }
 }
 
+/// The parsed attributes of the [`IdDst`].
+#[derive(Default)]
+struct IdDstAttrs {
+    /// The path to the function to use to validate the identifier.
+    validate: Option<syn::Path>,
+}
+
+impl IdDstAttrs {
+    /// Set the path to the function to use to validate the identifier.
+    ///
+    /// Returns an error if it is already set.
+    fn set_validate(&mut self, validate: syn::Path, attr: &syn::Attribute) -> syn::Result<()> {
+        if self.validate.is_some() {
+            return Err(syn::Error::new_spanned(
+                attr,
+                "cannot have multiple values for `validate` attribute",
+            ));
+        }
+
+        self.validate = Some(validate);
+        Ok(())
+    }
+
+    /// Try to parse the given meta item and merge it into this `IdDstAttrs`.
+    ///
+    /// Returns an error if an unknown `palpo_id` attribute is encountered, or if an attribute
+    /// that accepts a single value appears several times.
+    fn try_merge(&mut self, meta: ParseNestedMeta<'_>, attr: &syn::Attribute) -> syn::Result<()> {
+        if meta.path.is_ident("validate") {
+            return self.set_validate(meta.value()?.parse()?, attr);
+        }
+
+        Err(meta.error("unsupported `palpo_id` attribute"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::IdDst;
@@ -144,41 +180,5 @@ mod tests {
                 "{input}"
             );
         }
-    }
-}
-
-/// The parsed attributes of the [`IdDst`].
-#[derive(Default)]
-struct IdDstAttrs {
-    /// The path to the function to use to validate the identifier.
-    validate: Option<syn::Path>,
-}
-
-impl IdDstAttrs {
-    /// Set the path to the function to use to validate the identifier.
-    ///
-    /// Returns an error if it is already set.
-    fn set_validate(&mut self, validate: syn::Path, attr: &syn::Attribute) -> syn::Result<()> {
-        if self.validate.is_some() {
-            return Err(syn::Error::new_spanned(
-                attr,
-                "cannot have multiple values for `validate` attribute",
-            ));
-        }
-
-        self.validate = Some(validate);
-        Ok(())
-    }
-
-    /// Try to parse the given meta item and merge it into this `IdDstAttrs`.
-    ///
-    /// Returns an error if an unknown `palpo_id` attribute is encountered, or if an attribute
-    /// that accepts a single value appears several times.
-    fn try_merge(&mut self, meta: ParseNestedMeta<'_>, attr: &syn::Attribute) -> syn::Result<()> {
-        if meta.path.is_ident("validate") {
-            return self.set_validate(meta.value()?.parse()?, attr);
-        }
-
-        Err(meta.error("unsupported `palpo_id` attribute"))
     }
 }

@@ -6,6 +6,11 @@ designated as latest. Before the first stable release or to track main, set
 For production, pin the manifest digest from the release notes. See the
 [image guide](container-images.md) · [中文](container-images.zh-CN.md).
 
+## Building with Salvo 2.0.0-rc.5
+
+Source builds now require Rust 1.100 or newer. If you use rustup, run
+`rustup update stable` before building Palpo.
+
 ## Media publication and deletion (2026-12-26)
 
 **Drain all old media writers before starting writers that use

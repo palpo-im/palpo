@@ -1151,7 +1151,7 @@ mod tests {
                     .load::<(f32, OwnedEventId, i64, i64)>(&mut conn)
                     .await
                     .unwrap();
-                let Some((rank, id, sn, ts)) = page.as_slice().first() else {
+                let [(rank, id, sn, ts), ..] = page.as_slice() else {
                     break;
                 };
                 ids.push(id.to_string());

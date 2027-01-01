@@ -78,7 +78,7 @@ pub async fn reserve(candidate: &EmailSession) -> DataResult<Option<String>> {
             }
             return Err(invalid());
         }
-        if recent.len() >= 6 || recent.as_slice().first().is_some_and(|s| candidate.created_at - s.created_at < RESEND_MS) {
+        if recent.len() >= 6 || matches!(recent.as_slice(), [s, ..] if candidate.created_at - s.created_at < RESEND_MS) {
             return Err(MatrixError::limit_exceeded("Please wait before requesting another email code.", None).into());
         }
         if recent.iter().any(|s| s.client_secret_hash == candidate.client_secret_hash && s.send_attempt >= candidate.send_attempt) {

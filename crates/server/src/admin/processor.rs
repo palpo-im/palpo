@@ -30,7 +30,6 @@ pub(super) fn complete(line: &str) -> String {
     complete_command(AdminCommand::command(), line)
 }
 
-#[must_use]
 pub(super) fn dispatch(command: CommandInput) -> ProcessorFuture {
     Box::pin(handle_command(command))
 }
