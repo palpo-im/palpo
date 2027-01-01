@@ -444,42 +444,6 @@ impl IdentityServerInfo {
     }
 }
 
-#[cfg(test)]
-mod discovery_tests {
-    use serde_json::json;
-
-    use super::{DiscoveryInfo, HomeServerInfo, IdentityServerInfo};
-
-    #[test]
-    fn login_discovery_omits_absent_identity_server() {
-        let discovery =
-            DiscoveryInfo::new(HomeServerInfo::new("https://matrix.example.org".into()));
-        let expected = json!({ "m.homeserver": { "base_url": "https://matrix.example.org" } });
-        assert_eq!(serde_json::to_value(&discovery).unwrap(), expected);
-        let parsed: DiscoveryInfo = serde_json::from_value(expected).unwrap();
-        assert!(parsed.identity_server.is_none());
-    }
-
-    #[test]
-    fn login_discovery_preserves_configured_identity_server() {
-        let mut discovery =
-            DiscoveryInfo::new(HomeServerInfo::new("https://matrix.example.org".into()));
-        discovery.identity_server = Some(IdentityServerInfo::new(
-            "https://identity.example.org".into(),
-        ));
-        let expected = json!({
-            "m.homeserver": { "base_url": "https://matrix.example.org" },
-            "m.identity_server": { "base_url": "https://identity.example.org" }
-        });
-        assert_eq!(serde_json::to_value(&discovery).unwrap(), expected);
-        let parsed: DiscoveryInfo = serde_json::from_value(expected).unwrap();
-        assert_eq!(
-            parsed.identity_server.unwrap().base_url,
-            "https://identity.example.org"
-        );
-    }
-}
-
 // /// `GET /_matrix/client/*/login`
 // ///
 // /// Gets the homeserver's supported login types to authenticate users. Clients
@@ -1002,3 +966,39 @@ impl TokenResBody {
 //         assert_eq!(token, "1234567890abcdef");
 //     }
 // }
+
+#[cfg(test)]
+mod discovery_tests {
+    use serde_json::json;
+
+    use super::{DiscoveryInfo, HomeServerInfo, IdentityServerInfo};
+
+    #[test]
+    fn login_discovery_omits_absent_identity_server() {
+        let discovery =
+            DiscoveryInfo::new(HomeServerInfo::new("https://matrix.example.org".into()));
+        let expected = json!({ "m.homeserver": { "base_url": "https://matrix.example.org" } });
+        assert_eq!(serde_json::to_value(&discovery).unwrap(), expected);
+        let parsed: DiscoveryInfo = serde_json::from_value(expected).unwrap();
+        assert!(parsed.identity_server.is_none());
+    }
+
+    #[test]
+    fn login_discovery_preserves_configured_identity_server() {
+        let mut discovery =
+            DiscoveryInfo::new(HomeServerInfo::new("https://matrix.example.org".into()));
+        discovery.identity_server = Some(IdentityServerInfo::new(
+            "https://identity.example.org".into(),
+        ));
+        let expected = json!({
+            "m.homeserver": { "base_url": "https://matrix.example.org" },
+            "m.identity_server": { "base_url": "https://identity.example.org" }
+        });
+        assert_eq!(serde_json::to_value(&discovery).unwrap(), expected);
+        let parsed: DiscoveryInfo = serde_json::from_value(expected).unwrap();
+        assert_eq!(
+            parsed.identity_server.unwrap().base_url,
+            "https://identity.example.org"
+        );
+    }
+}
