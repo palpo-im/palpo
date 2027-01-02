@@ -17,8 +17,8 @@ use lru_cache::LruCache;
 pub use outlier::*;
 
 use crate::core::identifiers::*;
-use crate::core::room_version_rules::RoomIdFormatVersion;
-use crate::core::serde::{CanonicalJsonObject, RawJsonValue};
+use crate::core::room_version_rules::{EventIdFormatVersion, RoomIdFormatVersion};
+use crate::core::serde::{CanonicalJsonObject, CanonicalJsonValue, RawJsonValue};
 use crate::core::{Direction, Seqnum, UnixMillis, signatures};
 use crate::data::room::DbEvent;
 use crate::data::schema::*;
@@ -45,6 +45,13 @@ pub fn gen_event_id(
     room_version_id: &RoomVersionId,
 ) -> AppResult<OwnedEventId> {
     let version_rules = crate::room::get_version_rules(room_version_id)?;
+    if version_rules.event_id_format == EventIdFormatVersion::V1
+        && let Some(wire_id) = value.get("event_id").and_then(CanonicalJsonValue::as_str)
+    {
+        return wire_id
+            .try_into()
+            .map_err(|_| MatrixError::bad_json("v1/v2 PDU has invalid event_id").into());
+    }
     let reference_hash = signatures::reference_hash(value, &version_rules)?;
     let event_id: OwnedEventId = format!("${reference_hash}").try_into()?;
     Ok(event_id)
@@ -390,6 +397,31 @@ pub async fn ensure_frame_id_by_sn(event_sn: Seqnum, frame_id: i64) -> AppResult
 
 pub type PdusIterItem<'a> = (&'a Seqnum, &'a SnPduEvent);
 
+/// Validate that `value` carries a `room_id` matching `room_id`, except for
+/// `m.room.create` in room versions (v12+) whose room ID is derived from the
+/// create event hash (where `room_id` must be omitted and is checked by
+/// [`check_create_event_for_room`]).
+pub fn validate_pdu_room_id_field(
+    room_id: &RoomId,
+    room_version: &RoomVersionId,
+    value: &CanonicalJsonObject,
+) -> AppResult<()> {
+    let is_create = value.get("type").and_then(CanonicalJsonValue::as_str) == Some("m.room.create");
+    let version_rules = crate::room::get_version_rules(room_version)?;
+    if is_create && version_rules.room_id_format == RoomIdFormatVersion::V2 {
+        return Ok(());
+    }
+    let parsed_room_id = value
+        .get("room_id")
+        .and_then(CanonicalJsonValue::as_str)
+        .and_then(|id| RoomId::parse(id).ok())
+        .ok_or_else(|| MatrixError::bad_json("missing or invalid room_id in pdu"))?;
+    if parsed_room_id != room_id {
+        return Err(MatrixError::invalid_param("mismatched room_id in fetched pdu").into());
+    }
+    Ok(())
+}
+
 pub fn parse_fetched_pdu(
     room_id: &RoomId,
     room_version: &RoomVersionId,
@@ -399,14 +431,7 @@ pub fn parse_fetched_pdu(
         warn!("error parsing fetched event {:?}: {:?}", raw_value, e);
         MatrixError::bad_json("invalid pdu in server response")
     })?;
-    let parsed_room_id = value
-        .get("room_id")
-        .and_then(|id| RoomId::parse(id.as_str()?).ok());
-    if let Some(parsed_room_id) = parsed_room_id
-        && parsed_room_id != room_id
-    {
-        return Err(MatrixError::invalid_param("mismatched room_id in fetched pdu").into());
-    }
+    validate_pdu_room_id_field(room_id, room_version, &value)?;
 
     let event_id = match crate::event::gen_event_id(&value, room_version) {
         Ok(t) => t,
@@ -608,8 +633,12 @@ mod tests {
         check_create_event_for_room(&room_id, &RoomVersionId::V11, &event_id, &create).unwrap();
 
         let mut member = create.clone();
+        member.remove("room_id");
         member.insert("type".to_owned(), "m.room.member".into());
         member.insert("state_key".to_owned(), "@alice:example.org".into());
+        assert!(validate_pdu_room_id_field(&room_id, &RoomVersionId::V12, &member).is_err());
+        member.insert("room_id".to_owned(), room_id.as_str().into());
+        validate_pdu_room_id_field(&room_id, &RoomVersionId::V12, &member).unwrap();
         let event_id = gen_event_id(&member, &RoomVersionId::V12).unwrap();
         check_create_event_for_room(&room_id, &RoomVersionId::V12, &event_id, &member).unwrap();
     }

@@ -402,13 +402,7 @@ pub async fn join_room(
         let (event_id, mut event_value) =
             super::validate_and_add_event_id(auth_pdu, &room_version, &pub_key_map).await?;
         maybe_strip_event_id(&mut event_value, &room_version);
-        if let Some(parsed_room_id) = event_value
-            .get("room_id")
-            .and_then(|id| RoomId::parse(id.as_str()?).ok())
-            && parsed_room_id != room_id
-        {
-            return Err(MatrixError::invalid_param("mismatched room_id in fetched pdu").into());
-        }
+        crate::event::validate_pdu_room_id_field(room_id, &room_version, &event_value)?;
         crate::event::check_create_event_for_room(room_id, &room_version, &event_id, &event_value)?;
         parsed_pdus.entry(event_id).or_insert(event_value);
     }
@@ -416,13 +410,7 @@ pub async fn join_room(
         let (event_id, mut event_value) =
             super::validate_and_add_event_id(state_pdu, &room_version, &pub_key_map).await?;
         maybe_strip_event_id(&mut event_value, &room_version);
-        if let Some(parsed_room_id) = event_value
-            .get("room_id")
-            .and_then(|id| RoomId::parse(id.as_str()?).ok())
-            && parsed_room_id != room_id
-        {
-            return Err(MatrixError::invalid_param("mismatched room_id in fetched pdu").into());
-        }
+        crate::event::validate_pdu_room_id_field(room_id, &room_version, &event_value)?;
         crate::event::check_create_event_for_room(room_id, &room_version, &event_id, &event_value)?;
         state_event_ids.push(event_id.clone());
         parsed_pdus.entry(event_id).or_insert(event_value);
