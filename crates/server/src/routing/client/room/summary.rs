@@ -1,4 +1,6 @@
-use futures_util::stream::{FuturesUnordered, StreamExt};
+use std::collections::HashSet;
+
+use futures_util::StreamExt;
 use salvo::prelude::*;
 
 use crate::core::client::room::{RoomSummaryResBody, SummaryMsc3266ReqArgs, SummaryMsc3266ResBody};
@@ -159,48 +161,28 @@ async fn remote_room_summary_hierarchy(
         .into());
     }
 
-    let mut requests: FuturesUnordered<_> = FuturesUnordered::new();
-    for server in servers {
-        let Ok(request) = hierarchy_request(
-            &server.origin().await,
-            HierarchyReqArgs {
-                room_id: room_id.to_owned(),
-                suggested_only: false,
-            },
-        ) else {
-            continue;
-        };
-        requests.push(sending::send_federation_request(
-            server,
-            request.into_inner(),
-            None,
-        ));
-    }
+    const MAX_REMOTE_SUMMARY_SERVERS: usize = 5;
+    const REMOTE_SUMMARY_CONCURRENCY: usize = 3;
 
-    while let Some(Ok(response)) = requests.next().await {
-        trace!("{response:?}");
-        let Ok(res_body) = response.json::<HierarchyResBody>().await else {
-            continue;
-        };
-        if res_body.room.room_id != room_id {
-            tracing::warn!(
-                "Room ID {} returned does not belong to the requested room ID {}",
-                res_body.room.room_id,
-                room_id
-            );
-            continue;
-        }
-
+    let candidate_servers =
+        select_remote_summary_servers(servers, conf, MAX_REMOTE_SUMMARY_SERVERS);
+    if let Some(room_summary) = first_valid_bounded(
+        candidate_servers,
+        REMOTE_SUMMARY_CONCURRENCY,
+        |server| async move { fetch_remote_room_summary(room_id, &server).await },
+    )
+    .await
+    {
         return require_user_can_see_summary(
             room_id,
-            &res_body.room.join_rule,
-            res_body.room.guest_can_join,
-            res_body.room.world_readable,
-            res_body.room.allowed_room_ids.iter().map(|r| &**r),
+            &room_summary.join_rule,
+            room_summary.guest_can_join,
+            room_summary.world_readable,
+            room_summary.allowed_room_ids.iter().map(|r| &**r),
             sender_id,
         )
         .await
-        .map(|()| res_body.room);
+        .map(|()| room_summary);
     }
 
     Err(MatrixError::not_found(
@@ -210,10 +192,81 @@ async fn remote_room_summary_hierarchy(
     .into())
 }
 
+fn select_remote_summary_servers(
+    servers: &[OwnedServerName],
+    conf: &config::ServerConfig,
+    limit: usize,
+) -> Vec<OwnedServerName> {
+    let mut seen = HashSet::new();
+    let mut selected = Vec::new();
+    for server in servers {
+        if selected.len() >= limit {
+            break;
+        }
+        if server == &conf.server_name
+            || !conf.federation.is_server_allowed(server)
+            || conf.forbidden_remote_server_names.is_match(server.host())
+            || !seen.insert(server.clone())
+        {
+            continue;
+        }
+        selected.push(server.clone());
+    }
+    selected
+}
+
+async fn first_valid_bounded<I, Item, T, Fut, F>(items: I, concurrency: usize, f: F) -> Option<T>
+where
+    I: IntoIterator<Item = Item>,
+    F: FnMut(Item) -> Fut,
+    Fut: std::future::Future<Output = Option<T>>,
+{
+    let mut stream = futures_util::stream::iter(items)
+        .map(f)
+        .buffer_unordered(concurrency.max(1));
+    while let Some(item) = stream.next().await {
+        if item.is_some() {
+            return item;
+        }
+    }
+    None
+}
+
+async fn fetch_remote_room_summary(
+    room_id: &RoomId,
+    server: &ServerName,
+) -> Option<SpaceHierarchyParentSummary> {
+    let request = hierarchy_request(
+        &server.origin().await,
+        HierarchyReqArgs {
+            room_id: room_id.to_owned(),
+            suggested_only: false,
+        },
+    )
+    .ok()?;
+    let response = sending::send_federation_request(server, request.into_inner(), Some(15))
+        .await
+        .ok()?;
+    trace!("{response:?}");
+    let bytes = crate::utils::read_response_limited(response, 256 * 1024)
+        .await
+        .ok()?;
+    let res_body = serde_json::from_slice::<HierarchyResBody>(&bytes).ok()?;
+    if res_body.room.room_id != room_id {
+        tracing::warn!(
+            "Room ID {} returned does not belong to the requested room ID {}",
+            res_body.room.room_id,
+            room_id
+        );
+        return None;
+    }
+    Some(res_body.room)
+}
+
 async fn require_user_can_see_summary<'a, I>(
     room_id: &RoomId,
     join_rule: &SpaceRoomJoinRule,
-    guest_can_join: bool,
+    _guest_can_join: bool,
     world_readable: bool,
     allowed_room_ids: I,
     sender_id: Option<&UserId>,
@@ -228,7 +281,6 @@ where
     match sender_id {
         Some(sender_id) => {
             let user_can_see_events = state::user_can_see_events(sender_id, room_id).await?;
-            let is_guest = data::user::is_guest(sender_id).await.unwrap_or(false);
             let mut user_in_allowed_restricted_room = false;
             for room in allowed_room_ids {
                 if room::user::is_joined(sender_id, room)
@@ -241,7 +293,7 @@ where
             }
 
             if user_can_see_events
-                || (is_guest && guest_can_join)
+                || world_readable
                 || is_public_room
                 || user_in_allowed_restricted_room
             {
@@ -268,5 +320,52 @@ where
             )
             .into())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn bounded_remote_summary_returns_fast_peer_without_exceeding_concurrency() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+
+        let result = first_valid_bounded(0..5usize, 3, |idx| {
+            let active = Arc::clone(&active);
+            let max_seen = Arc::clone(&max_seen);
+            async move {
+                let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_seen.fetch_max(current, Ordering::SeqCst);
+                let out = match idx {
+                    0 => {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        Some("slow")
+                    }
+                    1 => None,
+                    2 => {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        Some("fast")
+                    }
+                    _ => {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        None
+                    }
+                };
+                active.fetch_sub(1, Ordering::SeqCst);
+                out
+            }
+        });
+
+        let winner = tokio::time::timeout(Duration::from_millis(500), result)
+            .await
+            .expect("fast peer should resolve without waiting on slow peer");
+        assert_eq!(winner, Some("fast"));
+        assert!(max_seen.load(Ordering::SeqCst) <= 3);
     }
 }

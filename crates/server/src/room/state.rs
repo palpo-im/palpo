@@ -1383,6 +1383,9 @@ pub async fn server_can_see_user(origin: &ServerName, user_id: &UserId) -> AppRe
 }
 #[tracing::instrument(skip(sender_id, user_id))]
 pub async fn user_can_see_user(sender_id: &UserId, user_id: &UserId) -> AppResult<bool> {
+    if sender_id == user_id {
+        return Ok(true);
+    }
     super::user::shared_rooms(vec![sender_id.to_owned(), user_id.to_owned()])
         .await
         .map(|rooms| !rooms.is_empty())

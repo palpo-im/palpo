@@ -60,19 +60,7 @@ pub(super) async fn get_members(
     let membership = args.membership.as_ref();
     let not_membership = args.not_membership.as_ref();
 
-    let mut until_sn = if !state::user_can_see_events(sender_id, &args.room_id).await? {
-        if let Ok(leave_sn) = crate::room::user::leave_sn(sender_id, &args.room_id).await {
-            Some(leave_sn)
-        } else {
-            return Err(MatrixError::forbidden(
-                "you don't have permission to view this room",
-                None,
-            )
-            .into());
-        }
-    } else {
-        None
-    };
+    let mut until_sn = super::state::visible_state_until_sn(sender_id, &args.room_id).await?;
 
     let frame_id = if let Some(at_tk) = &args.at {
         if let Ok(at_tk) = at_tk.parse::<BatchToken>() {
@@ -119,14 +107,12 @@ pub(super) async fn get_members(
                     return Err(MatrixError::bad_state("invalid at pagination token").into());
                 }
                 BatchToken::Live { .. } | BatchToken::Historic { .. } => {
-                    if let Some(usn) = until_sn {
-                        until_sn = Some(usn.min(at_tk.event_sn()));
-                    } else {
-                        until_sn = Some(at_tk.event_sn());
-                    }
+                    let effective_sn =
+                        until_sn.map_or(at_tk.event_sn(), |usn| usn.min(at_tk.event_sn()));
+                    until_sn = Some(effective_sn);
                     event_points::table
                         .filter(event_points::room_id.eq(&args.room_id))
-                        .filter(event_points::event_sn.le(at_tk.event_sn()))
+                        .filter(event_points::event_sn.le(effective_sn))
                         .filter(event_points::frame_id.is_not_null())
                         .order(event_points::frame_id.desc())
                         .select(event_points::frame_id)
