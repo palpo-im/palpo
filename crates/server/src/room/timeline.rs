@@ -1404,6 +1404,7 @@ pub(crate) async fn build_and_append_pdu_with_transaction(
             AppendOutcome::Receipt(id) => id,
         };
         let servers = super::participating_servers(room_id, false).await?;
+        let servers = crate::sending::filter_room_acl_servers(room_id, servers).await;
         crate::sending::send_pdu_servers(servers.into_iter(), event_id).await?;
     }
 
@@ -1435,6 +1436,7 @@ pub async fn build_and_append_pdu_force_locked(
 /// transaction commits as well.
 pub(crate) async fn deliver_local_pdu(room_id: &RoomId, event_id: &EventId) -> AppResult<()> {
     let servers = super::participating_servers(room_id, false).await?;
+    let servers = crate::sending::filter_room_acl_servers(room_id, servers).await;
     crate::sending::send_pdu_servers(servers.into_iter(), event_id).await
 }
 

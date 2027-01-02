@@ -47,7 +47,7 @@ pub fn router() -> Router {
 
 fn authenticated_router() -> Router {
     let router = Router::new()
-        .hoop(hoops::auth_by_access_token_or_signatures)
+        .hoop(hoops::auth_by_signatures)
         .push(
             Router::with_path("v2")
                 .push(backfill::router())
@@ -179,6 +179,32 @@ mod tests {
             assert_eq!(
                 response.take_json::<Value>().await.unwrap()["errcode"],
                 "M_MISSING_TOKEN"
+            );
+
+            let mut bearer_response = TestClient::get(format!(
+                "http://localhost/_matrix/federation/{version}/event/$test"
+            ))
+            .add_header("authorization", "Bearer client-token", true)
+            .send(&service)
+            .await;
+            assert_eq!(bearer_response.status_code, Some(StatusCode::UNAUTHORIZED));
+            assert_eq!(
+                bearer_response.take_json::<Value>().await.unwrap()["errcode"],
+                "M_UNAUTHORIZED"
+            );
+
+            let mut query_token_response = TestClient::get(format!(
+                "http://localhost/_matrix/federation/{version}/event/$test?access_token=client-token"
+            ))
+            .send(&service)
+            .await;
+            assert_eq!(
+                query_token_response.status_code,
+                Some(StatusCode::UNAUTHORIZED)
+            );
+            assert_eq!(
+                query_token_response.take_json::<Value>().await.unwrap()["errcode"],
+                "M_UNAUTHORIZED"
             );
         }
     }

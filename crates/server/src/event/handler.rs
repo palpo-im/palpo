@@ -1444,11 +1444,6 @@ pub async fn acl_check(server_name: &ServerName, room_id: &RoomId) -> AppResult<
             }
         };
 
-    if acl_event_content.allow.is_empty() {
-        // Ignore broken acl events
-        return Ok(());
-    }
-
     if acl_event_content.is_allowed(server_name) {
         Ok(())
     } else {

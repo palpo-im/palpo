@@ -30,7 +30,7 @@ pub async fn query_keys<F: Fn(&UserId) -> bool + Send + Sync>(
     sender_id: Option<&UserId>,
     device_keys_input: &BTreeMap<OwnedUserId, Vec<OwnedDeviceId>>,
     allowed_signatures: F,
-    _include_display_names: bool,
+    include_display_names: bool,
 ) -> AppResult<client::key::KeysResBody> {
     let mut master_keys = BTreeMap::new();
     let mut self_signing_keys = BTreeMap::new();
@@ -53,26 +53,43 @@ pub async fn query_keys<F: Fn(&UserId) -> bool + Send + Sync>(
                 if let Some(mut keys) =
                     data::user::get_device_keys_and_sigs(user_id, &device_id).await?
                 {
-                    let device = data::user::device::get_device(user_id, &device_id).await?;
-                    if let Some(display_name) = &device.display_name {
-                        keys.unsigned.device_display_name = display_name.to_owned().into();
+                    if include_display_names {
+                        let device = data::user::device::get_device(user_id, &device_id).await?;
+                        if let Some(display_name) = &device.display_name {
+                            keys.unsigned.device_display_name = display_name.to_owned().into();
+                        }
+                    } else {
+                        keys.unsigned.device_display_name = None;
                     }
                     container.insert(device_id, keys);
                 }
             }
             if let Some((device_id, _)) = data::user::get_dehydrated_device(user_id).await?
                 && !container.contains_key(&device_id)
-                && let Some(keys) =
+                && let Some(mut keys) =
                     data::user::get_device_keys_and_sigs(user_id, &device_id).await?
             {
+                if !include_display_names {
+                    keys.unsigned.device_display_name = None;
+                }
                 container.insert(device_id, keys);
             }
             device_keys.insert(user_id.to_owned(), container);
         } else {
             let mut container = BTreeMap::new();
             for device_id in device_ids {
-                if let Some(keys) = data::user::get_device_keys_and_sigs(user_id, device_id).await?
+                if let Some(mut keys) =
+                    data::user::get_device_keys_and_sigs(user_id, device_id).await?
                 {
+                    if include_display_names {
+                        if let Ok(device) = data::user::device::get_device(user_id, device_id).await
+                            && let Some(display_name) = &device.display_name
+                        {
+                            keys.unsigned.device_display_name = display_name.to_owned().into();
+                        }
+                    } else {
+                        keys.unsigned.device_display_name = None;
+                    }
                     container.insert(device_id.to_owned(), keys);
                 }
             }

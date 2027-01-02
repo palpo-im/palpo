@@ -116,10 +116,16 @@ pub async fn auth_by_access_token_without_query_masquerade(
 
 #[handler]
 pub async fn auth_by_signatures(
-    _aa: AuthArgs,
+    aa: AuthArgs,
     req: &mut Request,
     depot: &mut Depot,
 ) -> AppResult<()> {
+    if aa.uses_access_token() {
+        return Err(MatrixError::unauthorized("Federation requires X-Matrix credentials.").into());
+    }
+    if aa.authorization.is_none() {
+        return Err(MatrixError::missing_token("missing token").into());
+    }
     auth_by_signatures_inner(req, depot).await
 }
 
@@ -523,8 +529,25 @@ async fn resolve_appservice_device(
 async fn auth_by_signatures_inner(req: &mut Request, depot: &mut Depot) -> AppResult<()> {
     let Some(Authorization(x_matrix)) = req.headers().typed_get::<Authorization<XMatrix>>() else {
         warn!("missing or invalid Authorization header");
-        return Err(MatrixError::forbidden("Missing or invalid authorization header", None).into());
+        return Err(
+            MatrixError::unauthorized("Missing or invalid X-Matrix authorization header.").into(),
+        );
     };
+
+    let conf = config::get();
+    if let Some(dest) = &x_matrix.destination
+        && dest != &conf.server_name
+    {
+        warn!(
+            origin = %x_matrix.origin,
+            destination = %dest,
+            expected = %conf.server_name,
+            "rejecting X-Matrix request addressed to mismatched destination"
+        );
+        return Err(
+            MatrixError::unauthorized("X-Matrix destination does not match this server.").into(),
+        );
+    }
 
     let origin_signatures = BTreeMap::from_iter([(
         x_matrix.key.as_str().to_owned(),
@@ -532,7 +555,7 @@ async fn auth_by_signatures_inner(req: &mut Request, depot: &mut Depot) -> AppRe
     )]);
 
     let origin = &x_matrix.origin;
-    if !config::get().federation.is_server_allowed(origin) {
+    if !conf.federation.is_server_allowed(origin) || conf.is_forbidden_remote_server(origin) {
         return Err(
             MatrixError::forbidden("Federation with this server is not allowed.", None).into(),
         );
@@ -546,7 +569,7 @@ async fn auth_by_signatures_inner(req: &mut Request, depot: &mut Depot) -> AppRe
     let mut authorization = BTreeMap::from_iter([
         (
             "destination".to_owned(),
-            CanonicalJsonValue::String(config::get().server_name.as_str().to_owned()),
+            CanonicalJsonValue::String(conf.server_name.as_str().to_owned()),
         ),
         (
             "method".to_owned(),
@@ -574,23 +597,17 @@ async fn auth_by_signatures_inner(req: &mut Request, depot: &mut Depot) -> AppRe
         ),
     ]);
 
-    let json_body = match req.payload().await {
-        Ok(payload) => match serde_json::from_slice::<CanonicalJsonValue>(payload) {
-            Ok(json) => Some(json),
-            Err(e) => {
-                debug!("failed to parse federation request body as JSON: {e}");
-                None
-            }
-        },
-        Err(e) => {
-            debug!("failed to read federation request payload: {e}");
-            None
-        }
-    };
-
-    if let Some(json_body) = &json_body {
-        authorization.insert("content".to_owned(), json_body.clone());
-    };
+    let payload = req.payload().await.map_err(|e| {
+        debug!("failed to read federation request payload: {e}");
+        MatrixError::bad_json("Failed to read federation request payload.")
+    })?;
+    if !payload.iter().all(u8::is_ascii_whitespace) {
+        let json_body = serde_json::from_slice::<CanonicalJsonValue>(payload).map_err(|e| {
+            debug!("failed to parse federation request body as JSON: {e}");
+            MatrixError::bad_json("Federation request body is not valid canonical JSON.")
+        })?;
+        authorization.insert("content".to_owned(), json_body);
+    }
 
     let key = crate::server_key::get_verify_key(origin, &x_matrix.key).await?;
 

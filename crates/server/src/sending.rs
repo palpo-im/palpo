@@ -129,6 +129,29 @@ fn should_send_federation_target(
     server != own_server_name && federation.is_server_allowed(server)
 }
 
+fn should_send_to_remote_server(server: &ServerName, conf: &ServerConfig) -> bool {
+    should_send_federation_target(server, &conf.server_name, &conf.federation)
+        && !conf.is_forbidden_remote_server(server)
+}
+
+pub async fn filter_room_acl_servers(
+    room_id: &RoomId,
+    servers: impl IntoIterator<Item = OwnedServerName>,
+) -> Vec<OwnedServerName> {
+    let mut allowed = Vec::new();
+    for server in servers {
+        if crate::event::handler::acl_check(&server, room_id)
+            .await
+            .is_ok()
+        {
+            allowed.push(server);
+        } else {
+            debug!(%room_id, %server, "skipping outbound delivery to server denied by room ACL");
+        }
+    }
+    allowed
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum OutgoingKind {
     Appservice(String),
@@ -306,8 +329,12 @@ pub(crate) fn thumbnail_location_client() -> reqwest::Client {
 }
 
 pub(crate) fn build_well_known_client(conf: &ServerConfig) -> reqwest::Client {
-    restricted_client_builder(conf, 10, false)
+    restricted_client_builder(conf, 3, false)
         .expect("failed to configure discovery client")
+        .connect_timeout(Duration::from_millis(
+            conf.http_client.well_known_conn_timeout,
+        ))
+        .timeout(Duration::from_millis(conf.http_client.well_known_timeout))
         .build()
         .expect("failed to build discovery client")
 }
@@ -521,8 +548,12 @@ pub async fn send_pdu_room(
         .collect::<Vec<_>>();
     servers.sort_unstable();
     servers.dedup();
-    let servers = servers.into_iter().filter(|s| !ignore_servers.contains(s));
-    send_pdu_servers(servers, pdu_id).await
+    let servers = filter_room_acl_servers(
+        room_id,
+        servers.into_iter().filter(|s| !ignore_servers.contains(s)),
+    )
+    .await;
+    send_pdu_servers(servers.into_iter(), pdu_id).await
 }
 
 #[tracing::instrument(skip(servers, pdu_id), level = "debug")]
@@ -537,7 +568,7 @@ pub async fn send_pdu_servers<S: Iterator<Item = OwnedServerName>>(
             if server == conf.server_name {
                 warn!("not sending pdu to ourself: {server}");
                 None
-            } else if !should_send_federation_target(&server, &conf.server_name, &conf.federation) {
+            } else if !should_send_to_remote_server(&server, conf) {
                 debug!("not sending pdu to denied server: {server}");
                 None
             } else {
@@ -571,6 +602,7 @@ pub async fn send_edu_room(room_id: &RoomId, edu: &Edu) -> AppResult<()> {
         .select(room_joined_servers::server_id)
         .load::<OwnedServerName>(&mut crate::data::db())
         .await?;
+    let servers = filter_room_acl_servers(room_id, servers).await;
     send_edu_servers(servers.into_iter(), edu).await
 }
 
@@ -587,7 +619,7 @@ pub async fn send_edu_servers<S: Iterator<Item = OwnedServerName>>(
     let requests = servers
         .into_iter()
         .filter(|server| {
-            if !should_send_federation_target(server, &conf.server_name, &conf.federation) {
+            if !should_send_to_remote_server(server, conf) {
                 debug!("not sending edu to denied server: {server}");
                 return false;
             }
@@ -625,7 +657,7 @@ pub async fn wake_servers<S: Iterator<Item = OwnedServerName>>(
 ) -> AppResult<()> {
     let conf = config::get();
     for server in servers {
-        if !should_send_federation_target(&server, &conf.server_name, &conf.federation) {
+        if !should_send_to_remote_server(&server, conf) {
             debug!("not waking denied server: {server}");
             continue;
         }
@@ -662,13 +694,7 @@ pub async fn send_edu_server(server: &ServerName, edu: &Edu) -> AppResult<()> {
         .map_err(|e| AppError::internal(format!("failed to serialize edu: {e}")))?;
 
     let conf = config::get();
-    if !should_send_federation_target(server, &conf.server_name, &conf.federation) {
-        debug!("not sending edu to denied server: {server}");
-        return Ok(());
-    }
-
-    let conf = config::get();
-    if !should_send_federation_target(server, &conf.server_name, &conf.federation) {
+    if !should_send_to_remote_server(server, conf) {
         debug!("not sending edu to denied server: {server}");
         return Ok(());
     }
@@ -688,13 +714,7 @@ pub async fn send_reliable_edu(server: &ServerName, edu: &Edu, id: &str) -> AppR
         .map_err(|e| AppError::internal(format!("failed to serialize edu: {e}")))?;
 
     let conf = config::get();
-    if !should_send_federation_target(server, &conf.server_name, &conf.federation) {
-        debug!("not sending reliable edu to denied server: {server}");
-        return Ok(());
-    }
-
-    let conf = config::get();
-    if !should_send_federation_target(server, &conf.server_name, &conf.federation) {
+    if !should_send_to_remote_server(server, conf) {
         debug!("not sending reliable edu to denied server: {server}");
         return Ok(());
     }
@@ -1100,9 +1120,9 @@ pub async fn send_federation_request(
     request: reqwest::Request,
     timeout_secs: Option<u64>,
 ) -> AppResult<reqwest::Response> {
-    if !crate::config::get()
-        .federation
-        .is_server_allowed(destination)
+    let conf = crate::config::get();
+    if !conf.federation.is_server_allowed(destination)
+        || conf.is_forbidden_remote_server(destination)
     {
         return Err(AppError::public(format!(
             "Federation with server {destination} is not allowed by policy"

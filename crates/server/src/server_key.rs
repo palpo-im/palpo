@@ -144,6 +144,43 @@ pub async fn get_event_keys(
     Ok(result)
 }
 
+pub(crate) async fn get_event_keys_for_server(
+    object: &CanonicalJsonObject,
+    server: &ServerName,
+    version: &RoomVersionRules,
+) -> AppResult<PubKeyMap> {
+    let key_ids = object
+        .get("signatures")
+        .and_then(|v| v.as_object())
+        .and_then(|sigs| sigs.get(server.as_str()))
+        .and_then(|v| v.as_object())
+        .map(|set| {
+            set.keys()
+                .filter_map(|k| OwnedServerSigningKeyId::try_from(k.as_str()).ok())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if key_ids.is_empty() {
+        return Err(AppError::public(format!(
+            "event has no signatures for server {server}"
+        )));
+    }
+
+    let timestamp = validity::event_timestamp(object)?;
+    let mut keys = PubKeys::new();
+    for id in key_ids {
+        let id: &ServerSigningKeyId = id.borrow();
+        if let Ok(key) =
+            validity::event_verify_key(server, id, timestamp, version.enforce_key_validity).await
+        {
+            keys.insert(id.to_string(), key.key);
+        }
+    }
+    let mut result = PubKeyMap::new();
+    result.insert(server.to_string(), keys);
+    Ok(result)
+}
+
 pub async fn get_pubkeys<'a, S, K>(batch: S) -> PubKeyMap
 where
     S: Iterator<Item = (&'a ServerName, K)> + Send,

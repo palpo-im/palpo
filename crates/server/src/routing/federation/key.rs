@@ -12,18 +12,21 @@ use crate::core::federation::discovery::{ServerSigningKeys, VerifyKey};
 use crate::core::serde::{Base64, CanonicalJsonObject};
 use crate::core::signatures::Ed25519KeyPair;
 use crate::core::{OwnedServerName, OwnedServerSigningKeyId, ServerName, UnixMillis};
-use crate::{AppResult, AuthArgs, JsonResult, config, json_ok};
+use crate::{AppResult, AuthArgs, JsonResult, MatrixError, config, hoops, json_ok};
 
 pub fn router() -> Router {
     crate::routing::tagged(Router::with_path("key"), "federation").push(
         Router::with_path("v2")
             .push(
-                Router::with_path("query").post(query_keys_batch).push(
-                    Router::with_path("{server_name}")
-                        .get(query_keys_from_server)
-                        // Deprecated: /_matrix/key/v2/query/{serverName}/{keyId}
-                        .push(Router::with_path("{key_id}").get(query_keys_from_server)),
-                ),
+                Router::with_path("query")
+                    .hoop(hoops::limit_rate)
+                    .post(query_keys_batch)
+                    .push(
+                        Router::with_path("{server_name}")
+                            .get(query_keys_from_server)
+                            // Deprecated: /_matrix/key/v2/query/{serverName}/{keyId}
+                            .push(Router::with_path("{key_id}").get(query_keys_from_server)),
+                    ),
             )
             .push(
                 Router::with_path("server")
@@ -85,6 +88,13 @@ async fn query_keys_batch(
     _aa: AuthArgs,
     body: JsonBody<RemoteServerKeysBatchReqBody>,
 ) -> JsonResult<serde_json::Value> {
+    const MAX_NOTARY_BATCH_SERVERS: usize = 100;
+    if body.server_keys.len() > MAX_NOTARY_BATCH_SERVERS {
+        return Err(
+            MatrixError::invalid_param("Too many servers in key query batch (max 100).").into(),
+        );
+    }
+
     let conf = config::get();
     let mut result_keys = Vec::new();
 

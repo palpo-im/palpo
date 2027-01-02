@@ -86,3 +86,25 @@ impl Default for FederationConfig {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_allow_and_deny_normalize_case_and_trailing_dots() {
+        let cfg = FederationConfig {
+            denied_servers: vec![
+                "evil.example".parse().unwrap(),
+                "*.bad.example.".parse().unwrap(),
+            ],
+            allowed_servers: Some(vec!["*.good.example".parse().unwrap()]),
+            ..FederationConfig::default()
+        };
+
+        assert!(!cfg.is_server_allowed(ServerName::parse("EVIL.EXAMPLE:8448").unwrap()));
+        assert!(!cfg.is_server_allowed(ServerName::parse("evil.example.").unwrap()));
+        assert!(!cfg.is_server_allowed(ServerName::parse("Sub.BAD.Example").unwrap()));
+        assert!(cfg.is_server_allowed(ServerName::parse("Peer.GOOD.Example.:8448").unwrap()));
+    }
+}

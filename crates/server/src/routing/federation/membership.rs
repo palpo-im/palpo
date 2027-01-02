@@ -244,6 +244,13 @@ async fn invite_user(
     depot: &mut Depot,
 ) -> JsonResult<InviteUserResBodyV2> {
     let body = body.into_inner();
+    const MAX_INVITE_ROOM_STATE_EVENTS: usize = 256;
+    if body.invite_room_state.len() > MAX_INVITE_ROOM_STATE_EVENTS {
+        return Err(MatrixError::invalid_param(
+            "invite_room_state exceeds maximum allowed events (256)",
+        )
+        .into());
+    }
     let origin = depot.origin()?;
     let conf = config::get();
     handler::acl_check(origin, &args.room_id).await?;
@@ -473,8 +480,7 @@ async fn invite_user(
             .await?;
             Ok(())
         })
-        .await
-        .ok();
+        .await?;
 
     drop(event_guard);
     // }
@@ -613,11 +619,39 @@ fn stripped_invite_state_event(
             MatrixError::invalid_param(format!("invite state event is missing {name}"))
         })
     };
+    let content = field("content")?;
+    if !content.is_object() {
+        return Err(MatrixError::invalid_param(
+            "invite state event content must be an object",
+        ));
+    }
+    let sender = field("sender")?;
+    if sender
+        .as_str()
+        .and_then(|s| UserId::parse(s).ok())
+        .is_none()
+    {
+        return Err(MatrixError::invalid_param(
+            "invite state event sender must be a valid user ID",
+        ));
+    }
+    let state_key = field("state_key")?;
+    if !state_key.is_string() {
+        return Err(MatrixError::invalid_param(
+            "invite state event state_key must be a string",
+        ));
+    }
+    let event_type = field("type")?;
+    if !event_type.as_str().is_some_and(|t| !t.is_empty()) {
+        return Err(MatrixError::invalid_param(
+            "invite state event type must be a non-empty string",
+        ));
+    }
     let stripped = json!({
-        "content": field("content")?,
-        "sender": field("sender")?,
-        "state_key": field("state_key")?,
-        "type": field("type")?,
+        "content": content,
+        "sender": sender,
+        "state_key": state_key,
+        "type": event_type,
     });
 
     RawJson::from_value(&stripped)

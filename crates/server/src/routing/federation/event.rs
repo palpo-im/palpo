@@ -144,21 +144,27 @@ async fn missing_events(
     let room_id = room_id.into_inner();
     crate::federation::access_check(origin, &room_id, None).await?;
 
+    const MAX_MISSING_EVENTS_LIMIT: usize = 100;
+    const MAX_MISSING_EVENTS_SCAN: usize = 500;
+    let limit = body.limit.min(MAX_MISSING_EVENTS_LIMIT);
+
     let latest: HashSet<_> = body.latest_events.iter().cloned().collect();
     let earliest: HashSet<_> = body.earliest_events.iter().cloned().collect();
     let mut seen = HashSet::new();
     let mut queued_events = VecDeque::new();
-    for event_id in &body.latest_events {
+    for event_id in body.latest_events.iter().take(MAX_MISSING_EVENTS_SCAN) {
         if seen.insert(event_id.clone()) {
             queued_events.push_back(event_id.clone());
         }
     }
     let mut events = Vec::new();
+    let mut scanned = 0usize;
 
-    while events.len() < body.limit {
+    while events.len() < limit && scanned < MAX_MISSING_EVENTS_SCAN {
         let Some(event_id) = queued_events.pop_front() else {
             break;
         };
+        scanned += 1;
         if earliest.contains(&event_id) {
             continue;
         }
@@ -189,6 +195,9 @@ async fn missing_events(
                 )
                 .map_err(|_| AppError::internal("invalid prev_events content in pdu in db::"))?;
             for parent in parents {
+                if seen.len() >= MAX_MISSING_EVENTS_SCAN {
+                    break;
+                }
                 if seen.insert(parent.clone()) {
                     queued_events.push_back(parent);
                 }
