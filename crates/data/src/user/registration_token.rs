@@ -349,17 +349,29 @@ pub async fn reserve_registration_token_for_session(
                 .await?;
                 return Ok(still_unexpired > 0);
             }
+            // Lock old and new token rows in deterministic order so concurrent
+            // A->B and B->A switches cannot deadlock.
             if let Some(prev) = existing.reserved_token.as_deref() {
-                diesel::sql_query(
-                    "UPDATE user_registration_tokens
-                     SET pending = GREATEST(pending - 1, 0)
-                     WHERE token = $1",
+                #[derive(QueryableByName)]
+                struct LockedToken {
+                    #[diesel(sql_type = Text)]
+                    #[allow(dead_code)]
+                    token: String,
+                }
+                let _ = diesel::sql_query(
+                    "SELECT token FROM user_registration_tokens
+                     WHERE token = $1 OR token = $2
+                     ORDER BY token
+                     FOR UPDATE",
                 )
                 .bind::<Text, _>(prev)
-                .execute(conn)
+                .bind::<Text, _>(token)
+                .load::<LockedToken>(conn)
                 .await?;
             }
 
+            // Reserve the replacement token BEFORE releasing `prev` so a failed
+            // switch leaves `prev`'s pending count and session binding intact.
             let reserved = diesel::sql_query(
                 "UPDATE user_registration_tokens
                  SET pending = pending + 1
@@ -373,6 +385,17 @@ pub async fn reserve_registration_token_for_session(
             .await?;
             if reserved == 0 {
                 return Ok(false);
+            }
+
+            if let Some(prev) = existing.reserved_token.as_deref() {
+                diesel::sql_query(
+                    "UPDATE user_registration_tokens
+                     SET pending = GREATEST(pending - 1, 0)
+                     WHERE token = $1",
+                )
+                .bind::<Text, _>(prev)
+                .execute(conn)
+                .await?;
             }
 
             let updated_session = diesel::sql_query(
@@ -402,6 +425,58 @@ pub async fn reserve_registration_token_for_session(
                 return Err(MatrixError::unauthorized("Unknown or expired UIAA session.").into());
             }
             Ok(true)
+        })
+        .await
+}
+
+/// Release any database registration token reservation held by a live UIAA
+/// session (for example when switching to a configured static/file token)
+/// without deleting the UIAA session itself.
+pub async fn release_session_registration_token_reservation(
+    user_id: &UserId,
+    device_id: &DeviceId,
+    session: &str,
+) -> DataResult<()> {
+    crate::connect()
+        .transaction::<_, crate::DataError, _>(async |conn| {
+            #[derive(QueryableByName)]
+            struct SessionReservation {
+                #[diesel(sql_type = Nullable<Text>)]
+                reserved_token: Option<String>,
+            }
+            let existing = diesel::sql_query(
+                "SELECT request_body->'palpo.registration'->>'reserved_db_token' AS reserved_token
+                 FROM user_uiaa_datas
+                 WHERE user_id = $1 AND device_id = $2 AND session = $3
+                 FOR UPDATE",
+            )
+            .bind::<Text, _>(user_id.as_str())
+            .bind::<Text, _>(device_id.as_str())
+            .bind::<Text, _>(session)
+            .get_result::<SessionReservation>(conn)
+            .await
+            .optional()?;
+            if let Some(Some(prev)) = existing.map(|row| row.reserved_token) {
+                diesel::sql_query(
+                    "UPDATE user_registration_tokens
+                     SET pending = GREATEST(pending - 1, 0)
+                     WHERE token = $1",
+                )
+                .bind::<Text, _>(&prev)
+                .execute(conn)
+                .await?;
+                diesel::sql_query(
+                    "UPDATE user_uiaa_datas
+                     SET request_body = request_body #- '{palpo.registration,reserved_db_token}'
+                     WHERE user_id = $1 AND device_id = $2 AND session = $3",
+                )
+                .bind::<Text, _>(user_id.as_str())
+                .bind::<Text, _>(device_id.as_str())
+                .bind::<Text, _>(session)
+                .execute(conn)
+                .await?;
+            }
+            Ok(())
         })
         .await
 }
