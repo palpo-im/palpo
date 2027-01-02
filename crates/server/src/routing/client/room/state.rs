@@ -66,7 +66,7 @@ pub(super) async fn visible_state_until_sn(
             let visibility = room::get_history_visibility(room_id).await?;
             if visibility == HistoryVisibility::WorldReadable
                 || (visibility == HistoryVisibility::Invited
-                    && matches!(other, Some(("invite", _, _))))
+                    && matches!(other, Some(("invite", ..))))
             {
                 Ok(None)
             } else {
