@@ -153,6 +153,7 @@ async fn register(
     };
 
     let mut completed_session = None;
+    let mut pending_uiaa_session: Option<(OwnedUserId, OwnedDeviceId, String)> = None;
     if body.login_type != Some(LoginType::ApplicationService) && !is_guest {
         let uiaa_user_id =
             UserId::parse_with_server_name("", &conf.server_name).expect("we know this is valid");
@@ -181,11 +182,20 @@ async fn register(
                     // this attempt must use the nonce the server already issued.
                     return Err(challenge.into());
                 }
-                let (authed, uiaa) =
-                    crate::uiaa::try_auth(&uiaa_user_id, &uiaa_device_id, auth, &uiaa_info).await?;
+                let (authed, uiaa) = crate::uiaa::try_registration_auth(
+                    &uiaa_user_id,
+                    &uiaa_device_id,
+                    auth,
+                    &uiaa_info,
+                )
+                .await?;
                 if !authed {
                     return Err(AppError::Uiaa(uiaa));
                 }
+                pending_uiaa_session = uiaa
+                    .session
+                    .clone()
+                    .map(|sess| (uiaa_user_id.clone(), uiaa_device_id.clone(), sess));
                 completed_session = uiaa.session;
             }
             Some(auth) if auth.session().is_some() => {
@@ -223,11 +233,20 @@ async fn register(
                     )
                     .into());
                 }
-                let (authed, uiaa) =
-                    crate::uiaa::try_auth(&uiaa_user_id, &uiaa_device_id, auth, &uiaa_info).await?;
+                let (authed, uiaa) = crate::uiaa::try_registration_auth(
+                    &uiaa_user_id,
+                    &uiaa_device_id,
+                    auth,
+                    &uiaa_info,
+                )
+                .await?;
                 if !authed {
                     return Err(AppError::Uiaa(uiaa));
                 }
+                pending_uiaa_session = uiaa
+                    .session
+                    .clone()
+                    .map(|sess| (uiaa_user_id.clone(), uiaa_device_id.clone(), sess));
                 completed_session = uiaa.session;
             }
             _ => {
@@ -284,16 +303,36 @@ async fn register(
             created_at: UnixMillis::now(),
         };
         let hash = match body.password.as_deref() {
-            Some(password) => Some(crate::utils::hash_password_async(password).await?),
+            Some(password) => match crate::utils::hash_password_async(password).await {
+                Ok(hash) => Some(hash),
+                Err(err) => {
+                    if let Some((u, d, s)) = &pending_uiaa_session {
+                        let _ = crate::uiaa::update_session(u, d, s, None).await;
+                    }
+                    return Err(err);
+                }
+            },
             None => None,
         };
-        data::user::registration_email::create_registered_user(
+        match data::user::registration_email::create_registered_user_with_uiaa(
             &new_user,
             hash.as_deref(),
             email_session,
+            pending_uiaa_session
+                .as_ref()
+                .map(|(u, d, s)| (u.as_ref(), d.as_ref(), s.as_str())),
             crate::registration_email::now(),
         )
-        .await?
+        .await
+        {
+            Ok(user) => user,
+            Err(err) => {
+                if let Some((u, d, s)) = &pending_uiaa_session {
+                    let _ = crate::uiaa::update_session(u, d, s, None).await;
+                }
+                return Err(err.into());
+            }
+        }
     };
 
     // Presence update
@@ -506,10 +545,7 @@ fn ensure_registration_admission_with_db_tokens(
     is_guest: bool,
     has_db_tokens: bool,
 ) -> crate::AppResult<()> {
-    let mut policy = conf.registration_policy();
-    if has_db_tokens {
-        policy.token = true;
-    }
+    let policy = conf.registration_policy_with_db_tokens(has_db_tokens);
     if !authenticated_appservice && !policy.local_enabled() {
         let reason = if policy.delegated {
             "Local registration is disabled while delegated authentication is enabled. Use SSO/OIDC registration."

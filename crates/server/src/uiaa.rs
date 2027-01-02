@@ -83,6 +83,25 @@ fn secret_tokens_match_ct(a: &str, b: &str) -> bool {
     digest_a.as_bytes().ct_eq(digest_b.as_bytes()).into()
 }
 
+pub fn matches_static_or_file_registration_token(
+    conf: &crate::ServerConfig,
+    raw_token: &str,
+) -> AppResult<bool> {
+    let supplied = raw_token.trim();
+    if supplied.is_empty() {
+        return Ok(false);
+    }
+
+    let mut matched = false;
+    if let Some(expected) = conf.registration_token.as_deref() {
+        matched |= secret_tokens_match_ct(supplied, expected);
+    }
+    for file_token in conf.configured_file_registration_tokens()? {
+        matched |= secret_tokens_match_ct(supplied, &file_token);
+    }
+    Ok(matched)
+}
+
 pub async fn check_registration_token(
     conf: &crate::ServerConfig,
     raw_token: &str,
@@ -92,14 +111,7 @@ pub async fn check_registration_token(
         return Ok(RegistrationTokenSource::Invalid);
     }
 
-    let mut matched_static_or_file = false;
-    if let Some(expected) = conf.registration_token.as_deref() {
-        matched_static_or_file |= secret_tokens_match_ct(supplied, expected);
-    }
-    for file_token in conf.configured_file_registration_tokens()? {
-        matched_static_or_file |= secret_tokens_match_ct(supplied, &file_token);
-    }
-    if matched_static_or_file {
+    if matches_static_or_file_registration_token(conf, supplied)? {
         return Ok(RegistrationTokenSource::StaticOrFile);
     }
 
@@ -116,6 +128,26 @@ pub async fn try_auth(
     auth: &AuthData,
     expected_uiaa: &UiaaInfo,
 ) -> AppResult<(bool, UiaaInfo)> {
+    try_auth_inner(user_id, device_id, auth, expected_uiaa, true).await
+}
+
+pub async fn try_registration_auth(
+    user_id: &UserId,
+    device_id: &DeviceId,
+    auth: &AuthData,
+    expected_uiaa: &UiaaInfo,
+) -> AppResult<(bool, UiaaInfo)> {
+    try_auth_inner(user_id, device_id, auth, expected_uiaa, false).await
+}
+
+async fn try_auth_inner(
+    user_id: &UserId,
+    device_id: &DeviceId,
+    auth: &AuthData,
+    expected_uiaa: &UiaaInfo,
+    delete_on_complete: bool,
+) -> AppResult<(bool, UiaaInfo)> {
+    let had_existing_session = auth.session().is_some();
     let mut uiaa_info = match auth.session() {
         Some(session) => {
             let stored = get_session(user_id, device_id, session).await?;
@@ -176,17 +208,34 @@ pub async fn try_auth(
             }
 
             let supplied = t.token.trim();
-            let token_source = check_registration_token(conf, supplied).await?;
-            let token_valid = match token_source {
-                RegistrationTokenSource::Invalid => false,
-                RegistrationTokenSource::StaticOrFile => true,
-                RegistrationTokenSource::Database => {
-                    if uiaa_info.completed.contains(&AuthType::RegistrationToken) {
-                        true
-                    } else {
-                        data::user::try_consume_registration_token(supplied).await?
-                    }
-                }
+            let token_valid = if supplied.is_empty() {
+                false
+            } else if matches_static_or_file_registration_token(conf, supplied)? {
+                true
+            } else if had_existing_session {
+                let now = crate::core::UnixMillis::now().get() as i64;
+                data::user::reserve_registration_token_for_session(
+                    user_id,
+                    device_id,
+                    &session_id,
+                    supplied,
+                    now,
+                )
+                .await?
+            } else if data::user::is_token_valid(supplied).await? {
+                crate::uiaa::update_session(user_id, device_id, &session_id, Some(&uiaa_info))
+                    .await?;
+                let now = crate::core::UnixMillis::now().get() as i64;
+                data::user::reserve_registration_token_for_session(
+                    user_id,
+                    device_id,
+                    &session_id,
+                    supplied,
+                    now,
+                )
+                .await?
+            } else {
+                false
             };
 
             if token_valid {
@@ -282,12 +331,17 @@ pub async fn try_auth(
         return Ok((false, uiaa_info));
     }
 
-    // UIAA was successful! Remove this session and return true
+    // UIAA was successful! Remove this session (unless deferred to atomic user creation) and return
+    // true
     crate::uiaa::update_session(
         user_id,
         device_id,
         uiaa_info.session.as_ref().expect("session is always set"),
-        None,
+        if delete_on_complete {
+            None
+        } else {
+            Some(&uiaa_info)
+        },
     )
     .await?;
     Ok((true, uiaa_info))

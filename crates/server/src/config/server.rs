@@ -921,6 +921,14 @@ impl ServerConfig {
         }
     }
 
+    pub fn registration_policy_with_db_tokens(&self, has_db_tokens: bool) -> RegistrationPolicy {
+        let mut policy = self.registration_policy();
+        if has_db_tokens {
+            policy.token = true;
+        }
+        policy
+    }
+
     // pub fn enabled_ldap(&self) -> Option<&LdapConfig> {
     //     if let Some(ldap) = self.ldap.as_ref() {
     //         if ldap.enable { Some(ldap) } else { None }

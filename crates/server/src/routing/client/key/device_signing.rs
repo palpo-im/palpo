@@ -155,6 +155,8 @@ pub(super) async fn upload(_aa: AuthArgs, req: &mut Request, depot: &mut Depot) 
             return Err(uiaa.into());
         }
         restore_signing_key_payload(&mut body, challenged_body)?;
+    } else if let Some(session) = finalize_non_uia_signing_key_body(&mut body, challenged_body)? {
+        crate::uiaa::update_session(sender_id, authed.require_device_id()?, &session, None).await?;
     }
 
     if !signing_key_payload_missing(&body) {
@@ -251,6 +253,23 @@ fn restore_signing_key_payload(
         return Err(MatrixError::bad_json("missing signing key payload"));
     }
     Ok(())
+}
+
+fn finalize_non_uia_signing_key_body(
+    body: &mut UploadSigningKeysReqBody,
+    challenged_body: Option<UploadSigningKeysReqBody>,
+) -> Result<Option<String>, MatrixError> {
+    if signing_key_payload_missing(body) && challenged_body.is_some() {
+        let session = body
+            .auth
+            .as_ref()
+            .and_then(|auth| auth.session())
+            .map(ToOwned::to_owned);
+        restore_signing_key_payload(body, challenged_body)?;
+        Ok(session)
+    } else {
+        Ok(None)
+    }
 }
 
 #[cfg(test)]
@@ -417,5 +436,22 @@ mod tests {
 
         assert!(restore_signing_key_payload(&mut body, None).is_err());
         assert!(restore_signing_key_payload(&mut body, Some(empty_upload_body())).is_err());
+    }
+
+    #[test]
+    fn approved_auth_only_retry_restores_challenged_signing_keys_and_returns_session() {
+        let mut body = auth_only_upload_body("oauth-session-1");
+        let session = finalize_non_uia_signing_key_body(
+            &mut body,
+            Some(upload_body_with_master_key("@alice:example.com")),
+        )
+        .unwrap();
+
+        assert_eq!(session.as_deref(), Some("oauth-session-1"));
+        assert_eq!(
+            body.master_key.as_ref().unwrap().user_id.as_str(),
+            "@alice:example.com"
+        );
+        assert!(!signing_key_payload_missing(&body));
     }
 }

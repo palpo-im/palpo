@@ -37,14 +37,29 @@ pub fn secret_hash(secret: &str) -> AppResult<String> {
         secret,
     ))
 }
-fn enabled() -> AppResult<config::RegistrationEmailConfig> {
-    let conf = config::get();
-    if !conf.registration_policy().local_enabled() {
+pub(crate) fn enabled_with_db_tokens(
+    conf: &config::ServerConfig,
+    has_db_tokens: bool,
+) -> AppResult<config::RegistrationEmailConfig> {
+    if !conf
+        .registration_policy_with_db_tokens(has_db_tokens)
+        .local_enabled()
+    {
         return Err(MatrixError::forbidden("Local registration is unavailable.", None).into());
     }
     conf.registration_email
         .clone()
         .ok_or_else(|| MatrixError::forbidden("Email registration is unavailable.", None).into())
+}
+
+async fn enabled() -> AppResult<config::RegistrationEmailConfig> {
+    let conf = config::get();
+    let has_db_tokens = if conf.registration_policy().local_enabled() {
+        false
+    } else {
+        crate::data::user::has_any_registration_tokens().await?
+    };
+    enabled_with_db_tokens(conf, has_db_tokens)
 }
 pub fn normalize_email(value: &str) -> AppResult<String> {
     let email = value.trim().to_ascii_lowercase();
@@ -84,12 +99,13 @@ fn validate_secret(value: &str) -> AppResult<()> {
 #[handler]
 pub async fn discovery() -> JsonResult<serde_json::Value> {
     let conf = config::get();
-    let has_token = conf.has_static_or_file_registration_token()
-        || crate::data::user::has_any_registration_tokens()
-            .await
-            .unwrap_or(false);
+    let has_db_tokens = crate::data::user::has_any_registration_tokens()
+        .await
+        .unwrap_or(false);
+    let has_token = conf.has_static_or_file_registration_token() || has_db_tokens;
+    let email_otp = enabled_with_db_tokens(conf, has_db_tokens).is_ok();
     json_ok(
-        serde_json::json!({"email_otp": enabled().is_ok(), "code_length":6, "resend_after_ms":store::RESEND_MS, "registration_token":has_token}),
+        serde_json::json!({"email_otp": email_otp, "code_length":6, "resend_after_ms":store::RESEND_MS, "registration_token":has_token}),
     )
 }
 
@@ -102,7 +118,7 @@ struct SendRequest {
 #[handler]
 pub async fn request_token(req: &mut Request) -> JsonResult<serde_json::Value> {
     crate::hoops::check_email_send_rate(req)?;
-    let conf = enabled()?;
+    let conf = enabled().await?;
     let body: SendRequest = req.parse_json().await?;
     validate_secret(&body.client_secret)?;
     if body.send_attempt < 1 {
@@ -177,7 +193,7 @@ struct VerifyRequest {
 #[handler]
 pub async fn submit_token(req: &mut Request) -> JsonResult<serde_json::Value> {
     crate::hoops::check_email_verify_rate(req)?;
-    let conf = enabled()?;
+    let conf = enabled().await?;
     let body: VerifyRequest = req.parse_json().await?;
     validate_secret(&body.client_secret)?;
     if body.sid.len() > 128
@@ -231,5 +247,27 @@ mod tests {
             digest("key", "session1", "123456"),
             digest("other", "session1", "123456")
         );
+    }
+
+    #[test]
+    fn email_endpoints_accept_database_token_only_registration_policy() {
+        let mut conf: config::ServerConfig = serde_json::from_value(serde_json::json!({
+            "server_name": "email-policy.example",
+            "db": {"url": "unused"},
+            "allow_registration": false,
+            "registration_email": {
+                "agentmail_api_url": "https://api.agentmail.to/v0",
+                "agentmail_inbox": "verify@example.org",
+                "agentmail_api_key_file": "/tmp/key",
+                "otp_secret_file": "/tmp/otp"
+            }
+        }))
+        .unwrap();
+
+        assert!(enabled_with_db_tokens(&conf, false).is_err());
+        assert!(enabled_with_db_tokens(&conf, true).is_ok());
+
+        conf.registration_mode = Some(config::RegistrationMode::Closed);
+        assert!(enabled_with_db_tokens(&conf, true).is_err());
     }
 }
