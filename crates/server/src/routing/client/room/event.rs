@@ -269,7 +269,7 @@ pub(super) async fn get_context(
         .into_iter()
         .map(|(_, pdu)| pdu.to_room_event_for(sender_id, authed.device_id()))
         .collect::<Vec<_>>();
-    let events_after = timeline::stream::load_pdus_forward(
+    let events_after_loaded = timeline::stream::load_pdus_forward(
         Some(sender_id),
         &room_id,
         // The forward reader includes its lower bound; the anchor belongs only
@@ -282,6 +282,15 @@ pub(super) async fn get_context(
         limit / 2,
     )
     .await?;
+    let mut events_after = Vec::new();
+    for (sn, pdu) in events_after_loaded {
+        if state::user_can_see_event(sender_id, &pdu.event_id)
+            .await
+            .unwrap_or(false)
+        {
+            events_after.push((sn, pdu));
+        }
+    }
 
     for (_, event) in &events_after {
         if !crate::room::lazy_loading::lazy_load_was_sent_before_for(
@@ -297,17 +306,21 @@ pub(super) async fn get_context(
         }
     }
 
-    let frame_id = match state::get_pdu_frame_id(
-        events_after
-            .last()
-            .map_or(&*args.event_id, |(_, e)| &*e.event_id),
-    )
-    .await
-    {
+    let until_sn = super::state::visible_state_until_sn(sender_id, &room_id)
+        .await
+        .ok()
+        .flatten();
+    let target_event_id = events_after
+        .last()
+        .map_or(&*args.event_id, |(_, e)| &*e.event_id);
+    let frame_id = match state::get_pdu_frame_id(target_event_id).await {
         Ok(s) => s,
-        Err(_) => crate::room::get_frame_id(&room_id, None)
-            .await
-            .unwrap_or_default(),
+        Err(_) => match crate::data::room::get_pdu_before_frame_id(target_event_id).await? {
+            Some(s) => s,
+            None => crate::room::get_frame_id(&room_id, until_sn)
+                .await
+                .unwrap_or_default(),
+        },
     };
     let state_ids = state::get_full_state_ids(frame_id)
         .await

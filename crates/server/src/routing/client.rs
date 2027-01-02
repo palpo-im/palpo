@@ -173,6 +173,7 @@ fn router_inner() -> Router {
             Router::with_path("v1").push(user::stable_v1_router()).push(
                 Router::with_path("room_summary/{room_id_or_alias}")
                     .hoop(hoops::auth_by_access_token)
+                    .hoop(hoops::limit_rate)
                     .get(room::summary::get_summary),
             ),
         )

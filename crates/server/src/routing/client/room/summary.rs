@@ -1,4 +1,5 @@
-use futures_util::stream::{FuturesUnordered, StreamExt};
+use std::collections::HashSet;
+
 use salvo::prelude::*;
 
 use crate::core::client::room::{RoomSummaryResBody, SummaryMsc3266ReqArgs, SummaryMsc3266ResBody};
@@ -159,8 +160,19 @@ async fn remote_room_summary_hierarchy(
         .into());
     }
 
-    let mut requests: FuturesUnordered<_> = FuturesUnordered::new();
+    const MAX_REMOTE_SUMMARY_SERVERS: usize = 5;
+    let mut seen = HashSet::new();
     for server in servers {
+        if seen.len() >= MAX_REMOTE_SUMMARY_SERVERS {
+            break;
+        }
+        if server == &conf.server_name
+            || !conf.federation.is_server_allowed(server)
+            || conf.forbidden_remote_server_names.is_match(server.host())
+            || !seen.insert(server.clone())
+        {
+            continue;
+        }
         let Ok(request) = hierarchy_request(
             &server.origin().await,
             HierarchyReqArgs {
@@ -170,16 +182,16 @@ async fn remote_room_summary_hierarchy(
         ) else {
             continue;
         };
-        requests.push(sending::send_federation_request(
-            server,
-            request.into_inner(),
-            None,
-        ));
-    }
-
-    while let Some(Ok(response)) = requests.next().await {
+        let Ok(response) =
+            sending::send_federation_request(server, request.into_inner(), Some(15)).await
+        else {
+            continue;
+        };
         trace!("{response:?}");
-        let Ok(res_body) = response.json::<HierarchyResBody>().await else {
+        let Ok(bytes) = crate::utils::read_response_limited(response, 256 * 1024).await else {
+            continue;
+        };
+        let Ok(res_body) = serde_json::from_slice::<HierarchyResBody>(&bytes) else {
             continue;
         };
         if res_body.room.room_id != room_id {
@@ -213,7 +225,7 @@ async fn remote_room_summary_hierarchy(
 async fn require_user_can_see_summary<'a, I>(
     room_id: &RoomId,
     join_rule: &SpaceRoomJoinRule,
-    guest_can_join: bool,
+    _guest_can_join: bool,
     world_readable: bool,
     allowed_room_ids: I,
     sender_id: Option<&UserId>,
@@ -228,7 +240,6 @@ where
     match sender_id {
         Some(sender_id) => {
             let user_can_see_events = state::user_can_see_events(sender_id, room_id).await?;
-            let is_guest = data::user::is_guest(sender_id).await.unwrap_or(false);
             let mut user_in_allowed_restricted_room = false;
             for room in allowed_room_ids {
                 if room::user::is_joined(sender_id, room)
@@ -241,7 +252,7 @@ where
             }
 
             if user_can_see_events
-                || (is_guest && guest_can_join)
+                || world_readable
                 || is_public_room
                 || user_in_allowed_restricted_room
             {

@@ -27,7 +27,7 @@ use crate::{AuthArgs, DepotExt, EmptyResult, JsonResult, MatrixError, empty_ok, 
 /// read once with errors preserved: a failed lookup must not become permission
 /// to read current state. A departure remains a cap even in a world-readable
 /// room, until the user actually rejoins.
-async fn visible_state_until_sn(
+pub(super) async fn visible_state_until_sn(
     user_id: &UserId,
     room_id: &RoomId,
 ) -> crate::AppResult<Option<Seqnum>> {
@@ -39,18 +39,21 @@ async fn visible_state_until_sn(
             room_users::membership,
             room_users::event_id,
             room_users::event_sn,
+            room_users::forgotten,
         ))
-        .first::<(String, OwnedEventId, Seqnum)>(&mut crate::data::db())
+        .first::<(String, OwnedEventId, Seqnum, bool)>(&mut crate::data::db())
         .await
         .optional()?;
     match membership
         .as_ref()
-        .map(|(membership, event_id, sn)| (membership.as_str(), event_id, *sn))
-    {
+        .map(|(membership, event_id, sn, forgotten)| {
+            (membership.as_str(), event_id, *sn, *forgotten)
+        }) {
         Some(("join", ..)) => Ok(None),
-        Some(("leave" | "ban", event_id, sn)) => {
-            if let Some(departure) =
-                joined_departure_snapshot(user_id, event_id.clone(), sn).await?
+        Some(("leave" | "ban", event_id, sn, forgotten)) => {
+            if !forgotten
+                && let Some(departure) =
+                    joined_departure_snapshot(user_id, event_id.clone(), sn).await?
             {
                 return Ok(Some(departure));
             }

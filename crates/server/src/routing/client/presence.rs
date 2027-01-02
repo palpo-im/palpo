@@ -14,8 +14,9 @@ use crate::{
 
 pub fn authed_router() -> Router {
     Router::with_path("presence/{user_id}/status")
+        .hoop(hoops::limit_rate)
         .get(get_status)
-        .push(Router::with_hoop(hoops::limit_rate).put(set_status))
+        .put(set_status)
 }
 
 /// #GET /_matrix/client/r0/presence/{user_id}/status

@@ -160,6 +160,7 @@ pub async fn shared_rooms(user_ids: Vec<OwnedUserId>) -> AppResult<Vec<OwnedRoom
     for user_id in user_ids {
         let room_ids = room_users::table
             .filter(room_users::user_id.eq(&user_id))
+            .filter(room_users::membership.eq("join"))
             .select(room_users::room_id)
             .load::<OwnedRoomId>(&mut crate::data::db())
             .await?;
