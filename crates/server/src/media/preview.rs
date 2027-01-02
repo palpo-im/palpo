@@ -414,7 +414,10 @@ fn is_supported_preview_image_mime(raw: &str) -> Option<String> {
         return None;
     }
     let parsed = raw.trim().parse::<mime::Mime>().ok()?;
-    if parsed.type_() == mime::IMAGE && !parsed.subtype().as_str().eq_ignore_ascii_case("svg+xml") {
+    if parsed.type_() == mime::IMAGE
+        && parsed.subtype() != mime::SVG
+        && parsed.suffix() != Some(mime::XML)
+    {
         Some(parsed.to_string())
     } else {
         None
