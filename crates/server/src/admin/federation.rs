@@ -64,7 +64,7 @@ pub(super) async fn fetch_support_well_known(
     }
 
     let bytes = crate::utils::read_response_limited(response, 4096).await?;
-    let text = String::from_utf8(bytes)
+    let text = String::from_utf8(bytes.to_vec())
         .map_err(|_| AppError::public("Response text/body is not valid UTF-8."))?;
 
     if text.is_empty() {

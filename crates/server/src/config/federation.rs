@@ -102,9 +102,9 @@ mod tests {
             ..FederationConfig::default()
         };
 
-        assert!(!cfg.is_server_allowed(ServerName::parse("EVIL.EXAMPLE:8448").unwrap()));
-        assert!(!cfg.is_server_allowed(ServerName::parse("evil.example.").unwrap()));
-        assert!(!cfg.is_server_allowed(ServerName::parse("Sub.BAD.Example").unwrap()));
-        assert!(cfg.is_server_allowed(ServerName::parse("Peer.GOOD.Example.:8448").unwrap()));
+        assert!(!cfg.is_server_allowed(&ServerName::parse("EVIL.EXAMPLE:8448").unwrap()));
+        assert!(!cfg.is_server_allowed(&ServerName::parse("evil.example.").unwrap()));
+        assert!(!cfg.is_server_allowed(&ServerName::parse("Sub.BAD.Example").unwrap()));
+        assert!(cfg.is_server_allowed(&ServerName::parse("Peer.GOOD.Example.:8448").unwrap()));
     }
 }
