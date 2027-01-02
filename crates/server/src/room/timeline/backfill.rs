@@ -202,10 +202,12 @@ pub async fn backfill_if_required(
 pub async fn trim_pdus_until_backfill_gap(
     pdus: IndexMap<Seqnum, SnPduEvent>,
 ) -> AppResult<IndexMap<Seqnum, SnPduEvent>> {
+    let loaded_ids: HashSet<OwnedEventId> = pdus.values().map(|pdu| pdu.event_id.clone()).collect();
     let mut trimmed = IndexMap::with_capacity(pdus.len());
     for (event_sn, pdu) in pdus {
-        let has_missing_prev =
-            history_has_missing_predecessors(&pdu.room_id, &pdu.prev_events).await?;
+        let connects_to_page = pdu.prev_events.iter().any(|prev| loaded_ids.contains(prev));
+        let has_missing_prev = !connects_to_page
+            && history_has_missing_predecessors(&pdu.room_id, &pdu.prev_events).await?;
 
         trimmed.insert(event_sn, pdu);
         if has_missing_prev {
@@ -317,7 +319,9 @@ pub async fn backfill_from_extremities(
                         events.push(pdu);
                     }
                 }
-                return Ok(events);
+                if !events.is_empty() {
+                    return Ok(events);
+                }
             }
             Err(e) => {
                 warn!("{backfill_server} could not provide backfill from extremities: {e}");

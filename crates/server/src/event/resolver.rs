@@ -1,21 +1,105 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use diesel::prelude::*;
-use horme::RunQueryDsl;
 use indexmap::IndexMap;
 
 use crate::core::events::{StateEventType, TimelineEventType};
 use crate::core::identifiers::*;
 use crate::core::room_version_rules::{RoomVersionRules, StateResolutionV2Rules};
 use crate::core::state::{Event, StateError, StateMap, resolve};
-use crate::data::connect;
-use crate::data::schema::*;
 use crate::event::PduEvent;
 use crate::room::state::{CompressedState, DbRoomStateField};
 use crate::room::{state, timeline};
 use crate::utils::SeqnumQueueGuard;
 use crate::{AppError, AppResult, room};
+
+/// Compute the Room Version 12 (MSC4297 / State Resolution v2.1) conflicted state
+/// subgraph: the union of all state events in `room_id` lying on directed
+/// `auth_events` paths that both start and end in `conflicted_seeds`.
+///
+/// Only `auth_events` edges are traversed (never `prev_events`), and non-state or
+/// cross-room events are excluded.
+fn compute_conflicted_state_subgraph_from_adj(
+    conflicted_seeds: &HashSet<OwnedEventId>,
+    adj: &HashMap<OwnedEventId, Vec<OwnedEventId>>,
+) -> HashSet<OwnedEventId> {
+    let mut can_reach_seed: HashMap<OwnedEventId, bool> = HashMap::with_capacity(adj.len());
+    let mut active: HashSet<OwnedEventId> = HashSet::new();
+
+    for start in conflicted_seeds {
+        if can_reach_seed.contains_key(start) || !adj.contains_key(start) {
+            continue;
+        }
+        let mut stack = vec![(start.clone(), false)];
+        while let Some((node, exiting)) = stack.pop() {
+            if exiting {
+                active.remove(&node);
+                let parents = adj.get(&node).map(Vec::as_slice).unwrap_or(&[]);
+                let reaches = conflicted_seeds.contains(&node)
+                    || parents
+                        .iter()
+                        .any(|p| can_reach_seed.get(p).copied().unwrap_or(false));
+                can_reach_seed.insert(node, reaches);
+                continue;
+            }
+            if can_reach_seed.contains_key(&node) {
+                continue;
+            }
+            active.insert(node.clone());
+            stack.push((node.clone(), true));
+            if let Some(parents) = adj.get(&node) {
+                for parent in parents {
+                    if !can_reach_seed.contains_key(parent)
+                        && !active.contains(parent)
+                        && adj.contains_key(parent)
+                    {
+                        stack.push((parent.clone(), false));
+                    }
+                }
+            }
+        }
+    }
+
+    can_reach_seed
+        .into_iter()
+        .filter_map(|(id, reaches)| (reaches && !conflicted_seeds.contains(&id)).then_some(id))
+        .collect()
+}
+
+async fn load_conflicted_state_subgraph(
+    room_id: &RoomId,
+    conflicted_seeds: HashSet<OwnedEventId>,
+) -> Option<HashSet<OwnedEventId>> {
+    if conflicted_seeds.is_empty() {
+        return Some(HashSet::new());
+    }
+    let mut adj: HashMap<OwnedEventId, Vec<OwnedEventId>> = HashMap::new();
+    let mut frontier: Vec<OwnedEventId> = conflicted_seeds.iter().cloned().collect();
+
+    while let Some(event_id) = frontier.pop() {
+        if adj.contains_key(&event_id) {
+            continue;
+        }
+        let Ok(pdu) = timeline::get_pdu(&event_id).await else {
+            continue;
+        };
+        if &*pdu.room_id != room_id || pdu.state_key.is_none() {
+            continue;
+        }
+        let parents: Vec<OwnedEventId> = pdu.auth_events.clone();
+        for parent in &parents {
+            if !adj.contains_key(parent) {
+                frontier.push(parent.clone());
+            }
+        }
+        adj.insert(event_id, parents);
+    }
+
+    Some(compute_conflicted_state_subgraph_from_adj(
+        &conflicted_seeds,
+        &adj,
+    ))
+}
 
 pub async fn resolve_state(
     room_id: &RoomId,
@@ -102,32 +186,15 @@ pub(crate) async fn resolve_with_current(
             }
             timeline::get_pdu(&id)
                 .await
+                .ok()
+                .filter(|pdu| &*pdu.room_id == room_id)
                 .map(Arc::new)
-                .map_err(|_| StateError::other("missing pdu 4"))
+                .ok_or_else(|| StateError::other("missing pdu 4"))
         },
         |map| {
-            // Snapshot the event ids synchronously so the returned future owns its
-            // data (no borrow of `map` across the await, no blocking the runtime).
-            let event_ids: Vec<OwnedEventId> = map.values().flatten().cloned().collect();
-            async move {
-                let mut subgraph = HashSet::new();
-                for event_id in &event_ids {
-                    if let Ok(pdu) = timeline::get_pdu(event_id).await {
-                        subgraph.extend(pdu.auth_events.iter().cloned());
-                        subgraph.extend(pdu.prev_events.iter().cloned());
-                    }
-                }
-                let subgraph = events::table
-                    .filter(events::id.eq_any(subgraph))
-                    .filter(events::state_key.is_not_null())
-                    .select(events::id)
-                    .load::<OwnedEventId>(&mut connect())
-                    .await
-                    .ok()?
-                    .into_iter()
-                    .collect::<HashSet<_>>();
-                Some(subgraph)
-            }
+            let conflicted_seeds: HashSet<OwnedEventId> = map.values().flatten().cloned().collect();
+            let room_id = room_id.to_owned();
+            async move { load_conflicted_state_subgraph(&room_id, conflicted_seeds).await }
         },
     )
     .await
@@ -398,23 +465,15 @@ async fn resolve_fork_extremities(
         &async |event_id| {
             timeline::get_pdu(&event_id)
                 .await
+                .ok()
+                .filter(|s| &*s.room_id == room_id)
                 .map(|s| s.pdu)
-                .map_err(|_| StateError::other("missing pdu 5"))
+                .ok_or_else(|| StateError::other("missing pdu 5"))
         },
         |map| {
-            // Snapshot the event ids synchronously so the returned future owns its
-            // data (no borrow of `map` across the await, no blocking the runtime).
-            let event_ids: Vec<OwnedEventId> = map.values().flatten().cloned().collect();
-            async move {
-                let mut subgraph = HashSet::new();
-                for event_id in &event_ids {
-                    if let Ok(pdu) = timeline::get_pdu(event_id).await {
-                        subgraph.extend(pdu.auth_events.iter().cloned());
-                        subgraph.extend(pdu.prev_events.iter().cloned());
-                    }
-                }
-                Some(subgraph)
-            }
+            let conflicted_seeds: HashSet<OwnedEventId> = map.values().flatten().cloned().collect();
+            let room_id = room_id.to_owned();
+            async move { load_conflicted_state_subgraph(&room_id, conflicted_seeds).await }
         },
     )
     .await;
@@ -923,6 +982,30 @@ mod tests {
                 .await
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn conflicted_state_subgraph_includes_multi_hop_auth_paths_and_excludes_dangling_ancestors() {
+        let id = |s: &str| EventId::parse(s).unwrap();
+        let seeds: HashSet<OwnedEventId> =
+            [id("$seed_top"), id("$seed_bottom")].into_iter().collect();
+        let adj: HashMap<OwnedEventId, Vec<OwnedEventId>> = [
+            (id("$seed_top"), vec![id("$mid_1"), id("$unrelated_branch")]),
+            (id("$mid_1"), vec![id("$mid_2")]),
+            (id("$mid_2"), vec![id("$seed_bottom"), id("$root_create")]),
+            (id("$seed_bottom"), vec![id("$root_create")]),
+            (id("$unrelated_branch"), vec![id("$root_create")]),
+            (id("$root_create"), vec![]),
+        ]
+        .into_iter()
+        .collect();
+
+        let subgraph = super::compute_conflicted_state_subgraph_from_adj(&seeds, &adj);
+        assert_eq!(
+            subgraph,
+            [id("$mid_1"), id("$mid_2")].into_iter().collect(),
+            "only intermediate auth-chain events on directed paths between conflicted seeds belong in the subgraph"
         );
     }
 }

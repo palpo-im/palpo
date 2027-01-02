@@ -440,7 +440,7 @@ async fn send_knock(
     let origin = depot.origin()?;
     let body: SendKnockReqBody = body.into_inner();
 
-    if args.room_id.is_remote() {
+    if !room::is_server_joined(&config::get().server_name, &args.room_id).await? {
         return Err(MatrixError::not_found("room is unknown to this server").into());
     }
 
@@ -457,6 +457,12 @@ async fn send_knock(
         // Event could not be converted to canonical json
         return Err(MatrixError::invalid_param("could not convert event to canonical json").into());
     };
+    if event_id != args.event_id {
+        return Err(
+            MatrixError::invalid_param("knock event_id does not match path event_id").into(),
+        );
+    }
+    crate::event::validate_pdu_room_id_field(&args.room_id, &room_version, &value)?;
 
     let event_type: StateEventType = serde_json::from_value(
         value

@@ -817,6 +817,18 @@ async fn upgrade(
             new_power_levels_event_content.users.remove(creator);
         }
         new_power_levels_event_content.users.remove(sender_id);
+        if !old_version_rules
+            .authorization
+            .explicitly_privilege_room_creators
+        {
+            let tombstone_pl = new_power_levels_event_content
+                .events
+                .entry(TimelineEventType::RoomTombstone)
+                .or_insert(150);
+            if *tombstone_pl <= 100 {
+                *tombstone_pl = 150;
+            }
+        }
     } else if old_power_levels.for_user(sender_id)
         == crate::core::events::room::power_levels::UserPowerLevel::Infinite
         || old_version_rules

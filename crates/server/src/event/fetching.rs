@@ -24,7 +24,7 @@ use crate::exts::*;
 use crate::room::state::StateFieldIds;
 use crate::room::timeline;
 use crate::sending::send_federation_request;
-use crate::{AppError, AppResult, OptionalExtension as _, PduEvent, SnPduEvent, room};
+use crate::{AppError, AppResult, MatrixError, OptionalExtension as _, PduEvent, SnPduEvent, room};
 
 pub(crate) const MAX_MISSING_EVENTS_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_EVENT_AUTH_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
@@ -598,14 +598,21 @@ pub async fn fetch_and_process_event(
     event_id: &EventId,
 ) -> AppResult<()> {
     let res_body = fetch_event(remote_server, event_id).await?;
-    let Some(outlier_pdu) = process_to_outlier_pdu(
-        remote_server,
-        event_id,
-        room_id,
-        room_version_id,
-        serde_json::from_str(res_body.pdu.get())?,
-    )
-    .await?
+    let (fetched_event_id, value) = parse_fetched_pdu(room_id, room_version_id, &res_body.pdu)?;
+    if fetched_event_id != event_id {
+        warn!(
+            %remote_server,
+            %room_id,
+            requested = %event_id,
+            computed = %fetched_event_id,
+            "rejecting fetched event whose reference hash does not match requested event_id"
+        );
+        return Err(
+            MatrixError::bad_json("fetched PDU reference hash does not match event_id").into(),
+        );
+    }
+    let Some(outlier_pdu) =
+        process_to_outlier_pdu(remote_server, event_id, room_id, room_version_id, value).await?
     else {
         return Ok(());
     };
