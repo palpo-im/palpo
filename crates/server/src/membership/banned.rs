@@ -21,13 +21,9 @@ pub async fn banned_room_check(
     let conf = crate::config::get();
     if let Some(room_id) = room_id {
         if data::room::is_disabled(room_id).await?
-            || (room_id.server_name().is_ok()
-                && conf.forbidden_remote_server_names.is_match(
-                    room_id
-                        .server_name()
-                        .expect("room server name checked exists")
-                        .host(),
-                ))
+            || room_id
+                .server_name()
+                .is_ok_and(|room_server| conf.is_forbidden_remote_server(room_server))
         {
             warn!(
                 "User {user_id} who is not an admin attempted to send an invite for or \
@@ -58,9 +54,7 @@ pub async fn banned_room_check(
             );
         }
     } else if let Some(server_name) = server_name
-        && conf
-            .forbidden_remote_server_names
-            .is_match(server_name.host())
+        && conf.is_forbidden_remote_server(server_name)
     {
         warn!(
             "User {user_id} who is not an admin tried joining a room which has the server \

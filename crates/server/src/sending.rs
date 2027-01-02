@@ -129,6 +129,113 @@ fn should_send_federation_target(
     server != own_server_name && federation.is_server_allowed(server)
 }
 
+fn should_send_to_remote_server(server: &ServerName, conf: &ServerConfig) -> bool {
+    should_send_federation_target(server, &conf.server_name, &conf.federation)
+        && !conf.is_forbidden_remote_server(server)
+}
+
+pub async fn filter_room_acl_servers(
+    room_id: &RoomId,
+    servers: impl IntoIterator<Item = OwnedServerName>,
+) -> Vec<OwnedServerName> {
+    let current_acl = load_current_room_acl(room_id).await;
+    servers
+        .into_iter()
+        .filter(|server| {
+            let allowed = server_allowed_for_pdu_delivery(server, false, None, current_acl.as_ref());
+            if !allowed {
+                debug!(%room_id, %server, "skipping outbound delivery to server denied by room ACL");
+            }
+            allowed
+        })
+        .collect()
+}
+
+pub async fn filter_room_acl_servers_for_pdu(
+    room_id: &RoomId,
+    pdu_id: &EventId,
+    servers: impl IntoIterator<Item = OwnedServerName>,
+) -> Vec<OwnedServerName> {
+    let is_acl_state_event = crate::room::timeline::get_pdu(pdu_id)
+        .await
+        .is_ok_and(|pdu| {
+            pdu.event_ty == crate::core::events::TimelineEventType::RoomServerAcl
+                && pdu.state_key.as_deref() == Some("")
+        });
+    let before_acl = if is_acl_state_event {
+        load_before_pdu_room_acl(pdu_id).await
+    } else {
+        None
+    };
+    let current_acl = load_current_room_acl(room_id).await;
+
+    servers
+        .into_iter()
+        .filter(|server| {
+            let allowed = server_allowed_for_pdu_delivery(
+                server,
+                is_acl_state_event,
+                before_acl.as_ref(),
+                current_acl.as_ref(),
+            );
+            if !allowed {
+                debug!(
+                    %room_id,
+                    %pdu_id,
+                    %server,
+                    "skipping outbound PDU delivery to server denied by room ACL"
+                );
+            }
+            allowed
+        })
+        .collect()
+}
+
+async fn load_current_room_acl(
+    room_id: &RoomId,
+) -> Option<crate::core::events::room::server_acl::RoomServerAclEventContent> {
+    let acl_event = crate::room::get_state(
+        room_id,
+        &crate::core::events::StateEventType::RoomServerAcl,
+        "",
+        None,
+    )
+    .await
+    .ok()?;
+    acl_event.get_content().ok()
+}
+
+async fn load_before_pdu_room_acl(
+    pdu_id: &EventId,
+) -> Option<crate::core::events::room::server_acl::RoomServerAclEventContent> {
+    let before_frame_id = crate::room::state::get_pdu_before_frame_id(pdu_id)
+        .await
+        .ok()?;
+    let acl_event = crate::room::state::get_state(
+        before_frame_id,
+        &crate::core::events::StateEventType::RoomServerAcl,
+        "",
+    )
+    .await
+    .ok()?;
+    acl_event.get_content().ok()
+}
+
+fn server_allowed_for_pdu_delivery(
+    server: &ServerName,
+    is_acl_state_event: bool,
+    before_acl: Option<&crate::core::events::room::server_acl::RoomServerAclEventContent>,
+    current_acl: Option<&crate::core::events::room::server_acl::RoomServerAclEventContent>,
+) -> bool {
+    let current_allows = current_acl.is_none_or(|acl| acl.is_allowed(server));
+    if is_acl_state_event {
+        let before_allows = before_acl.is_none_or(|acl| acl.is_allowed(server));
+        before_allows || current_allows
+    } else {
+        current_allows
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum OutgoingKind {
     Appservice(String),
@@ -306,8 +413,12 @@ pub(crate) fn thumbnail_location_client() -> reqwest::Client {
 }
 
 pub(crate) fn build_well_known_client(conf: &ServerConfig) -> reqwest::Client {
-    restricted_client_builder(conf, 10, false)
+    restricted_client_builder(conf, 3, false)
         .expect("failed to configure discovery client")
+        .connect_timeout(Duration::from_millis(
+            conf.http_client.well_known_conn_timeout,
+        ))
+        .timeout(Duration::from_millis(conf.http_client.well_known_timeout))
         .build()
         .expect("failed to build discovery client")
 }
@@ -521,8 +632,13 @@ pub async fn send_pdu_room(
         .collect::<Vec<_>>();
     servers.sort_unstable();
     servers.dedup();
-    let servers = servers.into_iter().filter(|s| !ignore_servers.contains(s));
-    send_pdu_servers(servers, pdu_id).await
+    let servers = filter_room_acl_servers_for_pdu(
+        room_id,
+        pdu_id,
+        servers.into_iter().filter(|s| !ignore_servers.contains(s)),
+    )
+    .await;
+    send_pdu_servers(servers.into_iter(), pdu_id).await
 }
 
 #[tracing::instrument(skip(servers, pdu_id), level = "debug")]
@@ -537,7 +653,7 @@ pub async fn send_pdu_servers<S: Iterator<Item = OwnedServerName>>(
             if server == conf.server_name {
                 warn!("not sending pdu to ourself: {server}");
                 None
-            } else if !should_send_federation_target(&server, &conf.server_name, &conf.federation) {
+            } else if !should_send_to_remote_server(&server, conf) {
                 debug!("not sending pdu to denied server: {server}");
                 None
             } else {
@@ -571,6 +687,7 @@ pub async fn send_edu_room(room_id: &RoomId, edu: &Edu) -> AppResult<()> {
         .select(room_joined_servers::server_id)
         .load::<OwnedServerName>(&mut crate::data::db())
         .await?;
+    let servers = filter_room_acl_servers(room_id, servers).await;
     send_edu_servers(servers.into_iter(), edu).await
 }
 
@@ -587,7 +704,7 @@ pub async fn send_edu_servers<S: Iterator<Item = OwnedServerName>>(
     let requests = servers
         .into_iter()
         .filter(|server| {
-            if !should_send_federation_target(server, &conf.server_name, &conf.federation) {
+            if !should_send_to_remote_server(server, conf) {
                 debug!("not sending edu to denied server: {server}");
                 return false;
             }
@@ -625,7 +742,7 @@ pub async fn wake_servers<S: Iterator<Item = OwnedServerName>>(
 ) -> AppResult<()> {
     let conf = config::get();
     for server in servers {
-        if !should_send_federation_target(&server, &conf.server_name, &conf.federation) {
+        if !should_send_to_remote_server(&server, conf) {
             debug!("not waking denied server: {server}");
             continue;
         }
@@ -662,13 +779,7 @@ pub async fn send_edu_server(server: &ServerName, edu: &Edu) -> AppResult<()> {
         .map_err(|e| AppError::internal(format!("failed to serialize edu: {e}")))?;
 
     let conf = config::get();
-    if !should_send_federation_target(server, &conf.server_name, &conf.federation) {
-        debug!("not sending edu to denied server: {server}");
-        return Ok(());
-    }
-
-    let conf = config::get();
-    if !should_send_federation_target(server, &conf.server_name, &conf.federation) {
+    if !should_send_to_remote_server(server, conf) {
         debug!("not sending edu to denied server: {server}");
         return Ok(());
     }
@@ -688,13 +799,7 @@ pub async fn send_reliable_edu(server: &ServerName, edu: &Edu, id: &str) -> AppR
         .map_err(|e| AppError::internal(format!("failed to serialize edu: {e}")))?;
 
     let conf = config::get();
-    if !should_send_federation_target(server, &conf.server_name, &conf.federation) {
-        debug!("not sending reliable edu to denied server: {server}");
-        return Ok(());
-    }
-
-    let conf = config::get();
-    if !should_send_federation_target(server, &conf.server_name, &conf.federation) {
+    if !should_send_to_remote_server(server, conf) {
         debug!("not sending reliable edu to denied server: {server}");
         return Ok(());
     }
@@ -1100,9 +1205,9 @@ pub async fn send_federation_request(
     request: reqwest::Request,
     timeout_secs: Option<u64>,
 ) -> AppResult<reqwest::Response> {
-    if !crate::config::get()
-        .federation
-        .is_server_allowed(destination)
+    let conf = crate::config::get();
+    if !conf.federation.is_server_allowed(destination)
+        || conf.is_forbidden_remote_server(destination)
     {
         return Err(AppError::public(format!(
             "Federation with server {destination} is not allowed by policy"
@@ -1860,6 +1965,59 @@ mod tests {
             &OwnedServerName::try_from("elsewhere.test").unwrap(),
             &own_server,
             &allow_only
+        ));
+    }
+
+    #[test]
+    fn outbound_acl_filter_delivers_acl_transition_to_affected_server_then_blocks_subsequent_events()
+     {
+        use crate::core::events::room::server_acl::RoomServerAclEventContent;
+
+        let hs2 = ServerName::parse("hs2").unwrap();
+        let ban_hs2: RoomServerAclEventContent = serde_json::from_value(serde_json::json!({
+            "allow": ["*"],
+            "deny": ["hs2"],
+            "allow_ip_literals": true,
+        }))
+        .unwrap();
+        let allow_all: RoomServerAclEventContent = serde_json::from_value(serde_json::json!({
+            "allow": ["*"],
+            "deny": [],
+            "allow_ip_literals": true,
+        }))
+        .unwrap();
+
+        // 1. Initial ACL event banning hs2 must still be delivered to hs2 (before_acl = None).
+        assert!(server_allowed_for_pdu_delivery(
+            &hs2,
+            true,
+            None,
+            Some(&ban_hs2),
+        ));
+
+        // 2. Subsequent regular timeline/state events after hs2 is banned must NOT be delivered.
+        assert!(!server_allowed_for_pdu_delivery(
+            &hs2,
+            false,
+            None,
+            Some(&ban_hs2),
+        ));
+
+        // 3. Another ACL update while hs2 remains banned in both before and current state stays
+        //    blocked.
+        assert!(!server_allowed_for_pdu_delivery(
+            &hs2,
+            true,
+            Some(&ban_hs2),
+            Some(&ban_hs2),
+        ));
+
+        // 4. An ACL update that unbans hs2 is delivered to hs2.
+        assert!(server_allowed_for_pdu_delivery(
+            &hs2,
+            true,
+            Some(&ban_hs2),
+            Some(&allow_all),
         ));
     }
 }

@@ -60,7 +60,7 @@ async fn query_keys(
             Some(authed.user_id()),
             &body.device_keys,
             |u| u == authed.user_id(),
-            false,
+            true,
         )
         .await?,
     )

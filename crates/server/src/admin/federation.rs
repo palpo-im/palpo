@@ -43,12 +43,29 @@ pub(super) async fn fetch_support_well_known(
     ctx: &Context<'_>,
     server_name: OwnedServerName,
 ) -> AppResult<()> {
-    let response = sending::default_client()
-        .get(format!("https://{server_name}/.well-known/matrix/support"))
-        .send()
-        .await?;
+    let conf = config::get();
+    if conf.is_forbidden_remote_server(&server_name)
+        || !conf.federation.is_server_allowed(&server_name)
+    {
+        return Err(AppError::public(
+            "Federation with this server is forbidden by policy.",
+        ));
+    }
+    let url = url::Url::parse(&format!("https://{server_name}/.well-known/matrix/support"))
+        .map_err(|_| AppError::public("Invalid support well-known URL."))?;
+    crate::utils::url_guard::ensure_safe_outbound_url(&url)?;
 
-    let text = response.text().await?;
+    let response = sending::well_known_client().get(url).send().await?;
+    if !response.status().is_success() {
+        return Err(AppError::public(format!(
+            "Support well-known request returned HTTP {}.",
+            response.status()
+        )));
+    }
+
+    let bytes = crate::utils::read_response_limited(response, 4096).await?;
+    let text = String::from_utf8(bytes.to_vec())
+        .map_err(|_| AppError::public("Response text/body is not valid UTF-8."))?;
 
     if text.is_empty() {
         return Err(AppError::public("Response text/body is empty."));

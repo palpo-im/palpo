@@ -12,7 +12,7 @@ use super::{
     WellKnownConfig,
 };
 use crate::core::serde::{default_false, default_true};
-use crate::core::{OwnedRoomOrAliasId, OwnedServerName, RoomVersionId};
+use crate::core::{OwnedRoomOrAliasId, OwnedServerName, RoomVersionId, ServerName};
 use crate::env_vars::required_var;
 use crate::macros::config_example;
 use crate::utils::sys;
@@ -949,6 +949,16 @@ impl ServerConfig {
         } else {
             None
         }
+    }
+
+    pub fn is_forbidden_remote_server(&self, server: &ServerName) -> bool {
+        let raw_host = server.host();
+        let normalized_host = raw_host.trim_end_matches('.').to_ascii_lowercase();
+        self.forbidden_remote_server_names.is_match(raw_host)
+            || self
+                .forbidden_remote_server_names
+                .is_match(&normalized_host)
+            || self.forbidden_remote_server_names.is_match(server.as_str())
     }
 
     pub fn well_known_client(&self) -> String {

@@ -124,10 +124,17 @@ pub enum WildCardedDomain {
 }
 impl WildCardedDomain {
     pub fn matches(&self, domain: &str) -> bool {
+        let normalized_domain = domain.trim_end_matches('.').to_ascii_lowercase();
         match self {
             WildCardedDomain::WildCard => true,
-            WildCardedDomain::WildCarded(d) => domain.ends_with(d),
-            WildCardedDomain::Exact(d) => domain == d,
+            WildCardedDomain::WildCarded(d) => {
+                let normalized_pattern = d.trim_end_matches('.').to_ascii_lowercase();
+                normalized_domain.ends_with(&normalized_pattern)
+            }
+            WildCardedDomain::Exact(d) => {
+                let normalized_pattern = d.trim_end_matches('.').to_ascii_lowercase();
+                normalized_domain == normalized_pattern
+            }
         }
     }
     pub fn more_specific_than(&self, other: &Self) -> bool {

@@ -12,7 +12,9 @@ use crate::core::federation::key::{
 use crate::core::identifiers::*;
 use crate::data::schema::*;
 use crate::exts::*;
-use crate::{AuthArgs, CjsonResult, JsonResult, MatrixError, cjson_ok, data, json_ok};
+use crate::{
+    AuthArgs, CjsonResult, JsonResult, MatrixError, cjson_ok, config, data, hoops, json_ok,
+};
 
 #[cfg(test)]
 #[path = "user_review_tests.rs"]
@@ -20,6 +22,7 @@ mod review_tests;
 
 pub fn router() -> Router {
     Router::with_path("user")
+        .hoop(hoops::limit_rate)
         .push(
             Router::with_path("keys")
                 .push(Router::with_path("claim").post(claim_keys))
@@ -35,7 +38,9 @@ pub fn router() -> Router {
 async fn claim_keys(
     _aa: AuthArgs,
     body: JsonBody<ClaimKeysReqBody>,
+    depot: &mut Depot,
 ) -> CjsonResult<ClaimKeysResBody> {
+    let _origin = depot.origin()?;
     if body.one_time_keys.keys().any(|user_id| !user_id.is_local()) {
         return Err(MatrixError::invalid_param("User does not belong to this server.").into());
     }
@@ -62,7 +67,7 @@ async fn query_keys(
         None,
         &body.device_keys,
         |u| u.server_name() == origin,
-        false,
+        config::get().federation.allow_device_name,
     )
     .await?;
 
@@ -92,6 +97,7 @@ async fn get_devices(
     }
     let stream_id = data::user::key::device_list_stream_id(&user_id).await?;
 
+    let allow_device_name = config::get().federation.allow_device_name;
     let mut devices = vec![];
     let devices_and_names = user_devices::table
         .filter(user_devices::user_id.eq(&user_id))
@@ -101,13 +107,21 @@ async fn get_devices(
     for (device_id, display_name) in devices_and_names {
         // A login creates its device before uploading identity keys. It must
         // not make the whole user's federation device list unavailable.
-        let Some(keys) = data::user::get_device_keys_and_sigs(&user_id, &device_id).await? else {
+        let Some(mut keys) = data::user::get_device_keys_and_sigs(&user_id, &device_id).await?
+        else {
             continue;
         };
+        if !allow_device_name {
+            keys.unsigned.device_display_name = None;
+        }
         devices.push(Device {
             keys,
             device_id,
-            device_display_name: display_name,
+            device_display_name: if allow_device_name {
+                display_name
+            } else {
+                None
+            },
         })
     }
 
@@ -118,9 +132,17 @@ async fn get_devices(
         && !devices
             .iter()
             .any(|device| device.device_id == dehydrated_id)
-        && let Some(keys) = data::user::get_device_keys_and_sigs(&user_id, &dehydrated_id).await?
+        && let Some(mut keys) =
+            data::user::get_device_keys_and_sigs(&user_id, &dehydrated_id).await?
     {
-        let device_display_name = keys.unsigned.device_display_name.clone();
+        if !allow_device_name {
+            keys.unsigned.device_display_name = None;
+        }
+        let device_display_name = if allow_device_name {
+            keys.unsigned.device_display_name.clone()
+        } else {
+            None
+        };
         devices.push(Device {
             keys,
             device_id: dehydrated_id,

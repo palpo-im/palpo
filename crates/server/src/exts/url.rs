@@ -540,7 +540,10 @@ async fn request_well_known(destination: &str) -> Option<(String, Instant)> {
 
     let host = || {
         let body: serde_json::Value = serde_json::from_slice(&body).ok()?;
-        body.get("m.server")?.as_str().map(ToOwned::to_owned)
+        let raw_server = body.get("m.server")?.as_str()?.trim();
+        crate::core::ServerName::parse(raw_server)
+            .ok()
+            .map(|s| s.as_str().to_owned())
     };
 
     host().map(|host| (host, Instant::now() + cache_for))

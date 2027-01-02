@@ -480,17 +480,6 @@ pub async fn invite_user(
         };
         let room_version_id = room::get_version(room_id).await?;
 
-        crate::membership::update_membership(
-            &pdu.event_id,
-            pdu.event_sn,
-            room_id,
-            invitee_id,
-            MembershipState::Invite,
-            inviter_id,
-            Some(invite_room_state.clone()),
-        )
-        .await?;
-
         let invite_request = crate::core::federation::membership::invite_user_request_v2(
             &invitee_id.server_name().origin().await,
             InviteUserReqArgs {
@@ -535,6 +524,34 @@ pub async fn invite_user(
             ))
             .into());
         }
+
+        crate::server_key::verify_event_for_server(
+            &value,
+            &room_version_id,
+            invitee_id.server_name(),
+        )
+        .await
+        .map_err(|e| {
+            warn!(
+                "invite response from {} failed countersignature verification: {e}",
+                invitee_id.server_name()
+            );
+            MatrixError::bad_json(format!(
+                "server `{}` returned invite event without valid countersignature",
+                invitee_id.server_name()
+            ))
+        })?;
+
+        crate::membership::update_membership(
+            &pdu.event_id,
+            pdu.event_sn,
+            room_id,
+            invitee_id,
+            MembershipState::Invite,
+            inviter_id,
+            Some(invite_room_state.clone()),
+        )
+        .await?;
 
         // This invite originated locally and its event ID was verified above.
         // Do not depend on a legacy origin field in the countersigned response.
