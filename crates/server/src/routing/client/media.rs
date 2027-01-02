@@ -62,7 +62,7 @@ async fn stream_stored_media(
     key: &str,
     content_type: &str,
     filename: Option<&str>,
-    cross_origin_resource_policy: bool,
+    _cross_origin_resource_policy: bool,
     res: &mut Response,
 ) -> AppResult<bool> {
     // Proxy S3 reads too: redirect headers cannot constrain the object's response.
@@ -73,9 +73,6 @@ async fn stream_stored_media(
     };
     let content_length = stat.content_length();
     if content_length == 0 {
-        if cross_origin_resource_policy {
-            res.add_header("Cross-Origin-Resource-Policy", "cross-origin", true)?;
-        }
         apply_download_headers(res, content_type, filename)?;
         res.add_header(CONTENT_LENGTH, "0", true)?;
         res.body = ResBody::Once(bytes::Bytes::new());
@@ -95,9 +92,6 @@ async fn stream_stored_media(
         Err(e) if e.kind() == opendal::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e.into()),
     };
-    if cross_origin_resource_policy {
-        res.add_header("Cross-Origin-Resource-Policy", "cross-origin", true)?;
-    }
     apply_download_headers(res, content_type, filename)?;
     res.add_header(CONTENT_LENGTH, content_length.to_string(), true)?;
     res.stream(stream);
@@ -198,6 +192,7 @@ async fn get_content_inner(
     req: &mut Request,
     res: &mut Response,
 ) -> AppResult<()> {
+    crate::media::validate_media_id(media_id)?;
     if let Some(metadata) = crate::data::media::get_metadata(server_name, media_id).await? {
         let content_type = if requested_filename.is_some() {
             if let Some(content_type) = metadata.content_type.as_deref() {
@@ -336,6 +331,7 @@ pub async fn upload_content(
     depot: &mut Depot,
 ) -> EmptyResult {
     let conf = crate::config::get();
+    crate::media::validate_media_id(&args.media_id)?;
     let owner = depot.authed_info()?.user_id().to_owned();
     let started_at = UnixMillis::now();
     if args.server_name != conf.server_name {
@@ -453,7 +449,9 @@ async fn get_thumbnail_inner(
     req: &mut Request,
     res: &mut Response,
 ) -> AppResult<()> {
+    crate::media::validate_media_id(&args.media_id)?;
     crate::media::validate_thumbnail_dimensions(args.width, args.height)?;
+    crate::media::validate_resize_method(args.method.as_ref())?;
 
     match crate::media::cached_thumbnail(&args.server_name, &args.media_id, args.width, args.height)
         .await
@@ -551,7 +549,34 @@ async fn get_thumbnail_inner(
             media_id: &args.media_id,
         };
         if authenticated {
-            let dim = Dimension::new(args.width, args.height, args.method.clone());
+            let (norm_w, norm_h, default_crop) =
+                crate::media::thumbnail_properties(args.width, args.height)
+                    .unwrap_or((800, 600, false));
+            if (norm_w, norm_h) != (width, height)
+                && let Some(DbThumbnail {
+                    id, content_type, ..
+                }) = crate::media::cached_thumbnail(
+                    &args.server_name,
+                    &args.media_id,
+                    norm_w,
+                    norm_h,
+                )
+                .await?
+            {
+                let key = thumbnail_storage_key(&args.server_name, &args.media_id, id);
+                let ct = content_type
+                    .as_deref()
+                    .unwrap_or("application/octet-stream");
+                if stream_stored_media(&key, ct, None, true, res).await? {
+                    return Ok(());
+                }
+            }
+            let method = args.method.clone().unwrap_or(if default_crop {
+                crate::core::media::ResizeMethod::Crop
+            } else {
+                crate::core::media::ResizeMethod::Scale
+            });
+            let dim = Dimension::new(norm_w, norm_h, Some(method));
             let meta = fetch_remote_thumbnail(&mxc, None, None, args.timeout_ms, &dim).await?;
             let bytes = meta
                 .content
@@ -561,7 +586,6 @@ async fn get_thumbnail_inner(
                 .as_deref()
                 .unwrap_or("application/octet-stream");
             apply_download_headers(res, content_type, None)?;
-            res.add_header("Cross-Origin-Resource-Policy", "cross-origin", true)?;
             res.body = ResBody::Once(bytes.into());
             return Ok(());
         }
@@ -571,17 +595,21 @@ async fn get_thumbnail_inner(
         let _remote_permit = crate::media::admit_remote_download()?;
 
         let origin = args.server_name.origin().await;
-        let mut url = Url::parse(&format!(
-            "{}/_matrix/media/v3/thumbnail/{}/{}",
-            origin, args.server_name, args.media_id
-        ))?;
-        {
-            let mut query = url.query_pairs_mut();
-            query.append_pair("width", &args.width.to_string());
-            query.append_pair("height", &args.height.to_string());
-            query.append_pair("timeout_ms", &args.timeout_ms.as_millis().to_string());
-        }
-        let request = crate::sending::get(url).into_inner();
+        let request = crate::core::media::thumbnail_request(
+            &origin,
+            &args.server_name,
+            crate::core::media::ThumbnailReqArgs {
+                server_name: args.server_name.clone(),
+                media_id: args.media_id.clone(),
+                method: args.method.clone(),
+                width: args.width,
+                height: args.height,
+                allow_remote: false,
+                timeout_ms: args.timeout_ms,
+                allow_redirect: false,
+            },
+        )?
+        .into_inner();
         let response =
             crate::sending::send_federation_request(&args.server_name, request, None).await?;
         // A remote homeserver must not set cookies, redirects or browser

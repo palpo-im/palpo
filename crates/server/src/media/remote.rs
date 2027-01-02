@@ -19,7 +19,6 @@ use crate::core::identifiers::*;
 use crate::core::{MatrixError, Mxc, ServerName, UserId};
 use crate::data::schema::*;
 use crate::exts::*;
-use crate::utils::content_disposition::make_content_disposition;
 use crate::utils::read_response_limited;
 use crate::{AppError, AppResult, config};
 
@@ -326,6 +325,7 @@ pub async fn fetch_remote_content(
     res: &mut Response,
 ) -> AppResult<()> {
     res.add_header("X-Content-Type-Options", "nosniff", true)?;
+    crate::media::validate_media_id(media_id)?;
     check_fetch_authorized(&Mxc {
         server_name,
         media_id,
@@ -418,24 +418,15 @@ pub async fn fetch_remote_content(
 
     let content_type = content
         .content_type
-        .filter(|content_type| !content_type.is_empty())
-        .unwrap_or_else(|| mime::APPLICATION_OCTET_STREAM.to_string());
-    // Keep the filename the remote server sent, but decide for ourselves
-    // whether the file may be displayed inline.
-    let content_disposition = make_content_disposition(
-        None,
-        Some(&content_type),
-        requested_filename.or_else(|| {
-            content
-                .content_disposition
-                .as_ref()
-                .and_then(|disposition| disposition.filename.as_deref())
-        }),
-    );
-
-    res.add_header(CONTENT_TYPE, &content_type, true)?;
-    res.add_header(CONTENT_DISPOSITION, content_disposition.to_string(), true)?;
-    res.add_header("Cross-Origin-Resource-Policy", "cross-origin", true)?;
+        .as_deref()
+        .unwrap_or(mime::APPLICATION_OCTET_STREAM.as_ref());
+    let filename = requested_filename.or_else(|| {
+        content
+            .content_disposition
+            .as_ref()
+            .and_then(|disposition| disposition.filename.as_deref())
+    });
+    crate::utils::content_disposition::apply_download_headers(res, content_type, filename)?;
     res.status_code(StatusCode::OK);
     let file = bytes::Bytes::from(content.file);
     res.stream(budgeted_stream_guarded(
@@ -459,9 +450,14 @@ fn apply_legacy_response_headers(
         .filter(|value| !value.is_empty());
 
     if !status.is_success() {
-        if let Some(content_type) = content_type {
-            res.add_header(CONTENT_TYPE, content_type, true)?;
-        }
+        let safe_ct = crate::utils::content_disposition::sanitize_media_content_type(content_type);
+        res.add_header(CONTENT_TYPE, safe_ct, true)?;
+        res.add_header(
+            "Content-Security-Policy",
+            crate::utils::content_disposition::MEDIA_CONTENT_SECURITY_POLICY,
+            true,
+        )?;
+        res.add_header("X-Content-Type-Options", "nosniff", true)?;
         return Ok(());
     }
 
@@ -471,16 +467,11 @@ fn apply_legacy_response_headers(
         .and_then(|value| value.to_str().ok())
         .and_then(|value| ContentDisposition::from_str(value).ok())
         .and_then(|disposition| disposition.filename);
-    let content_disposition = make_content_disposition(
-        None,
-        Some(content_type),
+    crate::utils::content_disposition::apply_download_headers(
+        res,
+        content_type,
         requested_filename.or(remote_filename.as_deref()),
-    );
-
-    res.add_header(CONTENT_TYPE, content_type, true)?;
-    res.add_header(CONTENT_DISPOSITION, content_disposition.to_string(), true)?;
-    res.add_header("Cross-Origin-Resource-Policy", "cross-origin", true)?;
-    Ok(())
+    )
 }
 
 /// Read a federation media response, unwrapping the `multipart/mixed` body the
@@ -574,6 +565,7 @@ pub async fn fetch_remote_thumbnail(
     timeout_ms: Duration,
     dim: &Dimension,
 ) -> AppResult<FileMeta> {
+    crate::media::validate_media_id(mxc.media_id)?;
     let _permit = admit_download(REMOTE_DOWNLOADS.clone())?;
     check_fetch_authorized(mxc)?;
 
@@ -948,14 +940,13 @@ async fn save_fetched_thumbnail(
 
 pub(crate) fn check_fetch_authorized(mxc: &Mxc<'_>) -> AppResult<()> {
     let conf = config::get();
-    if conf
-        .media
-        .prevent_downloads_from
-        .is_match(mxc.server_name.host())
-        || conf
-            .forbidden_remote_server_names
-            .is_match(mxc.server_name.host())
-    {
+    let raw_host = mxc.server_name.host();
+    let normalized = raw_host.trim_end_matches('.').to_ascii_lowercase();
+    let blocked = [&raw_host, &normalized.as_str()].iter().any(|host| {
+        conf.media.prevent_downloads_from.is_match(host)
+            || conf.forbidden_remote_server_names.is_match(host)
+    });
+    if blocked {
         // we'll lie to the client and say the blocked server's media was not found and
         // log. the client has no way of telling anyways so this is a security bonus.
         warn!(%mxc, "Received request for media on blocklisted server");

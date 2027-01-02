@@ -221,13 +221,16 @@ async fn run() {
             "refresh",
             "access-control-allow-origin",
             "access-control-allow-credentials",
-            "content-security-policy",
         ] {
             assert!(
                 !response.headers().contains_key(header),
                 "forwarded {header}"
             );
         }
+        assert_eq!(
+            response.headers()["Content-Security-Policy"],
+            crate::utils::content_disposition::MEDIA_CONTENT_SECURITY_POLICY
+        );
         assert_eq!(response.headers()["X-Content-Type-Options"], "nosniff");
         assert_eq!(
             response.headers()["Cross-Origin-Resource-Policy"],

@@ -33,6 +33,25 @@ const ALLOWED_INLINE_CONTENT_TYPES: [&str; 26] = [
     "video/webm",
 ];
 
+pub(crate) const MEDIA_CONTENT_SECURITY_POLICY: &str =
+    "sandbox; default-src 'none'; script-src 'none'; form-action 'none'";
+
+/// Parse and normalize an untrusted `Content-Type` header value, falling back
+/// to `application/octet-stream` if it is malformed or contains multiple
+/// comma-separated media types.
+#[must_use]
+pub fn sanitize_media_content_type(content_type: Option<&str>) -> String {
+    let Some(raw) = content_type.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "application/octet-stream".to_owned();
+    };
+    if raw.contains(',') {
+        return "application/octet-stream".to_owned();
+    }
+    raw.parse::<mime::Mime>()
+        .map(|value| value.to_string())
+        .unwrap_or_else(|_| "application/octet-stream".to_owned())
+}
+
 /// Returns a Content-Disposition of `attachment` or `inline`, depending on the
 /// Content-Type against MSC2702 list of safe inline Content-Types
 /// (`ALLOWED_INLINE_CONTENT_TYPES`)
@@ -48,15 +67,17 @@ pub fn content_disposition_type(content_type: Option<&str>) -> ContentDispositio
         "ALLOWED_INLINE_CONTENT_TYPES is not sorted"
     );
 
-    let content_type: Cow<'_, str> = content_type
-        .split(';')
-        .next()
-        .unwrap_or(content_type)
-        .to_ascii_lowercase()
-        .into();
+    if content_type.contains(',') {
+        return ContentDispositionType::Attachment;
+    }
+
+    let essence: Cow<'_, str> = match content_type.trim().parse::<mime::Mime>() {
+        Ok(parsed) => parsed.essence_str().to_ascii_lowercase().into(),
+        Err(_) => return ContentDispositionType::Attachment,
+    };
 
     if ALLOWED_INLINE_CONTENT_TYPES
-        .binary_search(&content_type.as_ref())
+        .binary_search(&essence.as_ref())
         .is_ok()
     {
         ContentDispositionType::Inline
@@ -103,14 +124,17 @@ pub(crate) fn apply_download_headers(
     content_type: &str,
     filename: Option<&str>,
 ) -> crate::AppResult<()> {
-    let content_type = content_type
-        .parse::<mime::Mime>()
-        .map(|value| value.to_string())
-        .unwrap_or_else(|_| "application/octet-stream".to_owned());
+    let content_type = sanitize_media_content_type(Some(content_type));
     let disposition = make_content_disposition(None, Some(&content_type), filename);
     res.add_header("Content-Type", &content_type, true)?;
     res.add_header("Content-Disposition", disposition.to_string(), true)?;
     res.add_header("X-Content-Type-Options", "nosniff", true)?;
+    res.add_header(
+        "Content-Security-Policy",
+        MEDIA_CONTENT_SECURITY_POLICY,
+        true,
+    )?;
+    res.add_header("Cross-Origin-Resource-Policy", "cross-origin", true)?;
     Ok(())
 }
 
@@ -131,6 +155,41 @@ mod tests {
                 .as_deref(),
             Some("🐔")
         );
+    }
+
+    #[test]
+    fn comma_separated_content_type_never_renders_inline_and_sets_csp() {
+        use crate::core::http_headers::ContentDispositionType;
+
+        for smuggled in [
+            "text/plain; x=1, text/html",
+            "image/png, image/svg+xml",
+            "text/html",
+            "image/svg+xml",
+        ] {
+            assert_eq!(
+                super::content_disposition_type(Some(smuggled)),
+                ContentDispositionType::Attachment,
+                "{smuggled}"
+            );
+        }
+        assert_eq!(
+            super::sanitize_media_content_type(Some("text/plain; x=1, text/html")),
+            "application/octet-stream"
+        );
+        let mut res = salvo::Response::new();
+        super::apply_download_headers(&mut res, "text/plain; x=1, text/html", None).unwrap();
+        assert_eq!(res.headers()["Content-Type"], "application/octet-stream");
+        assert_eq!(res.headers()["Content-Disposition"], "attachment");
+        assert_eq!(
+            res.headers()["Content-Security-Policy"],
+            super::MEDIA_CONTENT_SECURITY_POLICY
+        );
+        assert_eq!(
+            res.headers()["Cross-Origin-Resource-Policy"],
+            "cross-origin"
+        );
+        assert_eq!(res.headers()["X-Content-Type-Options"], "nosniff");
     }
 
     #[test]

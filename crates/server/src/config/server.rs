@@ -1270,6 +1270,15 @@ impl ServerConfig {
         }
 
         self.url_preview.check();
+        #[cfg(not(any(target_os = "android", target_os = "fuchsia", target_os = "linux")))]
+        if matches!(
+            self.url_preview.bound_interface,
+            Some(either::Either::Right(_))
+        ) {
+            return Err(AppError::internal(
+                "url_preview.bound_interface interface names are only supported on Linux, Android, and Fuchsia; specify an IP address instead.",
+            ));
+        }
 
         // if let Some(Either::Right(_)) = self.url_preview_bound_interface.as_ref() {
         //     if !matches!(OS, "android" | "fuchsia" | "linux") {

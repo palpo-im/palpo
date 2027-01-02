@@ -3,7 +3,6 @@
 /// Retrieve content from the media store.
 use std::time::Duration;
 
-use reqwest::Url;
 #[cfg(feature = "openapi")]
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -26,10 +25,20 @@ use crate::{OwnedMxcUri, OwnedServerName};
 // };
 
 pub fn content_request(origin: &str, args: ContentReqArgs) -> SendResult<SendRequest> {
-    let url = Url::parse(&format!(
-        "{origin}/_matrix/media/v3/download/{}/{}?allow_remote={}&allow_redirect={}",
-        args.server_name, args.media_id, args.allow_remote, args.allow_redirect
-    ))?;
+    let mut url = crate::sending::build_url(
+        origin,
+        &[
+            "_matrix",
+            "media",
+            "v3",
+            "download",
+            args.server_name.as_str(),
+            &args.media_id,
+        ],
+    )?;
+    url.query_pairs_mut()
+        .append_pair("allow_remote", &args.allow_remote.to_string())
+        .append_pair("allow_redirect", &args.allow_redirect.to_string());
     Ok(crate::sending::get(url))
 }
 

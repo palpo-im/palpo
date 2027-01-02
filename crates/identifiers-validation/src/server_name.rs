@@ -23,10 +23,13 @@ pub fn validate(server_name: &str) -> Result<(), Error> {
     } else {
         #[allow(clippy::unnecessary_lazy_evaluations)]
         let end_of_host = server_name.find(':').unwrap_or_else(|| server_name.len());
+        let host = &server_name[..end_of_host];
 
-        if server_name[..end_of_host]
-            .bytes()
-            .any(|byte| !(byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'.'))
+        if host.starts_with('.')
+            || host.contains("..")
+            || host
+                .bytes()
+                .any(|byte| !(byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'.'))
         {
             return Err(Error::InvalidServerName);
         }
@@ -82,6 +85,13 @@ mod tests {
     fn accepts_ip_addresses_and_regular_hosts() {
         for name in ["example.org", "example.org:8448", "127.0.0.1", "[::1]:8448"] {
             assert!(validate(name).is_ok(), "{name}");
+        }
+        for invalid in [".", "..", ".example.org", "a..b.org", "..:8448"] {
+            assert_eq!(
+                validate(invalid),
+                Err(Error::InvalidServerName),
+                "{invalid}"
+            );
         }
     }
 }

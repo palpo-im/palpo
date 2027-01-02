@@ -277,6 +277,36 @@ pub fn thumbnail_properties(width: u32, height: u32) -> Option<(u32, u32, bool)>
 /// to defend against absurd inputs.
 pub const MAX_THUMBNAIL_DIMENSION: u32 = 2048;
 
+/// Upper bound on `media_id` byte length accepted at HTTP boundaries.
+pub const MAX_MEDIA_ID_LEN: usize = 255;
+
+/// Validate an incoming `media_id` path segment so it cannot contain URL or
+/// storage traversal characters (`/`, `\`, `?`, `#`, `%`, `.` or `..`).
+pub fn validate_media_id(media_id: &str) -> AppResult<()> {
+    if media_id.is_empty()
+        || media_id.len() > MAX_MEDIA_ID_LEN
+        || media_id == "."
+        || media_id == ".."
+        || !media_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
+    {
+        return Err(crate::MatrixError::invalid_param("Invalid media ID.").into());
+    }
+    Ok(())
+}
+
+/// Reject custom/unrecognized thumbnail resize methods so callers cannot
+/// multiply cache rows with arbitrary strings.
+pub fn validate_resize_method(method: Option<&crate::core::media::ResizeMethod>) -> AppResult<()> {
+    if matches!(method, Some(crate::core::media::ResizeMethod::_Custom(_))) {
+        return Err(
+            crate::MatrixError::invalid_param("Unsupported thumbnail resize method.").into(),
+        );
+    }
+    Ok(())
+}
+
 /// Reject thumbnail requests whose declared width or height is implausibly
 /// large. Returns `Err(M_INVALID_PARAM)` if either dimension exceeds
 /// [`MAX_THUMBNAIL_DIMENSION`].
@@ -1400,5 +1430,56 @@ mod database_media_publication_tests {
         .unwrap();
         assert_eq!(validated.map(|row| row.id), Some(id));
         holder.await.unwrap();
+    }
+
+    #[test]
+    fn media_id_and_resize_method_validation_rejects_traversal_and_custom_methods() {
+        for valid in ["abcDEF_123-xyz~9", "file.01", "a"] {
+            assert!(super::validate_media_id(valid).is_ok(), "{valid}");
+        }
+        for invalid in [
+            "",
+            ".",
+            "..",
+            "../state",
+            "a/b",
+            "a\\b",
+            "id?foo=1",
+            "id#frag",
+            "id%2f..",
+            &"a".repeat(super::MAX_MEDIA_ID_LEN + 1),
+        ] {
+            assert!(super::validate_media_id(invalid).is_err(), "{invalid}");
+        }
+
+        let req = crate::core::media::content_request(
+            "https://peer.example",
+            crate::core::media::ContentReqArgs {
+                server_name: ServerName::parse("peer.example").unwrap().to_owned(),
+                media_id: "../../federation/v1/state/!room:peer.example?x=1#".to_owned(),
+                allow_remote: true,
+                timeout_ms: Duration::from_secs(20),
+                allow_redirect: true,
+            },
+        )
+        .unwrap()
+        .into_inner();
+        assert!(
+            req.url()
+                .path()
+                .starts_with("/_matrix/media/v3/download/peer.example/"),
+            "unexpected traversed path: {}",
+            req.url()
+        );
+
+        assert!(super::validate_resize_method(None).is_ok());
+        assert!(
+            super::validate_resize_method(Some(&crate::core::media::ResizeMethod::Crop)).is_ok()
+        );
+        assert!(
+            super::validate_resize_method(Some(&crate::core::media::ResizeMethod::Scale)).is_ok()
+        );
+        let custom = crate::core::media::ResizeMethod::from("arbitrary_bucket_spam");
+        assert!(super::validate_resize_method(Some(&custom)).is_err());
     }
 }
