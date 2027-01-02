@@ -1,9 +1,9 @@
 use diesel::prelude::*;
 use horme::{OptionalExtension as _, RunQueryDsl};
 
+use crate::DataResult;
 use crate::core::UnixMillis;
 use crate::schema::*;
-use crate::{DataResult, diesel_exists};
 
 /// Database model for registration tokens
 #[derive(Identifiable, Queryable, Debug, Clone)]
