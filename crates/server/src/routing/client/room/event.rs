@@ -27,8 +27,8 @@ use crate::event::parse_fetched_pdu;
 use crate::room::{state, timeline};
 use crate::utils::HtmlEscape;
 use crate::{
-    AppResult, AuthArgs, DepotExt, EmptyResult, JsonResult, MatrixError, PduBuilder, empty_ok,
-    json_ok, room,
+    AppError, AppResult, AuthArgs, DepotExt, EmptyResult, JsonResult, MatrixError, PduBuilder,
+    empty_ok, json_ok, room,
 };
 
 /// #GET /_matrix/client/r0/rooms/{room_id}/event/{event_id}
@@ -306,25 +306,27 @@ pub(super) async fn get_context(
         }
     }
 
-    let until_sn = super::state::visible_state_until_sn(sender_id, &room_id)
-        .await
-        .ok()
-        .flatten();
     let target_event_id = events_after
         .last()
         .map_or(&*args.event_id, |(_, e)| &*e.event_id);
     let frame_id = match state::get_pdu_frame_id(target_event_id).await {
-        Ok(s) => s,
+        Ok(s) => Some(s),
         Err(_) => match crate::data::room::get_pdu_before_frame_id(target_event_id).await? {
-            Some(s) => s,
-            None => crate::room::get_frame_id(&room_id, until_sn)
-                .await
-                .unwrap_or_default(),
+            Some(s) => Some(s),
+            None => match fallback_visible_state_cap(
+                super::state::visible_state_until_sn(sender_id, &room_id).await,
+            )? {
+                Some(until_sn) => crate::room::get_frame_id(&room_id, until_sn).await.ok(),
+                None => None,
+            },
         },
     };
-    let state_ids = state::get_full_state_ids(frame_id)
-        .await
-        .unwrap_or_default();
+    let state_ids = match frame_id {
+        Some(frame_id) => state::get_full_state_ids(frame_id)
+            .await
+            .unwrap_or_default(),
+        None => Default::default(),
+    };
     let end_token = events_after
         .last()
         .map(|(_, e)| e.live_token())
@@ -679,6 +681,41 @@ pub(super) async fn timestamp_to_event(
         })
     } else {
         Err(MatrixError::not_found("No event found.").into())
+    }
+}
+
+fn fallback_visible_state_cap(
+    visible_until: AppResult<Option<crate::core::Seqnum>>,
+) -> AppResult<Option<Option<crate::core::Seqnum>>> {
+    match visible_until {
+        Ok(until_sn) => Ok(Some(until_sn)),
+        Err(AppError::Matrix(_)) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(test)]
+mod context_fallback_tests {
+    use super::*;
+
+    #[test]
+    fn forbidden_visibility_never_falls_back_to_current_live_state() {
+        let cap = fallback_visible_state_cap(Err(MatrixError::forbidden(
+            "you don't have permission to view this room",
+            None,
+        )
+        .into()))
+        .expect("matrix forbidden should suppress fallback rather than fail context");
+        assert_eq!(cap, None);
+
+        assert_eq!(fallback_visible_state_cap(Ok(None)).unwrap(), Some(None));
+        assert_eq!(
+            fallback_visible_state_cap(Ok(Some(42))).unwrap(),
+            Some(Some(42))
+        );
+
+        let internal = fallback_visible_state_cap(Err(AppError::Internal("db down".into())));
+        assert!(internal.is_err());
     }
 }
 
