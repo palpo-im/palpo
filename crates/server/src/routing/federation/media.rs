@@ -29,6 +29,7 @@ pub async fn get_content(
     _req: &mut Request,
     res: &mut Response,
 ) -> AppResult<()> {
+    crate::media::validate_media_id(&args.media_id)?;
     let server_name = &config::get().server_name;
     if let Some(metadata) = crate::data::media::get_metadata(server_name, &args.media_id).await? {
         let content_type = metadata
@@ -84,7 +85,9 @@ pub async fn get_thumbnail(
     _req: &mut Request,
     res: &mut Response,
 ) -> AppResult<()> {
+    crate::media::validate_media_id(&args.media_id)?;
     crate::media::validate_thumbnail_dimensions(args.width, args.height)?;
+    crate::media::validate_resize_method(args.method.as_ref())?;
     let server_name = &config::get().server_name;
     if let Some(DbThumbnail {
         id, content_type, ..

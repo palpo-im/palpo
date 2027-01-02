@@ -19,9 +19,10 @@ pub fn validate(uri: &str) -> Result<NonZeroU16, MxcUriError> {
     let server_name = &uri[..index];
     let media_id = &uri[index + 1..];
     // See: https://spec.matrix.org/v1.17/client-server-api/#security-considerations-5
-    let media_id_is_valid = media_id
-        .bytes()
-        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'-' ));
+    let media_id_is_valid = !media_id.is_empty()
+        && media_id
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'-' | b'_'));
 
     if !media_id_is_valid {
         Err(MxcUriError::MediaIdMalformed)
@@ -66,5 +67,14 @@ mod tests {
                 Err(MxcUriError::ServerNameMalformed),
             );
         }
+        assert!(validate("mxc://example.org/valid_media-123").is_ok());
+        assert_eq!(
+            validate("mxc://example.org/"),
+            Err(MxcUriError::MediaIdMalformed)
+        );
+        assert_eq!(
+            validate("mxc://example.org/../secret"),
+            Err(MxcUriError::MediaIdMalformed)
+        );
     }
 }

@@ -103,16 +103,27 @@ fn client() -> &'static reqwest::Client {
         // refused at connect time. IP-literal hosts skip DNS resolution
         // and are rejected by `url_guard::ensure_safe_outbound_url`.
         let tls_name_override = Arc::new(RwLock::new(TlsNameMap::new()));
-        reqwest::ClientBuilder::new()
+        let mut builder = reqwest::ClientBuilder::new()
             .no_proxy()
             .timeout(Duration::from_secs(20))
             .user_agent("Palpo")
             .redirect(reqwest::redirect::Policy::none())
             .dns_resolver(Arc::new(resolver::Resolver::new_with_cidr_denylist(
                 tls_name_override,
-            )))
-            .build()
-            .expect("Failed to create reqwest client")
+            )));
+        match &config::get().url_preview.bound_interface {
+            Some(either::Either::Left(ip)) => {
+                builder = builder.local_address(*ip);
+            }
+            #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
+            Some(either::Either::Right(iface)) => {
+                builder = builder.interface(iface);
+            }
+            #[cfg(not(any(target_os = "android", target_os = "fuchsia", target_os = "linux")))]
+            Some(either::Either::Right(_)) => {}
+            None => {}
+        }
+        builder.build().expect("Failed to create reqwest client")
     })
 }
 
@@ -233,16 +244,24 @@ pub(crate) fn url_preview_allowed_by_config(url: &Url, conf: &config::UrlPreview
             );
             return false;
         }
-        Some(h) => h.to_owned(),
+        Some(h) => h.trim_end_matches('.').to_ascii_lowercase(),
     };
 
     let allowlist_domain_contains = &conf.domain_contains_allowlist;
     let allowlist_domain_explicit = &conf.domain_explicit_allowlist;
     let denylist_domain_explicit = &conf.domain_explicit_denylist;
     let allowlist_url_contains = &conf.url_contains_allowlist;
+    let matches_explicit = |list: &[String], candidate: &str| {
+        list.iter()
+            .any(|entry| entry.trim_end_matches('.').eq_ignore_ascii_case(candidate))
+    };
+    let matches_contains = |list: &[String], candidate: &str| {
+        list.iter()
+            .any(|pattern| !pattern.is_empty() && candidate.contains(&pattern.to_ascii_lowercase()))
+    };
 
     if !host.is_empty() {
-        if denylist_domain_explicit.contains(&host) {
+        if matches_explicit(denylist_domain_explicit, &host) {
             debug!(
                 "Host {} is not allowed by url_preview_domain_explicit_denylist (check 1/4)",
                 &host
@@ -258,7 +277,7 @@ pub(crate) fn url_preview_allowed_by_config(url: &Url, conf: &config::UrlPreview
         };
 
         if let Some(root_domain) = root_domain
-            && denylist_domain_explicit.contains(&root_domain.to_owned())
+            && matches_explicit(denylist_domain_explicit, root_domain)
         {
             debug!(
                 "Root domain {} is not allowed by url_preview_domain_explicit_denylist",
@@ -278,7 +297,7 @@ pub(crate) fn url_preview_allowed_by_config(url: &Url, conf: &config::UrlPreview
             return true;
         }
 
-        if allowlist_domain_explicit.contains(&host) {
+        if matches_explicit(allowlist_domain_explicit, &host) {
             debug!(
                 "Host {} is allowed by url_preview_domain_explicit_allowlist (check 2/4)",
                 &host
@@ -286,7 +305,7 @@ pub(crate) fn url_preview_allowed_by_config(url: &Url, conf: &config::UrlPreview
             return true;
         }
 
-        if value_contains_any_non_empty(&host, allowlist_domain_contains) {
+        if matches_contains(allowlist_domain_contains, &host) {
             debug!(
                 "Host {} is allowed by url_preview_domain_contains_allowlist (check 3/4)",
                 &host
@@ -304,7 +323,7 @@ pub(crate) fn url_preview_allowed_by_config(url: &Url, conf: &config::UrlPreview
 
         // check root domain if available and if user has root domain checks
         if let Some(root_domain) = root_domain {
-            if allowlist_domain_explicit.contains(&root_domain.to_owned()) {
+            if matches_explicit(allowlist_domain_explicit, root_domain) {
                 debug!(
                     "Root domain {} is allowed by url_preview_domain_explicit_allowlist \
     						 (check 2/3)",
@@ -313,7 +332,7 @@ pub(crate) fn url_preview_allowed_by_config(url: &Url, conf: &config::UrlPreview
                 return true;
             }
 
-            if value_contains_any_non_empty(root_domain, allowlist_domain_contains) {
+            if matches_contains(allowlist_domain_contains, root_domain) {
                 debug!(
                     "Root domain {} is allowed by url_preview_domain_contains_allowlist \
     						 (check 3/3)",
@@ -383,7 +402,26 @@ async fn fetch_checked_preview_response(url: &Url) -> AppResult<reqwest::Respons
         }
     }
 
+    if !response.status().is_success() {
+        return Err(MatrixError::unknown("URL preview target returned non-success status").into());
+    }
+
     Ok(response)
+}
+
+fn is_supported_preview_image_mime(raw: &str) -> Option<String> {
+    if raw.contains(',') {
+        return None;
+    }
+    let parsed = raw.trim().parse::<mime::Mime>().ok()?;
+    if parsed.type_() == mime::IMAGE
+        && parsed.subtype() != mime::SVG
+        && parsed.suffix() != Some(mime::XML)
+    {
+        Some(parsed.to_string())
+    } else {
+        None
+    }
 }
 
 async fn request_url_preview(url: &Url) -> AppResult<UrlPreviewData> {
@@ -399,17 +437,18 @@ async fn request_url_preview(url: &Url) -> AppResult<UrlPreviewData> {
         .to_str()
         .map_err(|e| MatrixError::unknown(format!("unknown or invalid content-type header: {e}")))?
         .to_owned();
-    let media_type = content_type
-        .split(';')
-        .next()
-        .unwrap_or(&content_type)
+    if content_type.contains(',') {
+        return Err(MatrixError::unknown("invalid multi-value content-type header").into());
+    }
+    let parsed_mime = content_type
         .trim()
-        .to_ascii_lowercase();
+        .parse::<mime::Mime>()
+        .map_err(|_| MatrixError::unknown("unknown or invalid content-type header"))?;
 
-    let data = if media_type.starts_with("text/html") {
+    let data = if parsed_mime.type_() == mime::TEXT && parsed_mime.subtype() == mime::HTML {
         read_html_preview(url, response).await?
-    } else if media_type.starts_with("image/") {
-        store_image_preview(response, Some(content_type)).await?
+    } else if let Some(image_ct) = is_supported_preview_image_mime(&content_type) {
+        store_image_preview(response, Some(image_ct)).await?
     } else {
         return Err(MatrixError::unknown("unsupported content-type").into());
     };
@@ -420,15 +459,25 @@ async fn request_url_preview(url: &Url) -> AppResult<UrlPreviewData> {
 }
 
 async fn download_image(url: &Url) -> AppResult<UrlPreviewData> {
-    // The URL here can come from an attacker-controlled OpenGraph `og:image`
-    // tag, so re-apply the boundary and remote-address checks on the single GET.
-    let response = fetch_checked_preview_response(url).await?;
-    let content_type = response
+    // The URL here comes from an attacker-controlled OpenGraph `og:image` tag:
+    // enforce the configured URL preview domain policy as well as SSRF checks,
+    // and degrade gracefully without persisting non-image payloads.
+    if !url_preview_allowed(url) {
+        debug!(?url, "Skipping disallowed og:image URL in preview");
+        return Ok(UrlPreviewData::default());
+    }
+    let Ok(response) = fetch_checked_preview_response(url).await else {
+        return Ok(UrlPreviewData::default());
+    };
+    let Some(image_ct) = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|ct| ct.to_str().ok())
-        .map(ToOwned::to_owned);
-    store_image_preview(response, content_type).await
+        .and_then(is_supported_preview_image_mime)
+    else {
+        return Ok(UrlPreviewData::default());
+    };
+    store_image_preview(response, Some(image_ct)).await
 }
 
 async fn store_image_preview(
@@ -563,7 +612,15 @@ mod tests {
         };
 
         assert!(!allowed("https://blocked.example/path", preview.clone()));
+        assert!(!allowed("https://BLOCKED.EXAMPLE./path", preview.clone()));
         assert!(allowed("https://allowed.example/path", preview));
+        assert_eq!(
+            super::is_supported_preview_image_mime("image/png; charset=binary"),
+            Some("image/png; charset=binary".to_owned())
+        );
+        assert!(super::is_supported_preview_image_mime("image/svg+xml").is_none());
+        assert!(super::is_supported_preview_image_mime("text/html").is_none());
+        assert!(super::is_supported_preview_image_mime("image/png, text/html").is_none());
     }
 
     #[test]

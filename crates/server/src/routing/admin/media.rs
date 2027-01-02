@@ -145,6 +145,7 @@ pub async fn get_media_info(
 ) -> JsonResult<MediaInfoResponse> {
     let server_name = server_name.into_inner();
     let media_id = media_id.into_inner();
+    crate::media::validate_media_id(&media_id)?;
 
     let metadata = data::media::get_metadata(&server_name, &media_id)
         .await?
@@ -164,6 +165,7 @@ pub async fn delete_media(
 ) -> JsonResult<DeleteMediaResponse> {
     let server_name = server_name.into_inner();
     let media_id = media_id.into_inner();
+    crate::media::validate_media_id(&media_id)?;
 
     if server_name != *config::get().server_name {
         return Err(MatrixError::invalid_param("Can only delete local media").into());

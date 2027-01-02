@@ -3,7 +3,6 @@ mod content;
 use std::time::Duration;
 
 pub use content::*;
-use reqwest::Url;
 #[cfg(feature = "openapi")]
 use salvo::oapi::{ToParameters, ToSchema};
 use serde::{Deserialize, Serialize};
@@ -165,10 +164,17 @@ pub fn thumbnail_request(
     server: &ServerName,
     args: ThumbnailReqArgs,
 ) -> SendResult<SendRequest> {
-    let mut url = Url::parse(&format!(
-        "{origin}/_matrix/media/v3/thumbnail/{server}/{}",
-        args.media_id
-    ))?;
+    let mut url = crate::sending::build_url(
+        origin,
+        &[
+            "_matrix",
+            "media",
+            "v3",
+            "thumbnail",
+            server.as_str(),
+            &args.media_id,
+        ],
+    )?;
     {
         let mut query = url.query_pairs_mut();
         query.append_pair("width", &args.width.to_string());

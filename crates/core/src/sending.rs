@@ -67,6 +67,18 @@ impl SendError {
 
 pub type SendResult<T> = Result<T, SendError>;
 
+/// Build an outbound request URL from `origin` and discrete path `segments`
+/// so untrusted segment characters (`/`, `?`, `#`, `..`) are percent-encoded
+/// rather than re-parsed as URL structure.
+pub fn build_url(origin: &str, segments: &[&str]) -> SendResult<Url> {
+    let mut url = Url::parse(origin)?;
+    url.path_segments_mut()
+        .map_err(|()| SendError::Url(ParseError::RelativeUrlWithCannotBeABaseBase))?
+        .pop_if_empty()
+        .extend(segments);
+    Ok(url)
+}
+
 impl SendRequest {
     method!(get, GET);
     method!(patch, PATCH);

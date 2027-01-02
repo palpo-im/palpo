@@ -62,7 +62,7 @@ async fn stream_stored_media(
     key: &str,
     content_type: &str,
     filename: Option<&str>,
-    cross_origin_resource_policy: bool,
+    _cross_origin_resource_policy: bool,
     res: &mut Response,
 ) -> AppResult<bool> {
     // Proxy S3 reads too: redirect headers cannot constrain the object's response.
@@ -73,9 +73,6 @@ async fn stream_stored_media(
     };
     let content_length = stat.content_length();
     if content_length == 0 {
-        if cross_origin_resource_policy {
-            res.add_header("Cross-Origin-Resource-Policy", "cross-origin", true)?;
-        }
         apply_download_headers(res, content_type, filename)?;
         res.add_header(CONTENT_LENGTH, "0", true)?;
         res.body = ResBody::Once(bytes::Bytes::new());
@@ -95,9 +92,6 @@ async fn stream_stored_media(
         Err(e) if e.kind() == opendal::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e.into()),
     };
-    if cross_origin_resource_policy {
-        res.add_header("Cross-Origin-Resource-Policy", "cross-origin", true)?;
-    }
     apply_download_headers(res, content_type, filename)?;
     res.add_header(CONTENT_LENGTH, content_length.to_string(), true)?;
     res.stream(stream);
@@ -198,6 +192,7 @@ async fn get_content_inner(
     req: &mut Request,
     res: &mut Response,
 ) -> AppResult<()> {
+    crate::media::validate_media_id(media_id)?;
     if let Some(metadata) = crate::data::media::get_metadata(server_name, media_id).await? {
         let content_type = if requested_filename.is_some() {
             if let Some(content_type) = metadata.content_type.as_deref() {
@@ -336,6 +331,7 @@ pub async fn upload_content(
     depot: &mut Depot,
 ) -> EmptyResult {
     let conf = crate::config::get();
+    crate::media::validate_media_id(&args.media_id)?;
     let owner = depot.authed_info()?.user_id().to_owned();
     let started_at = UnixMillis::now();
     if args.server_name != conf.server_name {
@@ -453,10 +449,26 @@ async fn get_thumbnail_inner(
     req: &mut Request,
     res: &mut Response,
 ) -> AppResult<()> {
+    crate::media::validate_media_id(&args.media_id)?;
     crate::media::validate_thumbnail_dimensions(args.width, args.height)?;
+    crate::media::validate_resize_method(args.method.as_ref())?;
 
-    match crate::media::cached_thumbnail(&args.server_name, &args.media_id, args.width, args.height)
-        .await
+    let is_remote = args.server_name.is_remote();
+    let (remote_dim, persist_remote_cache) = crate::media::normalize_remote_thumbnail_dimension(
+        args.width,
+        args.height,
+        args.method.as_ref(),
+    );
+    let required_method = is_remote.then(|| remote_dim.method.as_str());
+
+    match crate::media::cached_thumbnail_with_method(
+        &args.server_name,
+        &args.media_id,
+        args.width,
+        args.height,
+        required_method,
+    )
+    .await
     {
         Ok(Some(DbThumbnail {
             id, content_type, ..
@@ -468,7 +480,7 @@ async fn get_thumbnail_inner(
             if stream_stored_media(&key, ct, None, true, res).await? {
                 return Ok(());
             }
-            if !args.server_name.is_remote() || !args.allow_remote {
+            if !is_remote || !args.allow_remote {
                 return Err(MatrixError::not_found("Media not found.").into());
             }
         }
@@ -479,23 +491,32 @@ async fn get_thumbnail_inner(
         Ok(None) => {}
     }
 
-    let (width, height, crop) =
-        crate::media::thumbnail_properties(args.width, args.height).unwrap_or((0, 0, false)); // 0, 0 because that's the original file
+    let (width, height, crop) = if is_remote {
+        (remote_dim.width, remote_dim.height, remote_dim.crop())
+    } else {
+        crate::media::thumbnail_properties(args.width, args.height).unwrap_or((0, 0, false)) // 0, 0 because that's the original file
+    };
 
     if (width, height) != (args.width, args.height)
         && let Some(DbThumbnail {
             id, content_type, ..
-        }) =
-            crate::media::cached_thumbnail(&args.server_name, &args.media_id, width, height).await?
+        }) = crate::media::cached_thumbnail_with_method(
+            &args.server_name,
+            &args.media_id,
+            width,
+            height,
+            required_method,
+        )
+        .await?
     {
         let key = thumbnail_storage_key(&args.server_name, &args.media_id, id);
         let ct = content_type
             .as_deref()
             .unwrap_or("application/octet-stream");
-        if stream_stored_media(&key, ct, None, args.server_name.is_remote(), res).await? {
+        if stream_stored_media(&key, ct, None, is_remote, res).await? {
             return Ok(());
         }
-        if !args.server_name.is_remote() || !args.allow_remote {
+        if !is_remote || !args.allow_remote {
             return Err(MatrixError::not_found("Media not found.").into());
         }
     }
@@ -515,22 +536,29 @@ async fn get_thumbnail_inner(
         let (thumbnail_bytes, image_data) =
             crate::media::thumbnail::render_stored(&image_key, width, height, crop).await?;
         if let Some(thumbnail_bytes) = thumbnail_bytes {
-            // Save thumbnail in database so we don't have to generate it again next time
-            let _thumbnail_id = crate::media::publish_thumbnail(
-                NewDbThumbnail {
-                    media_id: args.media_id.clone(),
-                    origin_server: args.server_name.clone(),
-                    content_type: Some("image/png".to_owned()),
-                    disposition_type: None,
-                    file_size: thumbnail_bytes.len() as i64,
-                    width: width as i32,
-                    height: height as i32,
-                    resize_method: args.method.clone().unwrap_or_default().to_string(),
-                    created_at: UnixMillis::now(),
-                },
-                &thumbnail_bytes,
-            )
-            .await?;
+            if !is_remote || persist_remote_cache {
+                // Save thumbnail in database so we don't have to generate it again next time
+                let resize_method = if is_remote {
+                    remote_dim.method.to_string()
+                } else {
+                    args.method.clone().unwrap_or_default().to_string()
+                };
+                let _thumbnail_id = crate::media::publish_thumbnail(
+                    NewDbThumbnail {
+                        media_id: args.media_id.clone(),
+                        origin_server: args.server_name.clone(),
+                        content_type: Some("image/png".to_owned()),
+                        disposition_type: None,
+                        file_size: thumbnail_bytes.len() as i64,
+                        width: width as i32,
+                        height: height as i32,
+                        resize_method,
+                        created_at: UnixMillis::now(),
+                    },
+                    &thumbnail_bytes,
+                )
+                .await?;
+            }
 
             // Return the newly generated thumbnail without re-reading storage
             apply_download_headers(res, "image/png", None)?;
@@ -545,14 +573,21 @@ async fn get_thumbnail_inner(
         }
     }
 
-    if args.server_name.is_remote() && args.allow_remote {
+    if is_remote && args.allow_remote {
         let mxc = crate::core::Mxc {
             server_name: &args.server_name,
             media_id: &args.media_id,
         };
         if authenticated {
-            let dim = Dimension::new(args.width, args.height, args.method.clone());
-            let meta = fetch_remote_thumbnail(&mxc, None, None, args.timeout_ms, &dim).await?;
+            let meta = fetch_remote_thumbnail_with_cache(
+                &mxc,
+                None,
+                None,
+                args.timeout_ms,
+                &remote_dim,
+                persist_remote_cache,
+            )
+            .await?;
             let bytes = meta
                 .content
                 .ok_or_else(|| MatrixError::not_found("Thumbnail not found"))?;
@@ -561,7 +596,6 @@ async fn get_thumbnail_inner(
                 .as_deref()
                 .unwrap_or("application/octet-stream");
             apply_download_headers(res, content_type, None)?;
-            res.add_header("Cross-Origin-Resource-Policy", "cross-origin", true)?;
             res.body = ResBody::Once(bytes.into());
             return Ok(());
         }
@@ -571,17 +605,21 @@ async fn get_thumbnail_inner(
         let _remote_permit = crate::media::admit_remote_download()?;
 
         let origin = args.server_name.origin().await;
-        let mut url = Url::parse(&format!(
-            "{}/_matrix/media/v3/thumbnail/{}/{}",
-            origin, args.server_name, args.media_id
-        ))?;
-        {
-            let mut query = url.query_pairs_mut();
-            query.append_pair("width", &args.width.to_string());
-            query.append_pair("height", &args.height.to_string());
-            query.append_pair("timeout_ms", &args.timeout_ms.as_millis().to_string());
-        }
-        let request = crate::sending::get(url).into_inner();
+        let request = crate::core::media::thumbnail_request(
+            &origin,
+            &args.server_name,
+            crate::core::media::ThumbnailReqArgs {
+                server_name: args.server_name.clone(),
+                media_id: args.media_id.clone(),
+                method: args.method.clone(),
+                width: args.width,
+                height: args.height,
+                allow_remote: false,
+                timeout_ms: args.timeout_ms,
+                allow_redirect: false,
+            },
+        )?
+        .into_inner();
         let response =
             crate::sending::send_federation_request(&args.server_name, request, None).await?;
         // A remote homeserver must not set cookies, redirects or browser

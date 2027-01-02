@@ -268,6 +268,56 @@ pub fn thumbnail_properties(width: u32, height: u32) -> Option<(u32, u32, bool)>
     }
 }
 
+const REMOTE_CROP_CACHE_BUCKETS: &[(u32, u32)] = &[
+    (32, 32),
+    (96, 96),
+    (320, 240),
+    (320, 320),
+    (640, 480),
+    (640, 640),
+    (800, 600),
+    (800, 800),
+];
+
+/// Normalize remote thumbnail dimensions while preserving the requested aspect
+/// ratio for explicit `crop` requests. Returns `(dimension, persist_to_cache)`
+/// so custom non-bucket crop ratios never amplify persistent disk cache rows.
+pub fn normalize_remote_thumbnail_dimension(
+    width: u32,
+    height: u32,
+    method: Option<&ResizeMethod>,
+) -> (Dimension, bool) {
+    if matches!(method, Some(ResizeMethod::Crop)) {
+        if width > 0 && height > 0 {
+            if let Some(&(bw, bh)) = REMOTE_CROP_CACHE_BUCKETS.iter().find(|&&(bw, bh)| {
+                bw >= width
+                    && bh >= height
+                    && u64::from(width) * u64::from(bh) == u64::from(height) * u64::from(bw)
+            }) {
+                return (Dimension::new(bw, bh, Some(ResizeMethod::Crop)), true);
+            }
+            if let Some(&(bw, bh)) = REMOTE_CROP_CACHE_BUCKETS.iter().rev().find(|&&(bw, bh)| {
+                u64::from(width) * u64::from(bh) == u64::from(height) * u64::from(bw)
+            }) {
+                return (Dimension::new(bw, bh, Some(ResizeMethod::Crop)), true);
+            }
+        }
+        return (
+            Dimension::new(width, height, Some(ResizeMethod::Crop)),
+            false,
+        );
+    }
+
+    let (norm_w, norm_h, default_crop) =
+        thumbnail_properties(width, height).unwrap_or((800, 600, false));
+    let resolved_method = method.cloned().unwrap_or(if default_crop {
+        ResizeMethod::Crop
+    } else {
+        ResizeMethod::Scale
+    });
+    (Dimension::new(norm_w, norm_h, Some(resolved_method)), true)
+}
+
 /// Upper bound on `width` / `height` accepted from a thumbnail request.
 ///
 /// `ThumbnailReqArgs::{width,height}` are `u32`, which means a remote can
@@ -276,6 +326,36 @@ pub fn thumbnail_properties(width: u32, height: u32) -> Option<(u32, u32, bool)>
 /// request at the boundary so neither the DB nor the image decoder has
 /// to defend against absurd inputs.
 pub const MAX_THUMBNAIL_DIMENSION: u32 = 2048;
+
+/// Upper bound on `media_id` byte length accepted at HTTP boundaries.
+pub const MAX_MEDIA_ID_LEN: usize = 255;
+
+/// Validate an incoming `media_id` path segment so it cannot contain URL or
+/// storage traversal characters (`/`, `\`, `?`, `#`, `%`, `.` or `..`).
+pub fn validate_media_id(media_id: &str) -> AppResult<()> {
+    if media_id.is_empty()
+        || media_id.len() > MAX_MEDIA_ID_LEN
+        || media_id == "."
+        || media_id == ".."
+        || !media_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
+    {
+        return Err(crate::MatrixError::invalid_param("Invalid media ID.").into());
+    }
+    Ok(())
+}
+
+/// Reject custom/unrecognized thumbnail resize methods so callers cannot
+/// multiply cache rows with arbitrary strings.
+pub fn validate_resize_method(method: Option<&crate::core::media::ResizeMethod>) -> AppResult<()> {
+    if matches!(method, Some(crate::core::media::ResizeMethod::_Custom(_))) {
+        return Err(
+            crate::MatrixError::invalid_param("Unsupported thumbnail resize method.").into(),
+        );
+    }
+    Ok(())
+}
 
 /// Reject thumbnail requests whose declared width or height is implausibly
 /// large. Returns `Err(M_INVALID_PARAM)` if either dimension exceeds
@@ -357,8 +437,24 @@ pub async fn cached_thumbnail(
     width: u32,
     height: u32,
 ) -> AppResult<Option<DbThumbnail>> {
-    let Some(thumbnail) =
-        data::media::get_thumbnail_by_dimension(origin, media_id, width, height).await?
+    cached_thumbnail_with_method(origin, media_id, width, height, None).await
+}
+
+pub async fn cached_thumbnail_with_method(
+    origin: &ServerName,
+    media_id: &str,
+    width: u32,
+    height: u32,
+    resize_method: Option<&str>,
+) -> AppResult<Option<DbThumbnail>> {
+    let Some(thumbnail) = data::media::get_thumbnail_by_dimension_and_method(
+        origin,
+        media_id,
+        width,
+        height,
+        resize_method,
+    )
+    .await?
     else {
         return Ok(None);
     };
@@ -1400,5 +1496,139 @@ mod database_media_publication_tests {
         .unwrap();
         assert_eq!(validated.map(|row| row.id), Some(id));
         holder.await.unwrap();
+
+        // Coexisting crop and scale variants for the same dimensions must each be
+        // addressable directly by resize_method without shadowing one another.
+        let mut alt_record = thumbnail_record(origin, &media_id);
+        let first_method = alt_record.resize_method.clone();
+        let second_method = if first_method == "crop" {
+            "scale"
+        } else {
+            "crop"
+        };
+        alt_record.resize_method = second_method.to_owned();
+        let second_id = publish_thumbnail_with_operator(&operator, "_", alt_record, b"png2", false)
+            .await
+            .unwrap();
+        assert_ne!(id, second_id);
+        assert_eq!(
+            data::media::get_thumbnail_by_dimension_and_method(
+                origin,
+                &media_id,
+                96,
+                96,
+                Some(&first_method),
+            )
+            .await
+            .unwrap()
+            .map(|r| r.id),
+            Some(id)
+        );
+        assert_eq!(
+            data::media::get_thumbnail_by_dimension_and_method(
+                origin,
+                &media_id,
+                96,
+                96,
+                Some(second_method),
+            )
+            .await
+            .unwrap()
+            .map(|r| r.id),
+            Some(second_id)
+        );
+    }
+
+    #[test]
+    fn media_id_and_resize_method_validation_rejects_traversal_and_custom_methods() {
+        for valid in ["abcDEF_123-xyz~9", "file.01", "a"] {
+            assert!(super::validate_media_id(valid).is_ok(), "{valid}");
+        }
+        for invalid in [
+            "",
+            ".",
+            "..",
+            "../state",
+            "a/b",
+            "a\\b",
+            "id?foo=1",
+            "id#frag",
+            "id%2f..",
+            &"a".repeat(super::MAX_MEDIA_ID_LEN + 1),
+        ] {
+            assert!(super::validate_media_id(invalid).is_err(), "{invalid}");
+        }
+
+        let req = crate::core::media::content_request(
+            "https://peer.example",
+            crate::core::media::ContentReqArgs {
+                server_name: ServerName::parse("peer.example").unwrap().to_owned(),
+                media_id: "../../federation/v1/state/!room:peer.example?x=1#".to_owned(),
+                allow_remote: true,
+                timeout_ms: Duration::from_secs(20),
+                allow_redirect: true,
+            },
+        )
+        .unwrap()
+        .into_inner();
+        assert!(
+            req.url()
+                .path()
+                .starts_with("/_matrix/media/v3/download/peer.example/"),
+            "unexpected traversed path: {}",
+            req.url()
+        );
+
+        assert!(super::validate_resize_method(None).is_ok());
+        assert!(
+            super::validate_resize_method(Some(&crate::core::media::ResizeMethod::Crop)).is_ok()
+        );
+        assert!(
+            super::validate_resize_method(Some(&crate::core::media::ResizeMethod::Scale)).is_ok()
+        );
+        let custom = crate::core::media::ResizeMethod::from("arbitrary_bucket_spam");
+        assert!(super::validate_resize_method(Some(&custom)).is_err());
+    }
+
+    #[test]
+    fn remote_crop_thumbnails_preserve_requested_aspect_ratio_without_unbounded_cache_buckets() {
+        use crate::core::media::ResizeMethod;
+
+        // Non-square crop requests like 96x48 (2:1) and 48x96 (1:2) must not be
+        // collapsed onto the square 96x96 avatar bucket, and must not populate
+        // arbitrary persistent cache rows.
+        let (rect_landscape, cache_landscape) =
+            super::normalize_remote_thumbnail_dimension(96, 48, Some(&ResizeMethod::Crop));
+        assert_eq!((rect_landscape.width, rect_landscape.height), (96, 48));
+        assert_eq!(rect_landscape.method, ResizeMethod::Crop);
+        assert!(!cache_landscape);
+
+        let (rect_portrait, cache_portrait) =
+            super::normalize_remote_thumbnail_dimension(48, 96, Some(&ResizeMethod::Crop));
+        assert_eq!((rect_portrait.width, rect_portrait.height), (48, 96));
+        assert_eq!(rect_portrait.method, ResizeMethod::Crop);
+        assert!(!cache_portrait);
+
+        // Square crop requests above 96x96 (e.g. 100x100) must remain 1:1 rather
+        // than turning into a 320x240 4:3 crop, while reusing a bounded square bucket.
+        let (square_100, cache_square_100) =
+            super::normalize_remote_thumbnail_dimension(100, 100, Some(&ResizeMethod::Crop));
+        assert_eq!((square_100.width, square_100.height), (320, 320));
+        assert_eq!(square_100.method, ResizeMethod::Crop);
+        assert!(cache_square_100);
+
+        // 4:3 crop requests still reuse the matching 4:3 bucket.
+        let (four_by_three, cache_4x3) =
+            super::normalize_remote_thumbnail_dimension(400, 300, Some(&ResizeMethod::Crop));
+        assert_eq!((four_by_three.width, four_by_three.height), (640, 480));
+        assert_eq!(four_by_three.method, ResizeMethod::Crop);
+        assert!(cache_4x3);
+
+        // Scale / unspecified method requests continue using the standard buckets.
+        let (scaled_100, cache_scaled) =
+            super::normalize_remote_thumbnail_dimension(100, 100, Some(&ResizeMethod::Scale));
+        assert_eq!((scaled_100.width, scaled_100.height), (320, 240));
+        assert_eq!(scaled_100.method, ResizeMethod::Scale);
+        assert!(cache_scaled);
     }
 }

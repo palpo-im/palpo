@@ -4,7 +4,6 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use bytes::BytesMut;
-use reqwest::Url;
 #[cfg(feature = "openapi")]
 use salvo::oapi::{ToParameters, ToSchema};
 use salvo::prelude::*;
@@ -25,10 +24,17 @@ const GENERATED_BOUNDARY_LENGTH: usize = 30;
 ///
 /// [spec]: https://spec.matrix.org/latest/server-server-api/#get_matrixfederationv1mediathumbnailmediaid
 pub fn thumbnail_request(origin: &str, args: ThumbnailReqArgs) -> SendResult<SendRequest> {
-    let mut url = Url::parse(&format!(
-        "{origin}/_matrix/federation/v1/media/thumbnail/{}",
-        args.media_id
-    ))?;
+    let mut url = crate::sending::build_url(
+        origin,
+        &[
+            "_matrix",
+            "federation",
+            "v1",
+            "media",
+            "thumbnail",
+            &args.media_id,
+        ],
+    )?;
     {
         let mut query = url.query_pairs_mut();
         if let Some(method) = args.method {
@@ -217,11 +223,19 @@ fn render_multipart_mixed(metadata: &ContentMetadata, content: FileOrLocation, r
 // };
 
 pub fn content_request(origin: &str, args: ContentReqArgs) -> SendResult<SendRequest> {
-    let url = Url::parse(&format!(
-        "{origin}/_matrix/federation/v1/media/download/{}?timeout_ms={}",
-        args.media_id,
-        args.timeout_ms.as_millis()
-    ))?;
+    let mut url = crate::sending::build_url(
+        origin,
+        &[
+            "_matrix",
+            "federation",
+            "v1",
+            "media",
+            "download",
+            &args.media_id,
+        ],
+    )?;
+    url.query_pairs_mut()
+        .append_pair("timeout_ms", &args.timeout_ms.as_millis().to_string());
     Ok(crate::sending::get(url))
 }
 
