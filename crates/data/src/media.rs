@@ -483,11 +483,26 @@ pub async fn get_thumbnail_by_dimension(
     width: u32,
     height: u32,
 ) -> DataResult<Option<DbThumbnail>> {
-    media_thumbnails::table
+    get_thumbnail_by_dimension_and_method(origin_server, media_id, width, height, None).await
+}
+
+pub async fn get_thumbnail_by_dimension_and_method(
+    origin_server: &ServerName,
+    media_id: &str,
+    width: u32,
+    height: u32,
+    resize_method: Option<&str>,
+) -> DataResult<Option<DbThumbnail>> {
+    let mut query = media_thumbnails::table
         .filter(media_thumbnails::origin_server.eq(origin_server))
         .filter(media_thumbnails::media_id.eq(media_id))
         .filter(media_thumbnails::width.eq(width as i32))
         .filter(media_thumbnails::height.eq(height as i32))
+        .into_boxed();
+    if let Some(method) = resize_method {
+        query = query.filter(media_thumbnails::resize_method.eq(method));
+    }
+    query
         .first::<DbThumbnail>(&mut crate::db())
         .await
         .optional()

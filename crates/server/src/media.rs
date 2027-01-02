@@ -437,8 +437,24 @@ pub async fn cached_thumbnail(
     width: u32,
     height: u32,
 ) -> AppResult<Option<DbThumbnail>> {
-    let Some(thumbnail) =
-        data::media::get_thumbnail_by_dimension(origin, media_id, width, height).await?
+    cached_thumbnail_with_method(origin, media_id, width, height, None).await
+}
+
+pub async fn cached_thumbnail_with_method(
+    origin: &ServerName,
+    media_id: &str,
+    width: u32,
+    height: u32,
+    resize_method: Option<&str>,
+) -> AppResult<Option<DbThumbnail>> {
+    let Some(thumbnail) = data::media::get_thumbnail_by_dimension_and_method(
+        origin,
+        media_id,
+        width,
+        height,
+        resize_method,
+    )
+    .await?
     else {
         return Ok(None);
     };
@@ -1480,6 +1496,47 @@ mod database_media_publication_tests {
         .unwrap();
         assert_eq!(validated.map(|row| row.id), Some(id));
         holder.await.unwrap();
+
+        // Coexisting crop and scale variants for the same dimensions must each be
+        // addressable directly by resize_method without shadowing one another.
+        let mut alt_record = thumbnail_record(origin, &media_id);
+        let first_method = alt_record.resize_method.clone();
+        let second_method = if first_method == "crop" {
+            "scale"
+        } else {
+            "crop"
+        };
+        alt_record.resize_method = second_method.to_owned();
+        let second_id = publish_thumbnail_with_operator(&operator, "_", alt_record, b"png2", false)
+            .await
+            .unwrap();
+        assert_ne!(id, second_id);
+        assert_eq!(
+            data::media::get_thumbnail_by_dimension_and_method(
+                origin,
+                &media_id,
+                96,
+                96,
+                Some(&first_method),
+            )
+            .await
+            .unwrap()
+            .map(|r| r.id),
+            Some(id)
+        );
+        assert_eq!(
+            data::media::get_thumbnail_by_dimension_and_method(
+                origin,
+                &media_id,
+                96,
+                96,
+                Some(second_method),
+            )
+            .await
+            .unwrap()
+            .map(|r| r.id),
+            Some(second_id)
+        );
     }
 
     #[test]

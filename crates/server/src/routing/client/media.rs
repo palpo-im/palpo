@@ -459,20 +459,22 @@ async fn get_thumbnail_inner(
         args.height,
         args.method.as_ref(),
     );
-    let cache_matches = |thumb: &DbThumbnail| {
-        !is_remote
-            || thumb
-                .resize_method
-                .eq_ignore_ascii_case(remote_dim.method.as_str())
-    };
+    let required_method = is_remote.then(|| remote_dim.method.as_str());
 
-    match crate::media::cached_thumbnail(&args.server_name, &args.media_id, args.width, args.height)
-        .await
+    match crate::media::cached_thumbnail_with_method(
+        &args.server_name,
+        &args.media_id,
+        args.width,
+        args.height,
+        required_method,
+    )
+    .await
     {
-        Ok(Some(thumb)) if cache_matches(&thumb) => {
-            let key = thumbnail_storage_key(&args.server_name, &args.media_id, thumb.id);
-            let ct = thumb
-                .content_type
+        Ok(Some(DbThumbnail {
+            id, content_type, ..
+        })) => {
+            let key = thumbnail_storage_key(&args.server_name, &args.media_id, id);
+            let ct = content_type
                 .as_deref()
                 .unwrap_or("application/octet-stream");
             if stream_stored_media(&key, ct, None, true, res).await? {
@@ -486,7 +488,7 @@ async fn get_thumbnail_inner(
             tracing::error!(error = ?e, "get_thumbnail error");
             return Err(MatrixError::not_found("Media not found.").into());
         }
-        Ok(_) => {}
+        Ok(None) => {}
     }
 
     let (width, height, crop) = if is_remote {
@@ -496,13 +498,19 @@ async fn get_thumbnail_inner(
     };
 
     if (width, height) != (args.width, args.height)
-        && let Some(thumb) =
-            crate::media::cached_thumbnail(&args.server_name, &args.media_id, width, height).await?
-        && cache_matches(&thumb)
+        && let Some(DbThumbnail {
+            id, content_type, ..
+        }) = crate::media::cached_thumbnail_with_method(
+            &args.server_name,
+            &args.media_id,
+            width,
+            height,
+            required_method,
+        )
+        .await?
     {
-        let key = thumbnail_storage_key(&args.server_name, &args.media_id, thumb.id);
-        let ct = thumb
-            .content_type
+        let key = thumbnail_storage_key(&args.server_name, &args.media_id, id);
+        let ct = content_type
             .as_deref()
             .unwrap_or("application/octet-stream");
         if stream_stored_media(&key, ct, None, is_remote, res).await? {
