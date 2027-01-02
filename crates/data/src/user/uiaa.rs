@@ -22,6 +22,7 @@ fn now_ms() -> i64 {
 /// Registration challenges (`palpo.registration`) manage their own fingerprint-scoped
 /// expiry and are never modified here.
 pub async fn prune_expired_sessions_at(now: i64) -> DataResult<usize> {
+    super::registration_token::release_expired_token_reservations_at(now).await?;
     use diesel::sql_types::BigInt;
     let deleted = diesel::sql_query(
         "DELETE FROM user_uiaa_datas
@@ -76,12 +77,21 @@ pub async fn update_session_at(
         .execute(&mut crate::db())
         .await?;
     } else {
-        diesel::delete(
-            user_uiaa_datas::table
-                .filter(user_uiaa_datas::user_id.eq(user_id))
-                .filter(user_uiaa_datas::device_id.eq(device_id))
-                .filter(user_uiaa_datas::session.eq(session)),
+        use diesel::sql_types::Text;
+        diesel::sql_query(
+            "WITH deleted AS (
+                 DELETE FROM user_uiaa_datas
+                 WHERE user_id = $1 AND device_id = $2 AND session = $3
+                 RETURNING request_body->'palpo.registration'->>'reserved_db_token' AS reserved_token
+             )
+             UPDATE user_registration_tokens AS t
+             SET pending = GREATEST(t.pending - 1, 0)
+             FROM deleted AS d
+             WHERE d.reserved_token IS NOT NULL AND t.token = d.reserved_token",
         )
+        .bind::<Text, _>(user_id.as_str())
+        .bind::<Text, _>(device_id.as_str())
+        .bind::<Text, _>(session)
         .execute(&mut crate::db())
         .await?;
     };
@@ -242,10 +252,23 @@ pub async fn registration_session(
     let mut conn = crate::db();
     // JSONB numeric comparison avoids casting arbitrary legacy request bodies.
     diesel::sql_query(
-        "DELETE FROM user_uiaa_datas WHERE user_id = $1 AND device_id = $2
-         AND octet_length(request_body->'palpo.registration'->>'fingerprint') = 64
-         AND request_body->'palpo.registration'->>'fingerprint' = $3
-         AND request_body->'palpo.registration'->'expires_at' <= to_jsonb($4::bigint)",
+        "WITH expired AS (
+             DELETE FROM user_uiaa_datas WHERE user_id = $1 AND device_id = $2
+             AND octet_length(request_body->'palpo.registration'->>'fingerprint') = 64
+             AND request_body->'palpo.registration'->>'fingerprint' = $3
+             AND request_body->'palpo.registration'->'expires_at' <= to_jsonb($4::bigint)
+             RETURNING request_body->'palpo.registration'->>'reserved_db_token' AS reserved_token
+         ),
+         released AS (
+             SELECT reserved_token, COUNT(*)::bigint AS cnt
+             FROM expired
+             WHERE reserved_token IS NOT NULL
+             GROUP BY reserved_token
+         )
+         UPDATE user_registration_tokens AS t
+         SET pending = GREATEST(t.pending - r.cnt, 0)
+         FROM released AS r
+         WHERE t.token = r.reserved_token",
     )
     .bind::<Text, _>(user_id.as_str())
     .bind::<Text, _>(device_id.as_str())

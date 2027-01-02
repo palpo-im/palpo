@@ -1,10 +1,9 @@
 use salvo::extract::*;
 use salvo::prelude::*;
-use subtle::ConstantTimeEq;
 
 use crate::core::appservice::third_party::*;
 use crate::core::third_party::Protocol;
-use crate::{AuthArgs, JsonResult, MatrixError, json_ok};
+use crate::{AuthArgs, JsonResult, MatrixError, appservice, json_ok};
 
 pub fn router() -> Router {
     Router::with_path("thirdparty")
@@ -21,35 +20,20 @@ pub fn router() -> Router {
         )
 }
 
-async fn verify_hs_token(aa: &AuthArgs) -> Result<(), crate::AppError> {
-    let token = aa.require_access_token()?;
-    let appservices = crate::appservices();
-    // Constant-time comparison; mirrors `routing/appservice.rs::verify_hs_token`.
-    if appservices
-        .await
-        .iter()
-        .any(|a| a.hs_token.as_bytes().ct_eq(token.as_bytes()).into())
-    {
-        Ok(())
-    } else {
-        Err(MatrixError::forbidden("Invalid hs_token", None).into())
-    }
-}
-
 /// # `GET /_matrix/app/v1/thirdparty/protocol/{protocol}`
 ///
 /// Retrieve metadata about a specific third party protocol.
 #[cfg_attr(feature = "openapi", endpoint)]
 #[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn get_protocol(aa: AuthArgs, protocol: PathParam<String>) -> JsonResult<ProtocolResBody> {
-    verify_hs_token(&aa).await?;
+    super::verify_hs_token(&aa).await?;
 
     let protocol_name = protocol.into_inner();
 
-    // Look through registered appservices to find one that handles this protocol.
-    let appservices = crate::appservices().await;
-    for appservice in appservices {
-        if let Some(protocols) = &appservice.protocols
+    // Look through enabled registered appservices to find one that handles this protocol.
+    let registrations = appservice::all().await?;
+    for info in registrations.values() {
+        if let Some(protocols) = &info.registration.protocols
             && protocols.iter().any(|p| p == &protocol_name)
         {
             return json_ok(ProtocolResBody {
@@ -73,7 +57,7 @@ async fn get_protocol(aa: AuthArgs, protocol: PathParam<String>) -> JsonResult<P
 #[cfg_attr(feature = "openapi", endpoint)]
 #[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn locations(aa: AuthArgs) -> JsonResult<LocationsResBody> {
-    verify_hs_token(&aa).await?;
+    super::verify_hs_token(&aa).await?;
     json_ok(LocationsResBody::new(vec![]))
 }
 
@@ -86,7 +70,7 @@ async fn protocol_locations(
     aa: AuthArgs,
     _args: ForProtocolReqArgs,
 ) -> JsonResult<LocationsResBody> {
-    verify_hs_token(&aa).await?;
+    super::verify_hs_token(&aa).await?;
     json_ok(LocationsResBody::new(vec![]))
 }
 
@@ -96,7 +80,7 @@ async fn protocol_locations(
 #[cfg_attr(feature = "openapi", endpoint)]
 #[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn users(aa: AuthArgs) -> JsonResult<UsersResBody> {
-    verify_hs_token(&aa).await?;
+    super::verify_hs_token(&aa).await?;
     json_ok(UsersResBody::new(vec![]))
 }
 
@@ -106,6 +90,6 @@ async fn users(aa: AuthArgs) -> JsonResult<UsersResBody> {
 #[cfg_attr(feature = "openapi", endpoint)]
 #[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn protocol_users(aa: AuthArgs, _args: ForProtocolReqArgs) -> JsonResult<UsersResBody> {
-    verify_hs_token(&aa).await?;
+    super::verify_hs_token(&aa).await?;
     json_ok(UsersResBody::new(vec![]))
 }

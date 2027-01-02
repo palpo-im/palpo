@@ -5,7 +5,7 @@ use diesel_async::AsyncPgConnection;
 use horme::{OptionalExtension as _, RunQueryDsl};
 
 use super::{DbUser, NewDbPassword, NewDbProfile, NewDbUser, NewDbUserThreepid};
-use crate::core::{MatrixError, UnixMillis, UserId};
+use crate::core::{DeviceId, MatrixError, UnixMillis, UserId};
 use crate::schema::*;
 use crate::{DataError, DataResult, connect};
 
@@ -150,7 +150,54 @@ pub async fn create_registered_user(
     email_session: Option<&str>,
     now: i64,
 ) -> DataResult<DbUser> {
+    create_registered_user_with_uiaa(new_user, password_hash, email_session, None, now).await
+}
+
+pub async fn create_registered_user_with_uiaa(
+    new_user: &NewDbUser,
+    password_hash: Option<&str>,
+    email_session: Option<&str>,
+    uiaa_session: Option<(&UserId, &DeviceId, &str)>,
+    now: i64,
+) -> DataResult<DbUser> {
     connect().transaction::<_,DataError,_>(async |conn| {
+        if let Some((u_id, d_id, sess)) = uiaa_session {
+            #[derive(QueryableByName)]
+            struct DeletedUiaaSession {
+                #[diesel(sql_type = Nullable<Text>)]
+                reserved_token: Option<String>,
+            }
+            let deleted = diesel::sql_query(
+                "DELETE FROM user_uiaa_datas
+                 WHERE user_id = $1 AND device_id = $2 AND session = $3
+                 RETURNING request_body->'palpo.registration'->>'reserved_db_token' AS reserved_token",
+            )
+            .bind::<Text, _>(u_id.as_str())
+            .bind::<Text, _>(d_id.as_str())
+            .bind::<Text, _>(sess)
+            .get_result::<DeletedUiaaSession>(conn)
+            .await
+            .optional()?
+            .ok_or_else(|| MatrixError::unauthorized("Unknown or expired UIAA session."))?;
+            if let Some(token) = deleted.reserved_token {
+                let finalized = diesel::sql_query(
+                    "UPDATE user_registration_tokens
+                     SET pending = GREATEST(pending - 1, 0),
+                         completed = completed + 1
+                     WHERE token = $1
+                       AND pending > 0
+                       AND (expires_at IS NULL OR expires_at > $2)
+                       AND (uses_allowed IS NULL OR completed < uses_allowed)",
+                )
+                .bind::<Text, _>(&token)
+                .bind::<BigInt, _>(now)
+                .execute(conn)
+                .await?;
+                if finalized != 1 {
+                    return Err(MatrixError::forbidden("Invalid registration token.", None).into());
+                }
+            }
+        }
         let proof = if let Some(session) = email_session {
             let before = diesel::sql_query("SELECT * FROM registration_email_sessions WHERE claimed_session = $1")
                 .bind::<Text,_>(session).get_result::<EmailSession>(conn).await.optional()?.ok_or_else(invalid)?;

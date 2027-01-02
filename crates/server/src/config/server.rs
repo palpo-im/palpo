@@ -879,12 +879,39 @@ pub struct ServerConfig {
 }
 
 impl ServerConfig {
+    pub fn configured_file_registration_tokens(&self) -> AppResult<Vec<String>> {
+        let Some(path) = self.registration_token_file.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let content = std::fs::read_to_string(path).map_err(|e| {
+            AppError::internal(format!(
+                "Failed to read registration_token_file '{}': {e}",
+                path.display()
+            ))
+        })?;
+        let tokens: Vec<String> = content
+            .split_whitespace()
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        if tokens.is_empty() {
+            return Err(AppError::internal(
+                "Registration token file was specified but is empty",
+            ));
+        }
+        Ok(tokens)
+    }
+
+    pub fn has_static_or_file_registration_token(&self) -> bool {
+        self.registration_token.is_some() || self.registration_token_file.is_some()
+    }
+
     pub fn registration_policy(&self) -> RegistrationPolicy {
         RegistrationPolicy {
             mode: self.registration_mode,
             delegated: self.enabled_delegated_auth().is_some(),
             local: self.allow_registration,
-            token: self.registration_token.is_some(),
+            token: self.has_static_or_file_registration_token(),
             email: self.registration_email.is_some(),
             guest: self.allow_guest_registration,
             jwt: self.enabled_jwt().is_some_and(|jwt| jwt.register_user),
@@ -892,6 +919,14 @@ impl ServerConfig {
                 .enabled_oidc()
                 .is_some_and(|oidc| oidc.allow_registration),
         }
+    }
+
+    pub fn registration_policy_with_db_tokens(&self, has_db_tokens: bool) -> RegistrationPolicy {
+        let mut policy = self.registration_policy();
+        if has_db_tokens {
+            policy.token = true;
+        }
+        policy
     }
 
     // pub fn enabled_ldap(&self) -> Option<&LdapConfig> {
@@ -1178,21 +1213,21 @@ impl ServerConfig {
         if let Some(email) = &self.registration_email {
             email.validate()?;
         }
+        self.configured_file_registration_tokens()?;
 
-        // // check if we can read the token file path, and check if the file is empty
-        // if self.registration_token_file.as_ref().is_some_and(|path| {
-        //     let Ok(token) = std::fs::read_to_string(path).inspect_err(|e| {
-        //         error!("Failed to read the registration token file: {e}");
-        //     }) else {
-        //         return true;
-        //     };
-
-        //     token == String::new()
-        // }) {
-        //     return Err(AppError::internal(
-        //         "Registration token file was specified but is empty or failed to be read",
-        //     ));
-        // }
+        if self.allow_registration
+            && !self.yes_i_am_very_very_sure_i_want_an_open_registration_server_prone_to_abuse
+            && !self.has_static_or_file_registration_token()
+            && self.registration_email.is_none()
+            && self.enabled_delegated_auth().is_none()
+            && self.registration_mode != Some(RegistrationMode::Closed)
+        {
+            eprintln!(
+                "\nWARNING: allow_registration=true is enabled without registration_token, \
+                 registration_token_file, or registration_email. Anyone can register an account \
+                 without a second factor unless database registration tokens are configured.\n"
+            );
+        }
 
         if self.max_upload_size < 10_000_000 {
             tracing::warn!(

@@ -70,12 +70,84 @@ fn flows_match(stored: &UiaaInfo, expected: &UiaaInfo) -> bool {
             .all(|(a, b)| a.stages == b.stages)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegistrationTokenSource {
+    Invalid,
+    StaticOrFile,
+    Database,
+}
+
+fn secret_tokens_match_ct(a: &str, b: &str) -> bool {
+    let digest_a = utils::hash_secret_token(a);
+    let digest_b = utils::hash_secret_token(b);
+    digest_a.as_bytes().ct_eq(digest_b.as_bytes()).into()
+}
+
+pub fn matches_static_or_file_registration_token(
+    conf: &crate::ServerConfig,
+    raw_token: &str,
+) -> AppResult<bool> {
+    let supplied = raw_token.trim();
+    if supplied.is_empty() {
+        return Ok(false);
+    }
+
+    let mut matched = false;
+    if let Some(expected) = conf.registration_token.as_deref() {
+        matched |= secret_tokens_match_ct(supplied, expected);
+    }
+    for file_token in conf.configured_file_registration_tokens()? {
+        matched |= secret_tokens_match_ct(supplied, &file_token);
+    }
+    Ok(matched)
+}
+
+pub async fn check_registration_token(
+    conf: &crate::ServerConfig,
+    raw_token: &str,
+) -> AppResult<RegistrationTokenSource> {
+    let supplied = raw_token.trim();
+    if supplied.is_empty() {
+        return Ok(RegistrationTokenSource::Invalid);
+    }
+
+    if matches_static_or_file_registration_token(conf, supplied)? {
+        return Ok(RegistrationTokenSource::StaticOrFile);
+    }
+
+    if data::user::is_token_valid(supplied).await? {
+        return Ok(RegistrationTokenSource::Database);
+    }
+
+    Ok(RegistrationTokenSource::Invalid)
+}
+
 pub async fn try_auth(
     user_id: &UserId,
     device_id: &DeviceId,
     auth: &AuthData,
     expected_uiaa: &UiaaInfo,
 ) -> AppResult<(bool, UiaaInfo)> {
+    try_auth_inner(user_id, device_id, auth, expected_uiaa, true).await
+}
+
+pub async fn try_registration_auth(
+    user_id: &UserId,
+    device_id: &DeviceId,
+    auth: &AuthData,
+    expected_uiaa: &UiaaInfo,
+) -> AppResult<(bool, UiaaInfo)> {
+    try_auth_inner(user_id, device_id, auth, expected_uiaa, false).await
+}
+
+async fn try_auth_inner(
+    user_id: &UserId,
+    device_id: &DeviceId,
+    auth: &AuthData,
+    expected_uiaa: &UiaaInfo,
+    delete_on_complete: bool,
+) -> AppResult<(bool, UiaaInfo)> {
+    let had_existing_session = auth.session().is_some();
     let mut uiaa_info = match auth.session() {
         Some(session) => {
             let stored = get_session(user_id, device_id, session).await?;
@@ -124,23 +196,68 @@ pub async fn try_auth(
             }
         }
         AuthData::RegistrationToken(t) => {
-            let token_valid = conf
-                .registration_token
+            let session_id = uiaa_info
+                .session
                 .as_deref()
-                .map(|expected| {
-                    let input = t.token.trim().as_bytes();
-                    let expected = expected.as_bytes();
-                    // Constant-length comparison to prevent timing attacks.
-                    // Only compare if lengths match to avoid leaking length info
-                    // beyond a simple equal/not-equal distinction.
-                    input.len() == expected.len() && input.ct_eq(expected).into()
-                })
-                .unwrap_or(false);
+                .expect("session is always set")
+                .to_owned();
+            let rate_key = format!("uiaa_reg_token:{session_id}");
+            if let Err(err) = crate::hoops::check_password_attempt(&rate_key) {
+                crate::uiaa::update_session(user_id, device_id, &session_id, None).await?;
+                return Err(err);
+            }
+
+            let supplied = t.token.trim();
+            let token_valid = if supplied.is_empty() {
+                false
+            } else if matches_static_or_file_registration_token(conf, supplied)? {
+                if had_existing_session {
+                    data::user::release_session_registration_token_reservation(
+                        user_id,
+                        device_id,
+                        &session_id,
+                    )
+                    .await?;
+                }
+                true
+            } else if had_existing_session {
+                let now = crate::core::UnixMillis::now().get() as i64;
+                data::user::reserve_registration_token_for_session(
+                    user_id,
+                    device_id,
+                    &session_id,
+                    supplied,
+                    now,
+                )
+                .await?
+            } else if data::user::is_token_valid(supplied).await? {
+                crate::uiaa::update_session(user_id, device_id, &session_id, Some(&uiaa_info))
+                    .await?;
+                let now = crate::core::UnixMillis::now().get() as i64;
+                data::user::reserve_registration_token_for_session(
+                    user_id,
+                    device_id,
+                    &session_id,
+                    supplied,
+                    now,
+                )
+                .await?
+            } else {
+                false
+            };
 
             if token_valid {
-                uiaa_info.completed.push(AuthType::RegistrationToken);
+                if !uiaa_info.completed.contains(&AuthType::RegistrationToken) {
+                    uiaa_info.completed.push(AuthType::RegistrationToken);
+                }
             } else {
+                if let Err(err) = crate::hoops::record_password_failure(&rate_key) {
+                    crate::uiaa::update_session(user_id, device_id, &session_id, None).await?;
+                    return Err(err);
+                }
                 uiaa_info.auth_error = Some(AuthError::forbidden("Invalid registration token."));
+                crate::uiaa::update_session(user_id, device_id, &session_id, Some(&uiaa_info))
+                    .await?;
                 return Ok((false, uiaa_info));
             }
         }
@@ -166,8 +283,39 @@ pub async fn try_auth(
             }
         }
         AuthData::Dummy(_) => {
-            uiaa_info.completed.push(AuthType::Dummy);
+            if !uiaa_info.completed.contains(&AuthType::Dummy) {
+                uiaa_info.completed.push(AuthType::Dummy);
+            }
         }
+        AuthData::Terms(_) => {
+            if !uiaa_info.completed.contains(&AuthType::Terms) {
+                uiaa_info.completed.push(AuthType::Terms);
+            }
+        }
+        AuthData::OAuth(_) => {
+            let now_ms = crate::core::UnixMillis::now().get() as i64;
+            let allowed = data::user::key::get_cross_signing_replacement_allowed(user_id)
+                .await?
+                .is_some_and(|expires_ts| now_ms < expires_ts);
+            if allowed {
+                if !uiaa_info.completed.contains(&AuthType::OAuth) {
+                    uiaa_info.completed.push(AuthType::OAuth);
+                }
+            } else {
+                uiaa_info.auth_error = Some(AuthError::forbidden(
+                    "Cross-signing key replacement has not been approved by the authentication service.",
+                ));
+                crate::uiaa::update_session(
+                    user_id,
+                    device_id,
+                    uiaa_info.session.as_ref().expect("session is always set"),
+                    Some(&uiaa_info),
+                )
+                .await?;
+                return Ok((false, uiaa_info));
+            }
+        }
+        AuthData::FallbackAcknowledgement(_) => {}
         _ => return Err(MatrixError::invalid_param("Unsupported authentication stage.").into()),
     }
 
@@ -191,12 +339,17 @@ pub async fn try_auth(
         return Ok((false, uiaa_info));
     }
 
-    // UIAA was successful! Remove this session and return true
+    // UIAA was successful! Remove this session (unless deferred to atomic user creation) and return
+    // true
     crate::uiaa::update_session(
         user_id,
         device_id,
         uiaa_info.session.as_ref().expect("session is always set"),
-        None,
+        if delete_on_complete {
+            None
+        } else {
+            Some(&uiaa_info)
+        },
     )
     .await?;
     Ok((true, uiaa_info))
@@ -293,5 +446,316 @@ mod password_uiaa_rate_tests {
         ));
         // This is the same budget checked by password change and account deactivation.
         assert!(crate::hoops::check_password_attempt(id.as_str()).is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an empty dedicated PALPO_TEST_DATABASE_URL"]
+    async fn database_registration_token_reservations_preserve_atomicity_under_switches_repeats_and_concurrency()
+     {
+        use std::sync::Arc;
+
+        use tokio::sync::Barrier;
+
+        use crate::core::client::uiaa::{AuthFlow, RegistrationToken};
+
+        crate::test_database::init();
+        crate::config::CONFIG.get_or_init(|| {
+            serde_json::from_value(serde_json::json!({
+                "server_name":"uiaa-rate.example", "db":{"url":"unused"}
+            }))
+            .unwrap()
+        });
+        let server_name = &crate::config::get().server_name;
+        let uiaa_user = UserId::parse_with_server_name("", server_name).unwrap();
+        let device_id: OwnedDeviceId = "REGDEV".into();
+        let prefix = uuid::Uuid::new_v4().simple().to_string();
+        let token_a = format!("tokA_{prefix}");
+        let token_b_exhausted = format!("tokB_{prefix}");
+        let token_c_missing = format!("tokC_{prefix}");
+        let token_d = format!("tokD_{prefix}");
+        let token_conc = format!("tokConc_{prefix}");
+
+        assert!(
+            data::user::create_registration_token(&token_a, Some(1), None)
+                .await
+                .unwrap()
+        );
+        assert!(
+            data::user::create_registration_token(&token_b_exhausted, Some(1), None)
+                .await
+                .unwrap()
+        );
+        assert!(
+            data::user::try_consume_registration_token(&token_b_exhausted)
+                .await
+                .unwrap()
+        );
+        assert!(
+            data::user::create_registration_token(&token_d, Some(1), None)
+                .await
+                .unwrap()
+        );
+        assert!(
+            data::user::create_registration_token(&token_conc, Some(1), None)
+                .await
+                .unwrap()
+        );
+
+        let two_stage = UiaaInfo {
+            flows: vec![AuthFlow {
+                stages: vec![AuthType::EmailIdentity, AuthType::RegistrationToken],
+            }],
+            completed: Vec::new(),
+            params: Default::default(),
+            session: Some(format!("sess1_{prefix}")),
+            auth_error: None,
+        };
+        let sess1 = two_stage.session.clone().unwrap();
+        let now = UnixMillis::now().get() as i64;
+        data::user::uiaa::create_registration_session(
+            &uiaa_user,
+            &device_id,
+            &two_stage,
+            &"a".repeat(64),
+            now + 3_600_000,
+        )
+        .await
+        .unwrap();
+
+        let mk_auth = |tok: &str, sess: &str| -> AuthData {
+            let mut rt = RegistrationToken::new(tok.to_owned());
+            rt.session = Some(sess.to_owned());
+            AuthData::RegistrationToken(rt)
+        };
+
+        // 1. Reserve token A on session 1 (email stage still pending).
+        let (authed, info) = try_registration_auth(
+            &uiaa_user,
+            &device_id,
+            &mk_auth(&token_a, &sess1),
+            &two_stage,
+        )
+        .await
+        .unwrap();
+        assert!(!authed);
+        assert!(info.completed.contains(&AuthType::RegistrationToken));
+        let info_a = data::user::get_registration_token(&token_a)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((info_a.pending, info_a.completed), (1, 0));
+
+        // 2. Failed switch to exhausted token B (via UIAA) and missing token C
+        // must keep token A's pending count at 1 and prevent competing sessions
+        // from stealing token A.
+        let (authed_b, info_after_b) = try_registration_auth(
+            &uiaa_user,
+            &device_id,
+            &mk_auth(&token_b_exhausted, &sess1),
+            &two_stage,
+        )
+        .await
+        .unwrap();
+        assert!(!authed_b);
+        assert!(info_after_b.auth_error.is_some());
+        assert!(
+            !data::user::reserve_registration_token_for_session(
+                &uiaa_user,
+                &device_id,
+                &sess1,
+                &token_c_missing,
+                now,
+            )
+            .await
+            .unwrap()
+        );
+        let info_a = data::user::get_registration_token(&token_a)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (info_a.pending, info_a.completed),
+            (1, 0),
+            "failed token switches must not decrement previous reservation"
+        );
+
+        let mut competing = two_stage.clone();
+        let competing_sess = format!("competing_{prefix}");
+        competing.session = Some(competing_sess.clone());
+        data::user::uiaa::create_registration_session(
+            &uiaa_user,
+            &device_id,
+            &competing,
+            &"b".repeat(64),
+            now + 3_600_000,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !data::user::reserve_registration_token_for_session(
+                &uiaa_user,
+                &device_id,
+                &competing_sess,
+                &token_a,
+                now,
+            )
+            .await
+            .unwrap(),
+            "competing session must not acquire still-reserved single-use token A"
+        );
+
+        // 3. Repeated submission of token A on session 1 is idempotent.
+        let (authed_repeat_a, _) = try_registration_auth(
+            &uiaa_user,
+            &device_id,
+            &mk_auth(&token_a, &sess1),
+            &two_stage,
+        )
+        .await
+        .unwrap();
+        assert!(!authed_repeat_a);
+        let info_a = data::user::get_registration_token(&token_a)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((info_a.pending, info_a.completed), (1, 0));
+
+        // 4. Valid switch A -> D atomically releases A and reserves D, and
+        // repeated D submissions remain idempotent.
+        let (authed_d, _) = try_registration_auth(
+            &uiaa_user,
+            &device_id,
+            &mk_auth(&token_d, &sess1),
+            &two_stage,
+        )
+        .await
+        .unwrap();
+        assert!(!authed_d);
+        let (authed_d_repeat, _) = try_registration_auth(
+            &uiaa_user,
+            &device_id,
+            &mk_auth(&token_d, &sess1),
+            &two_stage,
+        )
+        .await
+        .unwrap();
+        assert!(!authed_d_repeat);
+        let info_a = data::user::get_registration_token(&token_a)
+            .await
+            .unwrap()
+            .unwrap();
+        let info_d = data::user::get_registration_token(&token_d)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((info_a.pending, info_a.completed), (0, 0));
+        assert_eq!((info_d.pending, info_d.completed), (1, 0));
+
+        // Cancelling session 1 releases D's pending count.
+        update_session(&uiaa_user, &device_id, &sess1, None)
+            .await
+            .unwrap();
+        update_session(&uiaa_user, &device_id, &competing_sess, None)
+            .await
+            .unwrap();
+        let info_d = data::user::get_registration_token(&token_d)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((info_d.pending, info_d.completed), (0, 0));
+
+        // 5. Concurrent single-stage registrations racing for 1-use `token_conc`:
+        // exactly one session reserves and finalizes account creation.
+        let single_stage_template = UiaaInfo {
+            flows: vec![AuthFlow {
+                stages: vec![AuthType::RegistrationToken],
+            }],
+            completed: Vec::new(),
+            params: Default::default(),
+            session: None,
+            auth_error: None,
+        };
+        let barrier = Arc::new(Barrier::new(4));
+        let mut handles = Vec::new();
+        for idx in 0..4usize {
+            let barrier = Arc::clone(&barrier);
+            let uiaa_user = uiaa_user.clone();
+            let device_id = device_id.clone();
+            let token_conc = token_conc.clone();
+            let mut expected = single_stage_template.clone();
+            let sess = format!("conc_{idx}_{prefix}");
+            expected.session = Some(sess.clone());
+            data::user::uiaa::create_registration_session(
+                &uiaa_user,
+                &device_id,
+                &expected,
+                &format!("{idx:064x}"),
+                now + 3_600_000,
+            )
+            .await
+            .unwrap();
+            handles.push(tokio::spawn(async move {
+                let mut rt = RegistrationToken::new(token_conc);
+                rt.session = Some(sess.clone());
+                let auth = AuthData::RegistrationToken(rt);
+                barrier.wait().await;
+                let (won, _) = try_registration_auth(&uiaa_user, &device_id, &auth, &expected)
+                    .await
+                    .unwrap();
+                (idx, sess, won)
+            }));
+        }
+
+        let mut winners = Vec::new();
+        for handle in handles {
+            let (idx, sess, won) = handle.await.unwrap();
+            if won {
+                winners.push((idx, sess));
+            } else {
+                update_session(&uiaa_user, &device_id, &sess, None)
+                    .await
+                    .unwrap();
+            }
+        }
+        assert_eq!(
+            winners.len(),
+            1,
+            "exactly one concurrent session may reserve a 1-use token"
+        );
+        let (winner_idx, winner_sess) = &winners[0];
+        let before_finalize = data::user::get_registration_token(&token_conc)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((before_finalize.pending, before_finalize.completed), (1, 0));
+
+        let localpart = format!("conc_{winner_idx}_{prefix}");
+        let created_id = UserId::parse_with_server_name(localpart.as_str(), server_name).unwrap();
+        let new_user = data::user::NewDbUser {
+            id: created_id.clone(),
+            ty: None,
+            is_admin: false,
+            is_guest: false,
+            is_local: true,
+            localpart,
+            server_name: server_name.clone(),
+            appservice_id: None,
+            created_at: UnixMillis::now(),
+        };
+        data::user::registration_email::create_registered_user_with_uiaa(
+            &new_user,
+            None,
+            None,
+            Some((&uiaa_user, &device_id, winner_sess.as_str())),
+            now,
+        )
+        .await
+        .unwrap();
+
+        let after_finalize = data::user::get_registration_token(&token_conc)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((after_finalize.pending, after_finalize.completed), (0, 1));
     }
 }

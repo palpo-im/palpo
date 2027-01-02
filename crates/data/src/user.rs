@@ -1014,6 +1014,17 @@ pub async fn delete_refresh_tokens(user_id: &UserId) -> DataResult<()> {
     Ok(())
 }
 
+pub async fn revoke_transient_auth_tokens(user_id: &UserId) -> DataResult<()> {
+    let mut conn = crate::db();
+    diesel::delete(user_openid_tokens::table.filter(user_openid_tokens::user_id.eq(user_id)))
+        .execute(&mut conn)
+        .await?;
+    diesel::delete(user_login_tokens::table.filter(user_login_tokens::user_id.eq(user_id)))
+        .execute(&mut conn)
+        .await?;
+    Ok(())
+}
+
 pub async fn remove_all_devices(user_id: &UserId) -> DataResult<()> {
     for device in device::get_devices(user_id).await? {
         device::remove_device(user_id, &device.device_id).await?;
@@ -1022,6 +1033,7 @@ pub async fn remove_all_devices(user_id: &UserId) -> DataResult<()> {
     key::delete_all_device_keys(user_id).await?;
     delete_access_tokens(user_id).await?;
     delete_refresh_tokens(user_id).await?;
+    revoke_transient_auth_tokens(user_id).await?;
     pusher::delete_user_pushers(user_id).await?;
     delete_dehydrated_devices(user_id).await
 }
@@ -1153,6 +1165,8 @@ pub async fn deactivate(user_id: &UserId) -> DataResult<()> {
     diesel::delete(user_access_tokens::table.filter(user_access_tokens::user_id.eq(user_id)))
         .execute(&mut crate::db())
         .await?;
+    delete_refresh_tokens(user_id).await?;
+    revoke_transient_auth_tokens(user_id).await?;
     access_token::invalidate_user(user_id);
 
     Ok(())
@@ -1305,6 +1319,7 @@ pub async fn set_locked(
             ))
             .execute(&mut crate::db())
             .await?;
+        revoke_transient_auth_tokens(user_id).await?;
     } else {
         diesel::update(users::table.find(user_id))
             .set((
@@ -1328,6 +1343,7 @@ pub async fn set_suspended(user_id: &UserId, suspended: bool) -> DataResult<()> 
             .set(users::suspended_at.eq(Some(UnixMillis::now())))
             .execute(&mut crate::db())
             .await?;
+        revoke_transient_auth_tokens(user_id).await?;
     } else {
         diesel::update(users::table.find(user_id))
             .set(users::suspended_at.eq::<Option<UnixMillis>>(None))

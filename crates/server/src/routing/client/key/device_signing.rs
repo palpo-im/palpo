@@ -19,15 +19,41 @@ pub(super) async fn upload(_aa: AuthArgs, req: &mut Request, depot: &mut Depot) 
     let sender_id = authed.user_id();
 
     let payload = req.payload().await?;
+    let delegated_auth = config::get()
+        .enabled_delegated_auth()
+        .filter(|_| authed.is_delegated_auth());
     // UIAA
-    let mut uiaa_info = UiaaInfo {
-        flows: vec![AuthFlow {
-            stages: vec![AuthType::Password],
-        }],
-        completed: Vec::new(),
-        params: Default::default(),
-        session: None,
-        auth_error: None,
+    let mut uiaa_info = if let Some(da) = delegated_auth {
+        let params = da
+            .account_management_url
+            .as_deref()
+            .or(da.issuer.as_deref())
+            .filter(|url| !url.trim().is_empty())
+            .and_then(|url| {
+                serde_json::value::to_raw_value(&serde_json::json!({
+                    "m.oauth": { "url": url }
+                }))
+                .ok()
+            });
+        UiaaInfo {
+            flows: vec![AuthFlow {
+                stages: vec![AuthType::OAuth],
+            }],
+            completed: Vec::new(),
+            params,
+            session: None,
+            auth_error: None,
+        }
+    } else {
+        UiaaInfo {
+            flows: vec![AuthFlow {
+                stages: vec![AuthType::Password],
+            }],
+            completed: Vec::new(),
+            params: Default::default(),
+            session: None,
+            auth_error: None,
+        }
     };
     let body = serde_json::from_slice::<UploadSigningKeysReqBody>(payload);
     let mut challenged_body = if let Ok(body) = &body {
@@ -50,39 +76,47 @@ pub(super) async fn upload(_aa: AuthArgs, req: &mut Request, depot: &mut Depot) 
         return Err(MatrixError::bad_json("missing challenged signing key payload").into());
     }
 
-    // When this request is authenticated by a delegated OIDC token, UIA is not
-    // used. Local password/appservice sessions still follow the legacy UIA
-    // path even when delegated auth is enabled globally.
-    let uia_required =
-        if config::get().enabled_delegated_auth().is_some() && authed.is_delegated_auth() {
+    // Initial cross-signing setup and idempotent re-uploads do not require UIA.
+    // Replacing existing cross-signing keys requires either an active admin/MAS
+    // replacement approval window or interactive authentication (`m.oauth` under
+    // delegated OIDC, `m.login.password` for native accounts).
+    let mut used_replacement_bypass = false;
+    let uia_required = if let Ok(body) = &body {
+        let exist_master_key = crate::user::key::get_master_key(sender_id).await?;
+        let exist_self_signing_key = crate::user::key::get_self_signing_key(sender_id).await?;
+        let exist_user_signing_key = crate::user::key::get_user_signing_key(sender_id).await?;
+        if exist_master_key.is_none()
+            && exist_self_signing_key.is_none()
+            && exist_user_signing_key.is_none()
+        {
             false
-        } else if let Ok(body) = &body {
-            let exist_master_key = crate::user::key::get_master_key(sender_id).await?;
-            let exist_self_signing_key = crate::user::key::get_self_signing_key(sender_id).await?;
-            let exist_user_signing_key = crate::user::key::get_user_signing_key(sender_id).await?;
-            if exist_master_key.is_none()
-                && exist_self_signing_key.is_none()
-                && exist_user_signing_key.is_none()
-            {
+        } else {
+            let effective_body = signing_key_payload_for_uia(body, challenged_body.as_ref());
+            let changed = signing_key_payload_changed(
+                effective_body,
+                exist_master_key.as_ref(),
+                exist_self_signing_key.as_ref(),
+                exist_user_signing_key.as_ref(),
+            );
+            if !changed {
                 false
             } else if let Some(expires_ts) =
                 data::user::key::get_cross_signing_replacement_allowed(sender_id).await?
             {
                 let now_ms = crate::core::UnixMillis::now().get() as i64;
-                // Bypass still valid — skip UIA
-                now_ms >= expires_ts
+                if now_ms < expires_ts {
+                    used_replacement_bypass = true;
+                    false
+                } else {
+                    true
+                }
             } else {
-                let body = signing_key_payload_for_uia(body, challenged_body.as_ref());
-                signing_key_payload_changed(
-                    body,
-                    exist_master_key.as_ref(),
-                    exist_self_signing_key.as_ref(),
-                    exist_user_signing_key.as_ref(),
-                )
+                true
             }
-        } else {
-            true
-        };
+        }
+    } else {
+        true
+    };
 
     if body.is_err()
         || body
@@ -121,6 +155,8 @@ pub(super) async fn upload(_aa: AuthArgs, req: &mut Request, depot: &mut Depot) 
             return Err(uiaa.into());
         }
         restore_signing_key_payload(&mut body, challenged_body)?;
+    } else if let Some(session) = finalize_non_uia_signing_key_body(&mut body, challenged_body)? {
+        crate::uiaa::update_session(sender_id, authed.require_device_id()?, &session, None).await?;
     }
 
     if !signing_key_payload_missing(&body) {
@@ -139,6 +175,10 @@ pub(super) async fn upload(_aa: AuthArgs, req: &mut Request, depot: &mut Depot) 
             true, // notify so that other users see the new keys
         )
         .await?;
+
+        if used_replacement_bypass || (uia_required && delegated_auth.is_some()) {
+            data::user::key::set_cross_signing_replacement_allowed(sender_id, 0).await?;
+        }
     }
     empty_ok()
 }
@@ -213,6 +253,23 @@ fn restore_signing_key_payload(
         return Err(MatrixError::bad_json("missing signing key payload"));
     }
     Ok(())
+}
+
+fn finalize_non_uia_signing_key_body(
+    body: &mut UploadSigningKeysReqBody,
+    challenged_body: Option<UploadSigningKeysReqBody>,
+) -> Result<Option<String>, MatrixError> {
+    if signing_key_payload_missing(body) && challenged_body.is_some() {
+        let session = body
+            .auth
+            .as_ref()
+            .and_then(|auth| auth.session())
+            .map(ToOwned::to_owned);
+        restore_signing_key_payload(body, challenged_body)?;
+        Ok(session)
+    } else {
+        Ok(None)
+    }
 }
 
 #[cfg(test)]
@@ -379,5 +436,22 @@ mod tests {
 
         assert!(restore_signing_key_payload(&mut body, None).is_err());
         assert!(restore_signing_key_payload(&mut body, Some(empty_upload_body())).is_err());
+    }
+
+    #[test]
+    fn approved_auth_only_retry_restores_challenged_signing_keys_and_returns_session() {
+        let mut body = auth_only_upload_body("oauth-session-1");
+        let session = finalize_non_uia_signing_key_body(
+            &mut body,
+            Some(upload_body_with_master_key("@alice:example.com")),
+        )
+        .unwrap();
+
+        assert_eq!(session.as_deref(), Some("oauth-session-1"));
+        assert_eq!(
+            body.master_key.as_ref().unwrap().user_id.as_str(),
+            "@alice:example.com"
+        );
+        assert!(!signing_key_payload_missing(&body));
     }
 }
