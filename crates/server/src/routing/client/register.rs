@@ -93,6 +93,13 @@ async fn register(
                     })
                     .ok_or(MatrixError::invalid_username("username is invalid"))?;
             proposed_user_id.validate_strict()?;
+            if appservice.is_none()
+                && conf
+                    .forbidden_usernames
+                    .is_match(proposed_user_id.localpart())
+            {
+                return Err(MatrixError::invalid_username("username is forbidden").into());
+            }
             if data::user::user_exists(&proposed_user_id).await? {
                 return Err(MatrixError::user_in_use("desired user id is already taken").into());
             }
@@ -543,6 +550,13 @@ async fn available(
         .ok()
         .filter(|user_id| !user_id.is_historical() && user_id.server_name() == server_name)
         .ok_or(MatrixError::invalid_username("Username is invalid."))?;
+
+    if config::get()
+        .forbidden_usernames
+        .is_match(user_id.localpart())
+    {
+        return Err(MatrixError::invalid_username("Username is forbidden.").into());
+    }
 
     // Check if username is creative enough
     let query = users::table.find(&user_id);
