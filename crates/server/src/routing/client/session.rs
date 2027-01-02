@@ -471,10 +471,12 @@ async fn delegated_password_login(
         if status.as_u16() == 401 || status.as_u16() == 403 {
             return Err(MatrixError::forbidden("Wrong username or password.", None).into());
         }
-        return Err(MatrixError::unknown(format!(
-            "Delegated password login failed (status={status}): {body}"
-        ))
-        .into());
+        tracing::warn!(
+            %status,
+            upstream_body = %body,
+            "Delegated password login upstream endpoint returned non-success status"
+        );
+        return Err(MatrixError::unknown("Delegated password login service error.").into());
     }
 
     let delegated = response

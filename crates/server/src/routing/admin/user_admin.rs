@@ -650,14 +650,9 @@ pub async fn deactivate_user(
     // Get all joined rooms before deactivation
     let joined_rooms = data::user::joined_rooms(&user_id).await?;
 
-    // Perform full deactivation
-    user::full_user_deactivate(&user_id, &joined_rooms).await?;
-
-    // Erase user data if requested
-    if body.erase.unwrap_or(false) {
-        // Delete all media
-        user::delete_all_media(&user_id).await?;
-    }
+    // Perform full deactivation (and full GDPR erasure when requested)
+    user::full_user_deactivate_with_erase(&user_id, &joined_rooms, body.erase.unwrap_or(false))
+        .await?;
 
     empty_ok()
 }

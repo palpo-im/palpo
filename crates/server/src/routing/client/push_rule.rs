@@ -7,9 +7,56 @@ use crate::core::client::push::{
 };
 use crate::core::push::{
     InsertPushRuleError, NewConditionalPushRule, NewPatternedPushRule, NewPushRule,
-    NewSimplePushRule, RemovePushRuleError, RuleKind, RuleScope, ScopeKindRuleReqArgs,
+    NewSimplePushRule, PushCondition, RemovePushRuleError, RuleKind, RuleScope,
+    ScopeKindRuleReqArgs,
 };
 use crate::{AppError, DepotExt, EmptyResult, JsonResult, MatrixError, empty_ok, hoops, json_ok};
+
+const MAX_PUSH_RULE_ID_LEN: usize = 255;
+const MAX_PUSH_RULE_PATTERN_LEN: usize = 1024;
+const MAX_PUSH_RULE_CONDITIONS: usize = 32;
+const MAX_CUSTOM_PUSH_RULES_PER_KIND: usize = 256;
+
+fn validate_push_conditions(conditions: &[PushCondition]) -> Result<(), MatrixError> {
+    if conditions.len() > MAX_PUSH_RULE_CONDITIONS {
+        return Err(MatrixError::invalid_param(
+            "push rule contains too many conditions (max 32)",
+        ));
+    }
+    for condition in conditions {
+        match condition {
+            PushCondition::EventMatch(data)
+                if data.key.len() > MAX_PUSH_RULE_PATTERN_LEN
+                    || data.pattern.len() > MAX_PUSH_RULE_PATTERN_LEN =>
+            {
+                return Err(MatrixError::invalid_param(
+                    "push rule event_match key or pattern exceeds maximum length (1024)",
+                ));
+            }
+            PushCondition::EventPropertyIs(data) if data.key.len() > MAX_PUSH_RULE_PATTERN_LEN => {
+                return Err(MatrixError::invalid_param(
+                    "push rule event_property_is key exceeds maximum length (1024)",
+                ));
+            }
+            PushCondition::EventPropertyContains(data)
+                if data.key.len() > MAX_PUSH_RULE_PATTERN_LEN =>
+            {
+                return Err(MatrixError::invalid_param(
+                    "push rule event_property_contains key exceeds maximum length (1024)",
+                ));
+            }
+            PushCondition::SenderNotificationPermission(data)
+                if data.key.len() > MAX_PUSH_RULE_PATTERN_LEN =>
+            {
+                return Err(MatrixError::invalid_param(
+                    "push rule sender_notification_permission key exceeds maximum length",
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
 
 fn concurrent_update_error() -> AppError {
     let mut error = MatrixError::unknown("push rules changed concurrently; retry the request");
@@ -19,11 +66,13 @@ fn concurrent_update_error() -> AppError {
 
 pub fn authed_router() -> Router {
     Router::with_path("pushrules")
+        .hoop(hoops::limit_rate)
         .get(list_rules)
         .push(Router::with_path("global").get(global))
         .push(
             Router::with_path("{scope}/{kind}/{rule_id}")
                 .get(get_rule)
+                .put(set_rule)
                 .delete(delete_rule)
                 .push(
                     Router::with_path("actions")
@@ -35,10 +84,6 @@ pub fn authed_router() -> Router {
                         .get(get_enabled)
                         .put(set_enabled),
                 ),
-        )
-        .push(
-            Router::with_hoop(hoops::limit_rate)
-                .push(Router::with_path("{scope}/{kind}/{rule_id}").put(set_rule)),
         )
 }
 
@@ -83,6 +128,9 @@ async fn get_rule(args: ScopeKindRuleReqArgs, depot: &mut Depot) -> JsonResult<R
 #[cfg_attr(not(feature = "openapi"), salvo::handler)]
 async fn set_rule(args: SetRuleReqArgs, req: &mut Request, depot: &mut Depot) -> EmptyResult {
     let authed = depot.authed_info()?;
+    if args.rule_id.len() > MAX_PUSH_RULE_ID_LEN {
+        return Err(MatrixError::invalid_param("rule_id exceeds maximum length (255)").into());
+    }
     let payload = req.payload().await?;
     let new_rule: NewPushRule = match &args.kind {
         RuleKind::Override => {
@@ -90,6 +138,7 @@ async fn set_rule(args: SetRuleReqArgs, req: &mut Request, depot: &mut Depot) ->
                 actions,
                 conditions,
             } = serde_json::from_slice(payload)?;
+            validate_push_conditions(&conditions)?;
             NewPushRule::Override(NewConditionalPushRule::new(
                 args.rule_id.clone(),
                 conditions,
@@ -101,6 +150,7 @@ async fn set_rule(args: SetRuleReqArgs, req: &mut Request, depot: &mut Depot) ->
                 actions,
                 conditions,
             } = serde_json::from_slice(payload)?;
+            validate_push_conditions(&conditions)?;
             NewPushRule::Underride(NewConditionalPushRule::new(
                 args.rule_id.clone(),
                 conditions,
@@ -119,6 +169,12 @@ async fn set_rule(args: SetRuleReqArgs, req: &mut Request, depot: &mut Depot) ->
         }
         RuleKind::Content => {
             let PatternedReqBody { actions, pattern } = serde_json::from_slice(payload)?;
+            if pattern.len() > MAX_PUSH_RULE_PATTERN_LEN {
+                return Err(MatrixError::invalid_param(
+                    "push rule pattern exceeds maximum length (1024)",
+                )
+                .into());
+            }
             NewPushRule::Content(NewPatternedPushRule::new(
                 args.rule_id.clone(),
                 pattern,
@@ -143,6 +199,58 @@ async fn set_rule(args: SetRuleReqArgs, req: &mut Request, depot: &mut Depot) ->
                 "the stored push rules could not be parsed; refusing to overwrite them",
             )
         })?;
+
+    let is_replacing_existing = writable
+        .content
+        .global
+        .get(args.kind.clone(), &args.rule_id)
+        .is_some();
+    if !is_replacing_existing {
+        let custom_count = match &args.kind {
+            RuleKind::Override => writable
+                .content
+                .global
+                .override_
+                .iter()
+                .filter(|r| !r.default)
+                .count(),
+            RuleKind::Underride => writable
+                .content
+                .global
+                .underride
+                .iter()
+                .filter(|r| !r.default)
+                .count(),
+            RuleKind::Content => writable
+                .content
+                .global
+                .content
+                .iter()
+                .filter(|r| !r.default)
+                .count(),
+            RuleKind::Room => writable
+                .content
+                .global
+                .room
+                .iter()
+                .filter(|r| !r.default)
+                .count(),
+            RuleKind::Sender => writable
+                .content
+                .global
+                .sender
+                .iter()
+                .filter(|r| !r.default)
+                .count(),
+            _ => 0,
+        };
+        if custom_count >= MAX_CUSTOM_PUSH_RULES_PER_KIND {
+            return Err(MatrixError::invalid_param(
+                "maximum number of custom push rules reached for this kind (256)",
+            )
+            .into());
+        }
+    }
 
     if let Err(error) =
         writable

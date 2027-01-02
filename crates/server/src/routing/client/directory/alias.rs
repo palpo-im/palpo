@@ -49,6 +49,18 @@ pub(super) async fn upsert_alias(
         return Err(MatrixError::invalid_param("alias is from another server").into());
     }
 
+    if authed.appservice().is_none()
+        && !authed.is_admin()
+        && (crate::config::get()
+            .forbidden_alias_names
+            .is_match(alias_id.alias())
+            || crate::config::get()
+                .forbidden_alias_names
+                .is_match(alias_id.as_str()))
+    {
+        return Err(MatrixError::forbidden("Room alias is forbidden.", None).into());
+    }
+
     crate::room::alias::check_client_alias_namespace(&alias_id, authed.appservice()).await?;
 
     if data::room::get_alias(&alias_id).await?.is_some() {

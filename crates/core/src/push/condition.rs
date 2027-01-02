@@ -770,7 +770,11 @@ fn compile_word_regex_entry(pattern: &str) -> CachedWordRegex {
 
 fn cached_word_regex_entry(pattern: &str) -> CachedWordRegex {
     if pattern.len() > REGEX_CACHE_MAX_PATTERN_LEN {
-        return compile_word_regex_entry(pattern);
+        return CachedWordRegex {
+            regex: None,
+            #[cfg(test)]
+            compile_id: 0,
+        };
     }
 
     let shard = &WORD_REGEX_CACHE[regex_shard_index(pattern)];

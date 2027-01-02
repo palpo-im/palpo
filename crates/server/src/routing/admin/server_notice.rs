@@ -80,13 +80,18 @@ pub async fn send_server_notice(
 
     let event_type = body.r#type.as_deref().unwrap_or("m.room.message");
 
-    // Find an existing shared room between the server user and the target,
-    // or create one if none exists.
+    // Find a dedicated 1:1 shared room between the server user and the target
+    // (excluding the #admins room and any multi-user room), or create one if none exists.
     let server_user = crate::config::server_user_id();
     let rooms = crate::data::user::joined_rooms(&user_id).await?;
     let mut notice_room = None;
     for room_id in &rooms {
-        if crate::room::user::is_joined(server_user, room_id).await? {
+        if crate::room::is_admin_room(room_id).await? {
+            continue;
+        }
+        if crate::room::user::is_joined(server_user, room_id).await?
+            && crate::room::joined_member_count(room_id).await.unwrap_or(0) <= 2
+        {
             notice_room = Some(room_id.clone());
             break;
         }

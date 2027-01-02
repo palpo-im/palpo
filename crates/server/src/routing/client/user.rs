@@ -21,6 +21,7 @@ pub fn authed_router() -> Router {
             Router::with_path("{user_id}")
                 .push(
                     Router::with_path("filter")
+                        .hoop(hoops::limit_rate)
                         .post(filter::create_filter)
                         .push(Router::with_path("{filter_id}").get(filter::get_filter)),
                 )
@@ -49,6 +50,7 @@ pub fn authed_router() -> Router {
 pub fn stable_v1_router() -> Router {
     Router::with_path("mutual_rooms")
         .hoop(hoops::auth_by_access_token_without_query_masquerade)
+        .hoop(hoops::limit_rate)
         .get(room::get_mutual_rooms_v1)
 }
 

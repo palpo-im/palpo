@@ -248,6 +248,13 @@ fn forwarded_ips_are_all_loopback(req: &Request) -> bool {
     true
 }
 
+#[cfg(unix)]
+fn has_explicit_forwarding_headers(req: &Request) -> bool {
+    req.headers().contains_key("x-forwarded-for")
+        || req.headers().contains_key("x-real-ip")
+        || req.headers().contains_key("forwarded")
+}
+
 fn extract_bearer_token(req: &Request) -> Option<&str> {
     let header = req.headers().get(AUTHORIZATION)?.to_str().ok()?.trim();
     let (scheme, rest) = header.split_once(char::is_whitespace)?;
@@ -294,7 +301,9 @@ pub(crate) async fn ensure_ops_endpoint_authorized(req: &Request) -> bool {
         }
         salvo::conn::SocketAddr::Unknown => forwarded_ips_are_all_loopback(req),
         #[cfg(unix)]
-        salvo::conn::SocketAddr::Unix(_) => forwarded_ips_are_all_loopback(req),
+        salvo::conn::SocketAddr::Unix(_) => {
+            has_explicit_forwarding_headers(req) && forwarded_ips_are_all_loopback(req)
+        }
         _ => false,
     }
 }

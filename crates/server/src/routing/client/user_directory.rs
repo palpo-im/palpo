@@ -39,6 +39,18 @@ async fn search(
 }
 
 const SEARCH_BATCH_SIZE: usize = 128;
+const MAX_USER_DIRECTORY_LIMIT: usize = 200;
+
+fn escape_ilike_term(term: &str) -> String {
+    let mut escaped = String::with_capacity(term.len());
+    for ch in term.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
 
 #[derive(diesel::QueryableByName)]
 struct DirectoryProfile {
@@ -59,6 +71,14 @@ struct DirectoryMembership {
 }
 
 async fn search_users(sender: &UserId, term: &str, limit: usize) -> AppResult<SearchUsersResBody> {
+    if term.trim().is_empty() {
+        return Ok(SearchUsersResBody {
+            results: Vec::new(),
+            limited: false,
+        });
+    }
+    let limit = limit.min(MAX_USER_DIRECTORY_LIMIT);
+    let escaped_pattern = format!("%{}%", escape_ilike_term(term));
     let sender_rooms: HashSet<_> = data::user::joined_rooms(sender)
         .await?
         .into_iter()
@@ -70,16 +90,16 @@ async fn search_users(sender: &UserId, term: &str, limit: usize) -> AppResult<Se
         // Global profiles only, with stable keyset pagination. A room-specific
         // profile must not duplicate a user or supply their directory identity.
         let profiles = diesel::sql_query(
-            "SELECT user_id, display_name, avatar_url FROM (
+            r#"SELECT user_id, display_name, avatar_url FROM (
                 SELECT DISTINCT ON (user_id) user_id, display_name, avatar_url
                 FROM user_profiles WHERE room_id IS NULL ORDER BY user_id, id DESC
             ) AS profiles WHERE user_id <> $1 AND user_id > $2
-                AND (user_id ILIKE $3 OR display_name ILIKE $3)
-            ORDER BY user_id LIMIT $4",
+                AND (user_id ILIKE $3 ESCAPE '\' OR display_name ILIKE $3 ESCAPE '\')
+            ORDER BY user_id LIMIT $4"#,
         )
         .bind::<diesel::sql_types::Text, _>(sender.as_str())
         .bind::<diesel::sql_types::Text, _>(&after)
-        .bind::<diesel::sql_types::Text, _>(format!("%{term}%"))
+        .bind::<diesel::sql_types::Text, _>(&escaped_pattern)
         .bind::<diesel::sql_types::BigInt, _>(SEARCH_BATCH_SIZE as i64)
         .load::<DirectoryProfile>(&mut crate::data::db())
         .await?;

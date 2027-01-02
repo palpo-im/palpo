@@ -177,9 +177,14 @@ fn router_inner() -> Router {
             ),
         )
         .push(Router::with_path("versions").get(supported_versions))
-        .push(Router::with_path("v1/auth_metadata").get(unstable::auth_metadata))
+        .push(
+            Router::with_path("v1/auth_metadata")
+                .hoop(hoops::limit_rate)
+                .get(unstable::auth_metadata),
+        )
         .push(
             Router::with_path("oidc")
+                .hoop(hoops::limit_rate)
                 .push(Router::with_path("status").get(oidc::oidc_status))
                 .push(Router::with_path("auth").get(oidc::oidc_auth))
                 .push(Router::with_path("callback").get(oidc::oidc_callback))
