@@ -565,11 +565,22 @@ pub async fn fetch_remote_thumbnail(
     timeout_ms: Duration,
     dim: &Dimension,
 ) -> AppResult<FileMeta> {
+    fetch_remote_thumbnail_with_cache(mxc, user, server, timeout_ms, dim, true).await
+}
+
+pub async fn fetch_remote_thumbnail_with_cache(
+    mxc: &Mxc<'_>,
+    user: Option<&UserId>,
+    server: Option<&ServerName>,
+    timeout_ms: Duration,
+    dim: &Dimension,
+    persist_cache: bool,
+) -> AppResult<FileMeta> {
     crate::media::validate_media_id(mxc.media_id)?;
     let _permit = admit_download(REMOTE_DOWNLOADS.clone())?;
     check_fetch_authorized(mxc)?;
 
-    match fetch_thumbnail_authenticated(mxc, user, server, timeout_ms, dim).await {
+    match fetch_thumbnail_authenticated(mxc, user, server, timeout_ms, dim, persist_cache).await {
         // Only an unsupported endpoint warrants a second request. In particular,
         // never retry a size rejection, a denial or malformed multipart as v3.
         Err(AppError::Matrix(error))
@@ -580,7 +591,7 @@ pub async fn fetch_remote_thumbnail(
                         | crate::core::error::ErrorKind::Unknown
                 ) =>
         {
-            fetch_thumbnail_unauthenticated(mxc, user, server, timeout_ms, dim).await
+            fetch_thumbnail_unauthenticated(mxc, user, server, timeout_ms, dim, persist_cache).await
         }
         result => result,
     }
@@ -592,6 +603,7 @@ async fn fetch_thumbnail_authenticated(
     server: Option<&ServerName>,
     timeout_ms: Duration,
     dim: &Dimension,
+    persist_cache: bool,
 ) -> AppResult<FileMeta> {
     let target_server = server.unwrap_or(mxc.server_name);
     let origin = target_server.origin().await;
@@ -617,7 +629,9 @@ async fn fetch_thumbnail_authenticated(
         crate::sending::send_federation_request(target_server, thumbnail_req, None).await?;
     let meta = read_media_response(response, config::get().media.max_remote_thumbnail_size).await?;
 
-    save_fetched_thumbnail(mxc, user, dim, &meta).await;
+    if persist_cache {
+        save_fetched_thumbnail(mxc, user, dim, &meta).await;
+    }
 
     Ok(meta)
 }
@@ -651,6 +665,7 @@ async fn fetch_thumbnail_unauthenticated(
     server: Option<&ServerName>,
     timeout_ms: Duration,
     dim: &Dimension,
+    persist_cache: bool,
 ) -> AppResult<FileMeta> {
     let target_server = server.unwrap_or(mxc.server_name);
     let origin = target_server.origin().await;
@@ -677,7 +692,9 @@ async fn fetch_thumbnail_unauthenticated(
         crate::sending::send_federation_request(target_server, thumbnail_req, None).await?;
     let meta = read_media_response(response, config::get().media.max_remote_thumbnail_size).await?;
 
-    save_fetched_thumbnail(mxc, user, dim, &meta).await;
+    if persist_cache {
+        save_fetched_thumbnail(mxc, user, dim, &meta).await;
+    }
 
     Ok(meta)
 }
