@@ -875,12 +875,9 @@
 #
 # allow_loopback = false
 
-# Set this to true to allow federating device display names / allow
-# external users to see your device display name. If federation is
-# disabled entirely (`allow_federation`), this is inherently false. For
-# privacy reasons, this is best left disabled.
+# Allow federating device display names to remote homeservers.
 #
-# allow_device_name = false
+# allow_device_name = true
 
 # Config option to allow or disallow incoming federation requests that
 # obtain the profiles of our local users from

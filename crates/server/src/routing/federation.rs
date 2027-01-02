@@ -187,10 +187,10 @@ mod tests {
             .add_header("authorization", "Bearer client-token", true)
             .send(&service)
             .await;
-            assert_eq!(bearer_response.status_code, Some(StatusCode::UNAUTHORIZED));
+            assert_eq!(bearer_response.status_code, Some(StatusCode::FORBIDDEN));
             assert_eq!(
                 bearer_response.take_json::<Value>().await.unwrap()["errcode"],
-                "M_UNAUTHORIZED"
+                "M_FORBIDDEN"
             );
 
             let mut query_token_response = TestClient::get(format!(
@@ -200,11 +200,11 @@ mod tests {
             .await;
             assert_eq!(
                 query_token_response.status_code,
-                Some(StatusCode::UNAUTHORIZED)
+                Some(StatusCode::FORBIDDEN)
             );
             assert_eq!(
                 query_token_response.take_json::<Value>().await.unwrap()["errcode"],
-                "M_UNAUTHORIZED"
+                "M_FORBIDDEN"
             );
         }
     }

@@ -610,7 +610,7 @@
 //     // allow_loopback false
 //
 //     // Allow federating device display names.
-//     // allow_device_name false
+//     // allow_device_name true
 //
 //     // Allow incoming federation profile lookups.
 //     // allow_inbound_profile_lookup true

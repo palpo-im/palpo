@@ -21,11 +21,11 @@ pub struct FederationConfig {
     #[serde(default)]
     pub allow_loopback: bool,
 
-    /// Set this to true to allow federating device display names / allow
-    /// external users to see your device display name. If federation is
-    /// disabled entirely (`allow_federation`), this is inherently false. For
-    /// privacy reasons, this is best left disabled.
-    #[serde(default)]
+    /// Allow federating device display names to remote homeservers over
+    /// `/_matrix/federation/v1/user/keys/query` and `/user/devices/{userId}`.
+    /// Enabled by default for Matrix specification interoperability; set to
+    /// `false` to withhold local device display names from remote servers.
+    #[serde(default = "default_true")]
     pub allow_device_name: bool,
 
     /// Config option to allow or disallow incoming federation requests that
@@ -79,7 +79,7 @@ impl Default for FederationConfig {
         Self {
             enable: true,
             allow_loopback: false,
-            allow_device_name: false,
+            allow_device_name: true,
             allow_inbound_profile_lookup: true,
             allowed_servers: None,
             denied_servers: Vec::new(),

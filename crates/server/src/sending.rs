@@ -138,18 +138,102 @@ pub async fn filter_room_acl_servers(
     room_id: &RoomId,
     servers: impl IntoIterator<Item = OwnedServerName>,
 ) -> Vec<OwnedServerName> {
-    let mut allowed = Vec::new();
-    for server in servers {
-        if crate::event::handler::acl_check(&server, room_id)
-            .await
-            .is_ok()
-        {
-            allowed.push(server);
-        } else {
-            debug!(%room_id, %server, "skipping outbound delivery to server denied by room ACL");
-        }
+    let current_acl = load_current_room_acl(room_id).await;
+    servers
+        .into_iter()
+        .filter(|server| {
+            let allowed = server_allowed_for_pdu_delivery(server, false, None, current_acl.as_ref());
+            if !allowed {
+                debug!(%room_id, %server, "skipping outbound delivery to server denied by room ACL");
+            }
+            allowed
+        })
+        .collect()
+}
+
+pub async fn filter_room_acl_servers_for_pdu(
+    room_id: &RoomId,
+    pdu_id: &EventId,
+    servers: impl IntoIterator<Item = OwnedServerName>,
+) -> Vec<OwnedServerName> {
+    let is_acl_state_event = crate::room::timeline::get_pdu(pdu_id)
+        .await
+        .is_ok_and(|pdu| {
+            pdu.event_ty == crate::core::events::TimelineEventType::RoomServerAcl
+                && pdu.state_key.as_deref() == Some("")
+        });
+    let before_acl = if is_acl_state_event {
+        load_before_pdu_room_acl(pdu_id).await
+    } else {
+        None
+    };
+    let current_acl = load_current_room_acl(room_id).await;
+
+    servers
+        .into_iter()
+        .filter(|server| {
+            let allowed = server_allowed_for_pdu_delivery(
+                server,
+                is_acl_state_event,
+                before_acl.as_ref(),
+                current_acl.as_ref(),
+            );
+            if !allowed {
+                debug!(
+                    %room_id,
+                    %pdu_id,
+                    %server,
+                    "skipping outbound PDU delivery to server denied by room ACL"
+                );
+            }
+            allowed
+        })
+        .collect()
+}
+
+async fn load_current_room_acl(
+    room_id: &RoomId,
+) -> Option<crate::core::events::room::server_acl::RoomServerAclEventContent> {
+    let acl_event = crate::room::get_state(
+        room_id,
+        &crate::core::events::StateEventType::RoomServerAcl,
+        "",
+        None,
+    )
+    .await
+    .ok()?;
+    acl_event.get_content().ok()
+}
+
+async fn load_before_pdu_room_acl(
+    pdu_id: &EventId,
+) -> Option<crate::core::events::room::server_acl::RoomServerAclEventContent> {
+    let before_frame_id = crate::room::state::get_pdu_before_frame_id(pdu_id)
+        .await
+        .ok()?;
+    let acl_event = crate::room::state::get_state(
+        before_frame_id,
+        &crate::core::events::StateEventType::RoomServerAcl,
+        "",
+    )
+    .await
+    .ok()?;
+    acl_event.get_content().ok()
+}
+
+fn server_allowed_for_pdu_delivery(
+    server: &ServerName,
+    is_acl_state_event: bool,
+    before_acl: Option<&crate::core::events::room::server_acl::RoomServerAclEventContent>,
+    current_acl: Option<&crate::core::events::room::server_acl::RoomServerAclEventContent>,
+) -> bool {
+    let current_allows = current_acl.is_none_or(|acl| acl.is_allowed(server));
+    if is_acl_state_event {
+        let before_allows = before_acl.is_none_or(|acl| acl.is_allowed(server));
+        before_allows || current_allows
+    } else {
+        current_allows
     }
-    allowed
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -548,8 +632,9 @@ pub async fn send_pdu_room(
         .collect::<Vec<_>>();
     servers.sort_unstable();
     servers.dedup();
-    let servers = filter_room_acl_servers(
+    let servers = filter_room_acl_servers_for_pdu(
         room_id,
+        pdu_id,
         servers.into_iter().filter(|s| !ignore_servers.contains(s)),
     )
     .await;
@@ -1880,6 +1965,59 @@ mod tests {
             &OwnedServerName::try_from("elsewhere.test").unwrap(),
             &own_server,
             &allow_only
+        ));
+    }
+
+    #[test]
+    fn outbound_acl_filter_delivers_acl_transition_to_affected_server_then_blocks_subsequent_events()
+     {
+        use crate::core::events::room::server_acl::RoomServerAclEventContent;
+
+        let hs2 = ServerName::parse("hs2").unwrap();
+        let ban_hs2: RoomServerAclEventContent = serde_json::from_value(serde_json::json!({
+            "allow": ["*"],
+            "deny": ["hs2"],
+            "allow_ip_literals": true,
+        }))
+        .unwrap();
+        let allow_all: RoomServerAclEventContent = serde_json::from_value(serde_json::json!({
+            "allow": ["*"],
+            "deny": [],
+            "allow_ip_literals": true,
+        }))
+        .unwrap();
+
+        // 1. Initial ACL event banning hs2 must still be delivered to hs2 (before_acl = None).
+        assert!(server_allowed_for_pdu_delivery(
+            &hs2,
+            true,
+            None,
+            Some(&ban_hs2),
+        ));
+
+        // 2. Subsequent regular timeline/state events after hs2 is banned must NOT be delivered.
+        assert!(!server_allowed_for_pdu_delivery(
+            &hs2,
+            false,
+            None,
+            Some(&ban_hs2),
+        ));
+
+        // 3. Another ACL update while hs2 remains banned in both before and current state stays
+        //    blocked.
+        assert!(!server_allowed_for_pdu_delivery(
+            &hs2,
+            true,
+            Some(&ban_hs2),
+            Some(&ban_hs2),
+        ));
+
+        // 4. An ACL update that unbans hs2 is delivered to hs2.
+        assert!(server_allowed_for_pdu_delivery(
+            &hs2,
+            true,
+            Some(&ban_hs2),
+            Some(&allow_all),
         ));
     }
 }

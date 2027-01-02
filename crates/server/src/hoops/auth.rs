@@ -121,7 +121,9 @@ pub async fn auth_by_signatures(
     depot: &mut Depot,
 ) -> AppResult<()> {
     if aa.uses_access_token() {
-        return Err(MatrixError::unauthorized("Federation requires X-Matrix credentials.").into());
+        return Err(
+            MatrixError::forbidden("Federation requires X-Matrix credentials.", None).into(),
+        );
     }
     if aa.authorization.is_none() {
         return Err(MatrixError::missing_token("missing token").into());
@@ -529,9 +531,7 @@ async fn resolve_appservice_device(
 async fn auth_by_signatures_inner(req: &mut Request, depot: &mut Depot) -> AppResult<()> {
     let Some(Authorization(x_matrix)) = req.headers().typed_get::<Authorization<XMatrix>>() else {
         warn!("missing or invalid Authorization header");
-        return Err(
-            MatrixError::unauthorized("Missing or invalid X-Matrix authorization header.").into(),
-        );
+        return Err(MatrixError::forbidden("Missing or invalid authorization header", None).into());
     };
 
     let conf = config::get();
