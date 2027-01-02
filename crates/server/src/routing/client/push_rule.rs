@@ -25,35 +25,32 @@ fn validate_push_conditions(conditions: &[PushCondition]) -> Result<(), MatrixEr
     }
     for condition in conditions {
         match condition {
-            PushCondition::EventMatch(data) => {
+            PushCondition::EventMatch(data)
                 if data.key.len() > MAX_PUSH_RULE_PATTERN_LEN
-                    || data.pattern.len() > MAX_PUSH_RULE_PATTERN_LEN
-                {
-                    return Err(MatrixError::invalid_param(
-                        "push rule event_match key or pattern exceeds maximum length (1024)",
-                    ));
-                }
+                    || data.pattern.len() > MAX_PUSH_RULE_PATTERN_LEN =>
+            {
+                return Err(MatrixError::invalid_param(
+                    "push rule event_match key or pattern exceeds maximum length (1024)",
+                ));
             }
-            PushCondition::EventPropertyIs(data) => {
-                if data.key.len() > MAX_PUSH_RULE_PATTERN_LEN {
-                    return Err(MatrixError::invalid_param(
-                        "push rule event_property_is key exceeds maximum length (1024)",
-                    ));
-                }
+            PushCondition::EventPropertyIs(data) if data.key.len() > MAX_PUSH_RULE_PATTERN_LEN => {
+                return Err(MatrixError::invalid_param(
+                    "push rule event_property_is key exceeds maximum length (1024)",
+                ));
             }
-            PushCondition::EventPropertyContains(data) => {
-                if data.key.len() > MAX_PUSH_RULE_PATTERN_LEN {
-                    return Err(MatrixError::invalid_param(
-                        "push rule event_property_contains key exceeds maximum length (1024)",
-                    ));
-                }
+            PushCondition::EventPropertyContains(data)
+                if data.key.len() > MAX_PUSH_RULE_PATTERN_LEN =>
+            {
+                return Err(MatrixError::invalid_param(
+                    "push rule event_property_contains key exceeds maximum length (1024)",
+                ));
             }
-            PushCondition::SenderNotificationPermission(data) => {
-                if data.key.len() > MAX_PUSH_RULE_PATTERN_LEN {
-                    return Err(MatrixError::invalid_param(
-                        "push rule sender_notification_permission key exceeds maximum length",
-                    ));
-                }
+            PushCondition::SenderNotificationPermission(data)
+                if data.key.len() > MAX_PUSH_RULE_PATTERN_LEN =>
+            {
+                return Err(MatrixError::invalid_param(
+                    "push rule sender_notification_permission key exceeds maximum length",
+                ));
             }
             _ => {}
         }
