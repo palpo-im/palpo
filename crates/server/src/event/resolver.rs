@@ -498,8 +498,12 @@ async fn resolve_fork_extremities(
 
 #[cfg(test)]
 mod tests {
+    use diesel::prelude::*;
+    use horme::RunQueryDsl;
+
     use super::*;
     use crate::core::UnixMillis;
+    use crate::data::schema::*;
     use crate::event::{OutlierPdu, SnPduEvent};
 
     fn event(id: &str, ty: &str, state_key: Option<&str>, content: serde_json::Value) -> PduEvent {

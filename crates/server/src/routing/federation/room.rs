@@ -22,8 +22,8 @@ use crate::event::{gen_event_id_canonical_json, handler};
 use crate::federation::peek as fed_peek;
 use crate::room::{state, timeline};
 use crate::{
-    AppResult, AuthArgs, DepotExt, EmptyResult, IsRemoteOrLocal, JsonResult, MatrixError,
-    PduBuilder, PduEvent, empty_ok, json_ok, room, sending,
+    AppResult, AuthArgs, DepotExt, EmptyResult, JsonResult, MatrixError, PduBuilder, PduEvent,
+    config, empty_ok, json_ok, room, sending,
 };
 
 pub fn router() -> Router {
