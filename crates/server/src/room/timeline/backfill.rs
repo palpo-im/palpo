@@ -202,12 +202,41 @@ pub async fn backfill_if_required(
 pub async fn trim_pdus_until_backfill_gap(
     pdus: IndexMap<Seqnum, SnPduEvent>,
 ) -> AppResult<IndexMap<Seqnum, SnPduEvent>> {
-    let loaded_ids: HashSet<OwnedEventId> = pdus.values().map(|pdu| pdu.event_id.clone()).collect();
+    trim_pdus_until_backfill_gap_with(pdus, |room_id, unresolved| {
+        let room_id = room_id.to_owned();
+        async move { history_has_missing_predecessors(&room_id, &unresolved).await }
+    })
+    .await
+}
+
+async fn trim_pdus_until_backfill_gap_with<F, Fut>(
+    pdus: IndexMap<Seqnum, SnPduEvent>,
+    mut check_missing: F,
+) -> AppResult<IndexMap<Seqnum, SnPduEvent>>
+where
+    F: FnMut(&RoomId, Vec<OwnedEventId>) -> Fut,
+    Fut: std::future::Future<Output = AppResult<bool>>,
+{
+    let loaded_non_outliers: HashSet<(OwnedRoomId, OwnedEventId)> = pdus
+        .values()
+        .filter(|pdu| !pdu.is_outlier)
+        .map(|pdu| (pdu.room_id.clone(), pdu.event_id.clone()))
+        .collect();
     let mut trimmed = IndexMap::with_capacity(pdus.len());
     for (event_sn, pdu) in pdus {
-        let connects_to_page = pdu.prev_events.iter().any(|prev| loaded_ids.contains(prev));
-        let has_missing_prev = !connects_to_page
-            && history_has_missing_predecessors(&pdu.room_id, &pdu.prev_events).await?;
+        let has_missing_prev = if pdu.prev_events.len() > MAX_PREDECESSORS {
+            true
+        } else {
+            let unresolved: Vec<OwnedEventId> = pdu
+                .prev_events
+                .iter()
+                .filter(|prev| {
+                    !loaded_non_outliers.contains(&(pdu.room_id.clone(), (*prev).clone()))
+                })
+                .cloned()
+                .collect();
+            !unresolved.is_empty() && check_missing(&pdu.room_id, unresolved).await?
+        };
 
         trimmed.insert(event_sn, pdu);
         if has_missing_prev {
@@ -881,5 +910,58 @@ mod history_database_tests {
                 .await
                 .unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn trim_pdus_stops_at_merge_event_when_any_predecessor_branch_is_missing() {
+        let mk_pdu = |sn: Seqnum, id: &str, prevs: &[&str]| -> (Seqnum, SnPduEvent) {
+            let pdu: PduEvent = serde_json::from_value(serde_json::json!({
+                "event_id": id,
+                "room_id": "!multibranch:example.org",
+                "sender": "@alice:example.org",
+                "type": "m.room.message",
+                "content": {"body": id, "msgtype": "m.text"},
+                "origin_server_ts": sn,
+                "depth": sn,
+                "hashes": {"sha256": "test"},
+                "prev_events": prevs,
+            }))
+            .unwrap();
+            (sn, SnPduEvent::new(pdu, sn, false, false, false))
+        };
+
+        // Backward page order: merge event references `$loaded_branch` (present in
+        // this page and continuing down to `$older_local`) AND `$missing_branch`
+        // (still missing after a partial backfill).
+        let mut page = IndexMap::new();
+        for (sn, pdu) in [
+            mk_pdu(30, "$merge", &["$loaded_branch", "$missing_branch"]),
+            mk_pdu(20, "$loaded_branch", &["$older_local"]),
+            mk_pdu(10, "$older_local", &[]),
+        ] {
+            page.insert(sn, pdu);
+        }
+
+        let missing_id = EventId::parse("$missing_branch").unwrap();
+        let trimmed = trim_pdus_until_backfill_gap_with(page.clone(), |_room_id, unresolved| {
+            let has_gap = unresolved.contains(&missing_id);
+            async move { Ok(has_gap) }
+        })
+        .await
+        .unwrap();
+
+        let ids: Vec<&str> = trimmed.values().map(|p| p.event_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["$merge"],
+            "must stop at the merge event rather than advancing past an unresolved sibling branch"
+        );
+
+        // Once the sibling branch is locally satisfied, pagination crosses the merge cleanly.
+        let complete =
+            trim_pdus_until_backfill_gap_with(page, |_room_id, _unresolved| async { Ok(false) })
+                .await
+                .unwrap();
+        assert_eq!(complete.len(), 3);
     }
 }

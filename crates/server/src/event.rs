@@ -633,6 +633,7 @@ mod tests {
         check_create_event_for_room(&room_id, &RoomVersionId::V11, &event_id, &create).unwrap();
 
         let mut member = create.clone();
+        member.remove("room_id");
         member.insert("type".to_owned(), "m.room.member".into());
         member.insert("state_key".to_owned(), "@alice:example.org".into());
         assert!(validate_pdu_room_id_field(&room_id, &RoomVersionId::V12, &member).is_err());

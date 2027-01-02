@@ -1,5 +1,5 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use indexmap::IndexMap;
 
@@ -7,7 +7,7 @@ use crate::core::events::{StateEventType, TimelineEventType};
 use crate::core::identifiers::*;
 use crate::core::room_version_rules::{RoomVersionRules, StateResolutionV2Rules};
 use crate::core::state::{Event, StateError, StateMap, resolve};
-use crate::event::PduEvent;
+use crate::event::{PduEvent, SnPduEvent};
 use crate::room::state::{CompressedState, DbRoomStateField};
 use crate::room::{state, timeline};
 use crate::utils::SeqnumQueueGuard;
@@ -69,30 +69,102 @@ fn compute_conflicted_state_subgraph_from_adj(
 async fn load_conflicted_state_subgraph(
     room_id: &RoomId,
     conflicted_seeds: HashSet<OwnedEventId>,
+    pdu_cache: Arc<Mutex<HashMap<OwnedEventId, Arc<SnPduEvent>>>>,
+    known_auth_chain_ids: Arc<HashSet<OwnedEventId>>,
 ) -> Option<HashSet<OwnedEventId>> {
+    load_conflicted_state_subgraph_with(
+        room_id,
+        conflicted_seeds,
+        pdu_cache,
+        known_auth_chain_ids,
+        |ids| async move { timeline::get_pdus(&ids).await.unwrap_or_default() },
+    )
+    .await
+}
+
+async fn load_conflicted_state_subgraph_with<F, Fut>(
+    room_id: &RoomId,
+    conflicted_seeds: HashSet<OwnedEventId>,
+    pdu_cache: Arc<Mutex<HashMap<OwnedEventId, Arc<SnPduEvent>>>>,
+    known_auth_chain_ids: Arc<HashSet<OwnedEventId>>,
+    mut load_batch: F,
+) -> Option<HashSet<OwnedEventId>>
+where
+    F: FnMut(Vec<OwnedEventId>) -> Fut,
+    Fut: std::future::Future<Output = Vec<SnPduEvent>>,
+{
     if conflicted_seeds.is_empty() {
         return Some(HashSet::new());
     }
-    let mut adj: HashMap<OwnedEventId, Vec<OwnedEventId>> = HashMap::new();
-    let mut frontier: Vec<OwnedEventId> = conflicted_seeds.iter().cloned().collect();
 
-    while let Some(event_id) = frontier.pop() {
-        if adj.contains_key(&event_id) {
-            continue;
-        }
-        let Ok(pdu) = timeline::get_pdu(&event_id).await else {
-            continue;
-        };
-        if &*pdu.room_id != room_id || pdu.state_key.is_none() {
-            continue;
-        }
-        let parents: Vec<OwnedEventId> = pdu.auth_events.clone();
-        for parent in &parents {
-            if !adj.contains_key(parent) {
-                frontier.push(parent.clone());
+    // Batch-prefetch any auth-chain ancestors not already warmed in `pdu_cache` so
+    // deep linear membership/profile chains do not issue one query per generation.
+    let uncached_known: Vec<OwnedEventId> = {
+        let cache = pdu_cache.lock().unwrap_or_else(|e| e.into_inner());
+        conflicted_seeds
+            .iter()
+            .chain(known_auth_chain_ids.iter())
+            .filter(|id| !cache.contains_key(*id))
+            .cloned()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect()
+    };
+    if !uncached_known.is_empty() {
+        let loaded = load_batch(uncached_known).await;
+        let mut cache = pdu_cache.lock().unwrap_or_else(|e| e.into_inner());
+        for pdu in loaded {
+            if &*pdu.room_id == room_id {
+                cache.insert(pdu.event_id.clone(), Arc::new(pdu));
             }
         }
-        adj.insert(event_id, parents);
+    }
+
+    let mut adj: HashMap<OwnedEventId, Vec<OwnedEventId>> = HashMap::new();
+    let mut visited: HashSet<OwnedEventId> = HashSet::new();
+    let mut frontier: Vec<OwnedEventId> = conflicted_seeds.iter().cloned().collect();
+
+    while !frontier.is_empty() {
+        let mut wave_pdus: Vec<Arc<SnPduEvent>> = Vec::new();
+        let mut missing_wave: Vec<OwnedEventId> = Vec::new();
+        {
+            let cache = pdu_cache.lock().unwrap_or_else(|e| e.into_inner());
+            for event_id in std::mem::take(&mut frontier) {
+                if !visited.insert(event_id.clone()) {
+                    continue;
+                }
+                if let Some(pdu) = cache.get(&event_id) {
+                    wave_pdus.push(Arc::clone(pdu));
+                } else {
+                    missing_wave.push(event_id);
+                }
+            }
+        }
+
+        if !missing_wave.is_empty() {
+            let loaded = load_batch(missing_wave).await;
+            let mut cache = pdu_cache.lock().unwrap_or_else(|e| e.into_inner());
+            for pdu in loaded {
+                if &*pdu.room_id == room_id {
+                    let arc = Arc::new(pdu);
+                    cache.insert(arc.event_id.clone(), Arc::clone(&arc));
+                    wave_pdus.push(arc);
+                }
+            }
+        }
+
+        for pdu in wave_pdus {
+            if &*pdu.room_id != room_id || pdu.state_key.is_none() {
+                continue;
+            }
+            let parents: Vec<OwnedEventId> = pdu.auth_events.clone();
+            for parent in &parents {
+                if !visited.contains(parent) {
+                    frontier.push(parent.clone());
+                }
+            }
+            adj.insert(pdu.event_id.clone(), parents);
+        }
     }
 
     Some(compute_conflicted_state_subgraph_from_adj(
@@ -155,6 +227,14 @@ pub(crate) async fn resolve_with_current(
         }
     }
 
+    let known_auth_chain_ids: Arc<HashSet<OwnedEventId>> = Arc::new(
+        auth_chain_sets
+            .iter()
+            .flat_map(|s| s.iter().cloned())
+            .collect(),
+    );
+    let pdu_cache = Arc::new(Mutex::new(prefetched));
+
     let mut resolved_fork_states: Vec<StateMap<_>> = Vec::with_capacity(fork_states.len());
     for map in fork_states {
         let mut state_map = StateMap::new();
@@ -181,20 +261,40 @@ pub(crate) async fn resolve_with_current(
         &fork_states,
         auth_chain_sets,
         &async |id| {
-            if let Some(pdu) = prefetched.get(&id) {
-                return Ok(Arc::clone(pdu));
+            if let Some(pdu) = pdu_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&id)
+                .cloned()
+            {
+                return Ok(pdu);
             }
-            timeline::get_pdu(&id)
+            let pdu = timeline::get_pdu(&id)
                 .await
                 .ok()
                 .filter(|pdu| &*pdu.room_id == room_id)
                 .map(Arc::new)
-                .ok_or_else(|| StateError::other("missing pdu 4"))
+                .ok_or_else(|| StateError::other("missing pdu 4"))?;
+            pdu_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id, Arc::clone(&pdu));
+            Ok(pdu)
         },
         |map| {
             let conflicted_seeds: HashSet<OwnedEventId> = map.values().flatten().cloned().collect();
             let room_id = room_id.to_owned();
-            async move { load_conflicted_state_subgraph(&room_id, conflicted_seeds).await }
+            let pdu_cache = Arc::clone(&pdu_cache);
+            let known_auth_chain_ids = Arc::clone(&known_auth_chain_ids);
+            async move {
+                load_conflicted_state_subgraph(
+                    &room_id,
+                    conflicted_seeds,
+                    pdu_cache,
+                    known_auth_chain_ids,
+                )
+                .await
+            }
         },
     )
     .await
@@ -504,7 +604,7 @@ mod tests {
     use super::*;
     use crate::core::UnixMillis;
     use crate::data::schema::*;
-    use crate::event::{OutlierPdu, SnPduEvent};
+    use crate::event::OutlierPdu;
 
     fn event(id: &str, ty: &str, state_key: Option<&str>, content: serde_json::Value) -> PduEvent {
         serde_json::from_value(serde_json::json!({
@@ -1011,5 +1111,103 @@ mod tests {
             [id("$mid_1"), id("$mid_2")].into_iter().collect(),
             "only intermediate auth-chain events on directed paths between conflicted seeds belong in the subgraph"
         );
+    }
+
+    #[tokio::test]
+    async fn conflicted_state_subgraph_reuses_prefetched_pdus_and_batches_uncached_chains() {
+        let room_id = RoomId::parse("!auth-history:example.org").unwrap();
+        let create = SnPduEvent::new(
+            event(
+                "$chain-create",
+                "m.room.create",
+                Some(""),
+                serde_json::json!({}),
+            ),
+            1,
+            false,
+            false,
+            false,
+        );
+        let mut chain_events: HashMap<OwnedEventId, SnPduEvent> = HashMap::new();
+        chain_events.insert(create.event_id.clone(), create.clone());
+
+        let mut prev_id = create.event_id.clone();
+        let mut first_member_id = None;
+        for idx in 0..250usize {
+            let mut pdu = event(
+                &format!("$member-{idx}"),
+                "m.room.member",
+                Some("@alice:example.org"),
+                serde_json::json!({"membership": "join", "displayname": format!("Alice {idx}")}),
+            );
+            pdu.auth_events = if idx == 0 {
+                vec![create.event_id.clone()]
+            } else {
+                vec![create.event_id.clone(), prev_id.clone()]
+            };
+            let sn_pdu = SnPduEvent::new(pdu, (idx + 2) as i64, false, false, false);
+            if idx == 0 {
+                first_member_id = Some(sn_pdu.event_id.clone());
+            }
+            prev_id = sn_pdu.event_id.clone();
+            chain_events.insert(sn_pdu.event_id.clone(), sn_pdu);
+        }
+        let seed_bottom = first_member_id.unwrap();
+        let seed_top = prev_id;
+        let seeds: HashSet<OwnedEventId> = [seed_bottom.clone(), seed_top.clone()]
+            .into_iter()
+            .collect();
+        let known_auth: Arc<HashSet<OwnedEventId>> =
+            Arc::new(chain_events.keys().cloned().collect());
+
+        // 1. When all events are already prefetched, zero batch queries are issued.
+        let warmed: HashMap<OwnedEventId, Arc<SnPduEvent>> = chain_events
+            .iter()
+            .map(|(k, v)| (k.clone(), Arc::new(v.clone())))
+            .collect();
+        let mut batch_calls = 0usize;
+        let subgraph = super::load_conflicted_state_subgraph_with(
+            &room_id,
+            seeds.clone(),
+            Arc::new(Mutex::new(warmed)),
+            Arc::clone(&known_auth),
+            |_ids| {
+                batch_calls += 1;
+                async { Vec::new() }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            batch_calls, 0,
+            "prefetched auth chains should require 0 DB loads"
+        );
+        assert_eq!(subgraph.len(), 248);
+
+        // 2. When uncached, known auth-chain ancestors load in a single batched call
+        // rather than 250 per-generation queries.
+        let cold_cache = Arc::new(Mutex::new(HashMap::new()));
+        let mut cold_batch_calls = 0usize;
+        let cold_subgraph = super::load_conflicted_state_subgraph_with(
+            &room_id,
+            seeds,
+            Arc::clone(&cold_cache),
+            known_auth,
+            |ids| {
+                cold_batch_calls += 1;
+                let fetched: Vec<SnPduEvent> = ids
+                    .into_iter()
+                    .filter_map(|id| chain_events.get(&id).cloned())
+                    .collect();
+                async move { fetched }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            cold_batch_calls, 1,
+            "known auth chain should load in one batch"
+        );
+        assert_eq!(cold_subgraph.len(), 248);
     }
 }
