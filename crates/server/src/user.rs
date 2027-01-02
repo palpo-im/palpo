@@ -773,6 +773,13 @@ pub async fn find_from_openid_token(token: &str) -> AppResult<OwnedUserId> {
 
         return Err(MatrixError::unknown_token("OpenID token is expired", false).into());
     }
+    let user = data::user::get_user(&user_id)
+        .await
+        .map_err(|_| MatrixError::unknown_token("OpenID token user does not exist", false))?;
+    if ensure_account_usable(&user).is_err() {
+        data::user::openid_token::delete_openid_token(token).await?;
+        return Err(MatrixError::unknown_token("OpenID token is no longer valid", false).into());
+    }
 
     Ok(user_id)
 }

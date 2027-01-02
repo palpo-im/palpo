@@ -1,9 +1,8 @@
 use salvo::extract::*;
 use salvo::prelude::*;
-use subtle::ConstantTimeEq;
 
 use crate::core::appservice::event::PushEventsReqBody;
-use crate::{AuthArgs, EmptyResult, MatrixError, empty_ok};
+use crate::{AuthArgs, EmptyResult, empty_ok};
 
 pub fn router() -> Router {
     Router::with_path("transactions/{txn_id}").put(send_event)
@@ -23,25 +22,14 @@ async fn send_event(
     txn_id: PathParam<String>,
     body: JsonBody<PushEventsReqBody>,
 ) -> EmptyResult {
-    let token = aa.require_access_token()?;
-
-    // Validate the hs_token: the calling homeserver must authenticate with the
-    // hs_token that matches one of our registered appservices. Use a
-    // constant-time comparison to avoid leaking the token byte-by-byte
-    // through response timing (mirrors the pattern in
-    // `routing/appservice.rs::verify_hs_token`).
-    let appservices = crate::appservices().await;
-    let appservice = appservices
-        .iter()
-        .find(|a| a.hs_token.as_bytes().ct_eq(token.as_bytes()).into())
-        .ok_or_else(|| MatrixError::forbidden("Invalid hs_token", None))?;
+    let appservice = super::verify_hs_token(&aa).await?;
 
     let txn_id = txn_id.into_inner();
     let body = body.into_inner();
 
     debug!(
         "Received appservice transaction {txn_id} for '{}' with {} events",
-        appservice.id,
+        appservice.registration.id,
         body.events.len(),
     );
 

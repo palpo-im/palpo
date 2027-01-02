@@ -1,9 +1,9 @@
 use diesel::prelude::*;
 use horme::{OptionalExtension as _, RunQueryDsl};
 
-use crate::DataResult;
 use crate::core::UnixMillis;
 use crate::schema::*;
+use crate::{DataResult, diesel_exists};
 
 /// Database model for registration tokens
 #[derive(Identifiable, Queryable, Debug, Clone)]
@@ -266,6 +266,43 @@ pub async fn is_token_valid(token: &str) -> DataResult<bool> {
     }
 
     Ok(true)
+}
+
+/// Whether at least one admin-managed registration token row exists in the database.
+pub async fn has_any_registration_tokens() -> DataResult<bool> {
+    diesel_exists!(
+        user_registration_tokens::table.select(user_registration_tokens::id),
+        &mut crate::db()
+    )
+    .map_err(Into::into)
+}
+
+/// Atomically consume one use of a valid database registration token.
+///
+/// Returns `Ok(true)` only if the token existed, had not expired, and still had
+/// remaining allowed uses at update time.
+pub async fn try_consume_registration_token(token: &str) -> DataResult<bool> {
+    let now = UnixMillis::now().get() as i64;
+    let updated = diesel::update(
+        user_registration_tokens::table
+            .filter(user_registration_tokens::token.eq(token))
+            .filter(
+                user_registration_tokens::expires_at
+                    .is_null()
+                    .or(user_registration_tokens::expires_at.gt(now)),
+            )
+            .filter(
+                user_registration_tokens::uses_allowed.is_null().or(
+                    (user_registration_tokens::completed + user_registration_tokens::pending)
+                        .lt(user_registration_tokens::uses_allowed.assume_not_null()),
+                ),
+            ),
+    )
+    .set(user_registration_tokens::completed.eq(user_registration_tokens::completed + 1))
+    .execute(&mut crate::db())
+    .await?;
+
+    Ok(updated > 0)
 }
 
 /// Increment the pending count for a token (when registration starts)

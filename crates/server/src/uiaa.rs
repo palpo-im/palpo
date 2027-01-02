@@ -70,6 +70,46 @@ fn flows_match(stored: &UiaaInfo, expected: &UiaaInfo) -> bool {
             .all(|(a, b)| a.stages == b.stages)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegistrationTokenSource {
+    Invalid,
+    StaticOrFile,
+    Database,
+}
+
+fn secret_tokens_match_ct(a: &str, b: &str) -> bool {
+    let digest_a = utils::hash_secret_token(a);
+    let digest_b = utils::hash_secret_token(b);
+    digest_a.as_bytes().ct_eq(digest_b.as_bytes()).into()
+}
+
+pub async fn check_registration_token(
+    conf: &crate::ServerConfig,
+    raw_token: &str,
+) -> AppResult<RegistrationTokenSource> {
+    let supplied = raw_token.trim();
+    if supplied.is_empty() {
+        return Ok(RegistrationTokenSource::Invalid);
+    }
+
+    let mut matched_static_or_file = false;
+    if let Some(expected) = conf.registration_token.as_deref() {
+        matched_static_or_file |= secret_tokens_match_ct(supplied, expected);
+    }
+    for file_token in conf.configured_file_registration_tokens()? {
+        matched_static_or_file |= secret_tokens_match_ct(supplied, &file_token);
+    }
+    if matched_static_or_file {
+        return Ok(RegistrationTokenSource::StaticOrFile);
+    }
+
+    if data::user::is_token_valid(supplied).await? {
+        return Ok(RegistrationTokenSource::Database);
+    }
+
+    Ok(RegistrationTokenSource::Invalid)
+}
+
 pub async fn try_auth(
     user_id: &UserId,
     device_id: &DeviceId,
@@ -124,23 +164,43 @@ pub async fn try_auth(
             }
         }
         AuthData::RegistrationToken(t) => {
-            let token_valid = conf
-                .registration_token
+            let session_id = uiaa_info
+                .session
                 .as_deref()
-                .map(|expected| {
-                    let input = t.token.trim().as_bytes();
-                    let expected = expected.as_bytes();
-                    // Constant-length comparison to prevent timing attacks.
-                    // Only compare if lengths match to avoid leaking length info
-                    // beyond a simple equal/not-equal distinction.
-                    input.len() == expected.len() && input.ct_eq(expected).into()
-                })
-                .unwrap_or(false);
+                .expect("session is always set")
+                .to_owned();
+            let rate_key = format!("uiaa_reg_token:{session_id}");
+            if let Err(err) = crate::hoops::check_password_attempt(&rate_key) {
+                crate::uiaa::update_session(user_id, device_id, &session_id, None).await?;
+                return Err(err);
+            }
+
+            let supplied = t.token.trim();
+            let token_source = check_registration_token(conf, supplied).await?;
+            let token_valid = match token_source {
+                RegistrationTokenSource::Invalid => false,
+                RegistrationTokenSource::StaticOrFile => true,
+                RegistrationTokenSource::Database => {
+                    if uiaa_info.completed.contains(&AuthType::RegistrationToken) {
+                        true
+                    } else {
+                        data::user::try_consume_registration_token(supplied).await?
+                    }
+                }
+            };
 
             if token_valid {
-                uiaa_info.completed.push(AuthType::RegistrationToken);
+                if !uiaa_info.completed.contains(&AuthType::RegistrationToken) {
+                    uiaa_info.completed.push(AuthType::RegistrationToken);
+                }
             } else {
+                if let Err(err) = crate::hoops::record_password_failure(&rate_key) {
+                    crate::uiaa::update_session(user_id, device_id, &session_id, None).await?;
+                    return Err(err);
+                }
                 uiaa_info.auth_error = Some(AuthError::forbidden("Invalid registration token."));
+                crate::uiaa::update_session(user_id, device_id, &session_id, Some(&uiaa_info))
+                    .await?;
                 return Ok((false, uiaa_info));
             }
         }
@@ -166,8 +226,39 @@ pub async fn try_auth(
             }
         }
         AuthData::Dummy(_) => {
-            uiaa_info.completed.push(AuthType::Dummy);
+            if !uiaa_info.completed.contains(&AuthType::Dummy) {
+                uiaa_info.completed.push(AuthType::Dummy);
+            }
         }
+        AuthData::Terms(_) => {
+            if !uiaa_info.completed.contains(&AuthType::Terms) {
+                uiaa_info.completed.push(AuthType::Terms);
+            }
+        }
+        AuthData::OAuth(_) => {
+            let now_ms = crate::core::UnixMillis::now().get() as i64;
+            let allowed = data::user::key::get_cross_signing_replacement_allowed(user_id)
+                .await?
+                .is_some_and(|expires_ts| now_ms < expires_ts);
+            if allowed {
+                if !uiaa_info.completed.contains(&AuthType::OAuth) {
+                    uiaa_info.completed.push(AuthType::OAuth);
+                }
+            } else {
+                uiaa_info.auth_error = Some(AuthError::forbidden(
+                    "Cross-signing key replacement has not been approved by the authentication service.",
+                ));
+                crate::uiaa::update_session(
+                    user_id,
+                    device_id,
+                    uiaa_info.session.as_ref().expect("session is always set"),
+                    Some(&uiaa_info),
+                )
+                .await?;
+                return Ok((false, uiaa_info));
+            }
+        }
+        AuthData::FallbackAcknowledgement(_) => {}
         _ => return Err(MatrixError::invalid_param("Unsupported authentication stage.").into()),
     }
 

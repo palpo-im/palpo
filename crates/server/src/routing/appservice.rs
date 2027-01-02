@@ -22,19 +22,26 @@ pub fn router() -> Router {
     )
 }
 
-async fn verify_hs_token(aa: &AuthArgs) -> Result<(), crate::AppError> {
+pub(super) async fn verify_hs_token(
+    aa: &AuthArgs,
+) -> Result<crate::appservice::RegistrationInfo, crate::AppError> {
     let token = aa.require_access_token()?;
-    let appservices = crate::appservices();
-    // Use constant-time comparison to prevent timing attacks
-    if appservices
-        .await
-        .iter()
-        .any(|a| a.hs_token.as_bytes().ct_eq(token.as_bytes()).into())
-    {
-        Ok(())
-    } else {
-        Err(MatrixError::forbidden("Invalid hs_token", None).into())
+    let presented_digest = crate::utils::hash_secret_token(token);
+    crate::appservices().await;
+    let registrations = appservice::all().await?;
+    let mut matched = None;
+    for info in registrations.values() {
+        let expected_digest = crate::utils::hash_secret_token(&info.registration.hs_token);
+        if bool::from(
+            expected_digest
+                .as_bytes()
+                .ct_eq(presented_digest.as_bytes()),
+        ) && matched.is_none()
+        {
+            matched = Some(info.clone());
+        }
     }
+    matched.ok_or_else(|| MatrixError::forbidden("Invalid hs_token", None).into())
 }
 
 /// # `POST /_matrix/app/v1/ping`

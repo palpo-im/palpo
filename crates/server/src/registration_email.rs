@@ -84,8 +84,12 @@ fn validate_secret(value: &str) -> AppResult<()> {
 #[handler]
 pub async fn discovery() -> JsonResult<serde_json::Value> {
     let conf = config::get();
+    let has_token = conf.has_static_or_file_registration_token()
+        || crate::data::user::has_any_registration_tokens()
+            .await
+            .unwrap_or(false);
     json_ok(
-        serde_json::json!({"email_otp": enabled().is_ok(), "code_length":6, "resend_after_ms":store::RESEND_MS, "registration_token":conf.registration_token.is_some()}),
+        serde_json::json!({"email_otp": enabled().is_ok(), "code_length":6, "resend_after_ms":store::RESEND_MS, "registration_token":has_token}),
     )
 }
 

@@ -32,7 +32,7 @@ fn init_jwt_verifier(config: &JwtConfig) -> AppResult<DecodingKey> {
         "HMAC" => DecodingKey::from_secret(secret.as_bytes())
             .map_err(|_| AppError::public("jwt HMAC secret must not be empty"))?,
 
-        "HMACB64" => DecodingKey::from_base64_secret(secret.as_str())
+        "HMACB64" | "B64HMAC" => DecodingKey::from_base64_secret(secret.as_str())
             .map_err(|_| AppError::public("jwt secret must be a non-empty base64-encoded key"))?,
 
         "ECDSA" => DecodingKey::from_ec_pem(secret.as_bytes())
@@ -94,7 +94,7 @@ mod tests {
 
     #[test]
     fn jwt_verifier_rejects_empty_hmac_keys() {
-        for format in ["HMAC", "HMACB64"] {
+        for format in ["HMAC", "HMACB64", "B64HMAC"] {
             let config = JwtConfig {
                 format: format.to_owned(),
                 ..Default::default()

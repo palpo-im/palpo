@@ -3,7 +3,6 @@ use horme::RunQueryDsl;
 use palpo_core::presence::PresenceState;
 use salvo::extract::{JsonBody, QueryParam};
 use salvo::prelude::*;
-use subtle::ConstantTimeEq;
 
 use crate::core::UnixMillis;
 use crate::core::client::account::{LoginType, RegistrationKind};
@@ -81,8 +80,20 @@ async fn register(
         None
     };
     let is_guest = body.kind == RegistrationKind::Guest;
-    ensure_registration_admission(conf, appservice.is_some(), is_guest)?;
+    let has_db_tokens = if appservice.is_none() {
+        data::user::has_any_registration_tokens().await?
+    } else {
+        false
+    };
+    ensure_registration_admission_with_db_tokens(
+        conf,
+        appservice.is_some(),
+        is_guest,
+        has_db_tokens,
+    )?;
     let email_required = conf.registration_email.is_some() && appservice.is_none();
+    let token_required =
+        (conf.has_static_or_file_registration_token() || has_db_tokens) && appservice.is_none();
     let user_id = match (&body.username, is_guest) {
         (Some(username), false) => {
             let proposed_user_id =
@@ -126,7 +137,7 @@ async fn register(
                 if email_required {
                     stages.push(AuthType::EmailIdentity);
                 }
-                if conf.registration_token.is_some() {
+                if token_required {
                     stages.push(AuthType::RegistrationToken);
                 }
                 if stages.is_empty() {
@@ -486,7 +497,19 @@ fn ensure_registration_admission(
     authenticated_appservice: bool,
     is_guest: bool,
 ) -> crate::AppResult<()> {
-    let policy = conf.registration_policy();
+    ensure_registration_admission_with_db_tokens(conf, authenticated_appservice, is_guest, false)
+}
+
+fn ensure_registration_admission_with_db_tokens(
+    conf: &crate::ServerConfig,
+    authenticated_appservice: bool,
+    is_guest: bool,
+    has_db_tokens: bool,
+) -> crate::AppResult<()> {
+    let mut policy = conf.registration_policy();
+    if has_db_tokens {
+        policy.token = true;
+    }
     if !authenticated_appservice && !policy.local_enabled() {
         let reason = if policy.delegated {
             "Local registration is disabled while delegated authentication is enabled. Use SSO/OIDC registration."
@@ -586,14 +609,13 @@ async fn validate_token(
 ) -> JsonResult<ValidateTokenResBody> {
     hoops::check_registration_token_rate(req)?;
     let token = token.into_inner();
-    let valid = !config::get().registration_policy().closed()
-        && config::get()
-            .registration_token
-            .as_deref()
-            .is_some_and(|expected| {
-                let supplied = token.trim().as_bytes();
-                supplied.len() == expected.len() && supplied.ct_eq(expected.as_bytes()).into()
-            });
+    let conf = config::get();
+    let valid = !conf.registration_policy().closed()
+        && conf.enabled_delegated_auth().is_none()
+        && !matches!(
+            crate::uiaa::check_registration_token(conf, &token).await?,
+            crate::uiaa::RegistrationTokenSource::Invalid
+        );
     Ok(Json(ValidateTokenResBody { valid }))
 }
 
